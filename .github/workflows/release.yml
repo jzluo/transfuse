@@ -1,4 +1,4 @@
-# Tests transfuse and publishes it to PyPI when a tag such as v0.1.0 is pushed. PyPI has to know the
+# Tests transfuse and publishes it to PyPI when a tag such as v0.0.1 is pushed. PyPI has to know the
 # workflow first: https://docs.pypi.org/trusted-publishers, with the name `release.yml` and the
 # environment `pypi`.
 name: release

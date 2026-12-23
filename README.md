@@ -4,7 +4,7 @@ transfuse builds Python C extensions from [Blood](https://github.com/anomalyco/b
 systems language. It provides an import hook for `.blood` files, a PEP 517 build backend for wheels,
 and a CLI for running Blood programs that embed Python. Blood is pre-alpha without backward
 compatibility before 1.0, and part of transfuse is Blood code compiled into every extension, so
-builds default to a [tested version](docs/packaging.md#blood-version) (0.0.20). You can override
+builds default to a [tested version](docs/packaging.md#blood-version) (0.0.21). You can override
 that per project or with `BLOOD_TOOLCHAIN`.
 
 ```blood
@@ -56,7 +56,7 @@ instead.
 ## Install
 
 Requires Python 3.11+, [Blood](https://github.com/anomalyco/blood#get-started), and Clang. transfuse
-defaults to Blood 0.0.20, which Blood downloads on the first build if another version is installed.
+defaults to Blood 0.0.21, which Blood downloads on the first build if another version is installed.
 Supported platforms are macOS 15+ on Apple silicon and x86-64 Linux. On Linux systems with an older
 GNU `ld` (such as Ubuntu 24.04), `transfuse test` also requires `lld`.
 

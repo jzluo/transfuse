@@ -89,7 +89,7 @@ shared library, users of the wheel need that library too.
 
 ## Blood version
 
-By default, transfuse builds with Blood 0.0.20, the version that it is tested with. If you have
+By default, transfuse builds with Blood 0.0.21, the version that it is tested with. If you have
 another version, Blood downloads this one on the first build, and keeps your default version.
 
 To build with a different one, add `toolchain: "X.Y.Z"` to `workspace.blood`, or to `package.blood`

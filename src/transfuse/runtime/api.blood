@@ -139,7 +139,6 @@ shareable extern service Py {
     fn new_class_method(kind: u64, def: u64) -> u64 = "PyDescr_NewClassMethod"
     fn new_property(kind: u64, def: u64) -> u64 = "PyDescr_NewGetSet"
     fn add_functions(o: u64, defs: u64) -> i32 = "PyModule_AddFunctions"
-    fn enter_thread() = "tf_enter_thread"
 
     fn alloc(size: u64) -> u64 = "PyMem_Malloc"
     fn free(at: u64) = "PyMem_Free"

@@ -57,8 +57,8 @@ instead.
 
 Requires Python 3.11+, [Blood](https://github.com/anomalyco/blood#get-started), and Clang. transfuse
 defaults to Blood 0.0.21, which Blood downloads on the first build if another version is installed.
-Supported platforms are macOS 15+ on Apple silicon and x86-64 Linux. On Linux systems with an older
-GNU `ld` (such as Ubuntu 24.04), `transfuse test` also requires `lld`.
+Supported platforms are macOS 15+ on Apple silicon, and Linux on x86-64 and arm64. On Linux systems
+with an older GNU `ld` (such as Ubuntu 24.04), `transfuse test` also requires `lld`.
 
 ```sh
 pip install transfuse

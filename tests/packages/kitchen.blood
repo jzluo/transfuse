@@ -1,0 +1,125 @@
+/// One function for each thing that can cross.
+namespace kitchen
+
+/// Something was wrong with the order.
+pub enum Bad {
+    /// The amount was below zero.
+    Negative { at: u64, name: str }
+    Code(i32)
+    Empty
+}
+
+pub struct Refused { why: str = "busy", priv secret: u64 = 7 }
+
+// Scalars.
+
+pub fn add_i8(a: i8, b: i8) -> i8 { a + b }
+pub fn same_i16(x: i16) -> i16 { x }
+pub fn same_i32(x: i32) -> i32 { x }
+pub fn same_i64(x: i64) -> i64 { x }
+pub fn same_u8(x: u8) -> u8 { x }
+pub fn same_u16(x: u16) -> u16 { x }
+pub fn same_u32(x: u32) -> u32 { x }
+pub fn same_u64(x: u64) -> u64 { x }
+pub fn same_f32(x: f32) -> f32 { x }
+pub fn same_f64(x: f64) -> f64 { x }
+pub fn flip(x: bool) -> bool { !x }
+pub fn taken(move x: u64) -> u64 { x }
+pub fn nothing() {}
+pub fn or_zero(x: Option<i64>) -> i64 { x ?? 0 }
+
+// Text.
+
+/// Says it louder. The more `times`, the louder.
+///
+///     shout("hi", 2)
+pub fn shout(s: str, times: u32) -> str {
+    let out = ""
+    for _ in 0..times { out.push(s) }
+    out
+}
+pub fn own_text(move s: str) -> str {
+    s.push("!")
+    s
+}
+pub fn greet(name: Option<str>) -> str { "hi ${name ?? "you"}" }
+pub fn lengths(words: Vec<str>) -> Vec<u64> { [w.len() for w in words] }
+pub fn first_word(s: str) -> Option<str> { for w in s.split(" ") { return .Some(w.clone()) } else { .None } }
+
+// Slices and vectors.
+
+pub fn total(xs: [f64]) -> f64 {
+    let sum = 0.0
+    for x in xs { sum += x }
+    sum
+}
+pub fn total_f32(xs: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for x in xs { sum += x }
+    sum
+}
+pub fn total_i32(xs: [i32]) -> i64 {
+    let sum: i64 = 0
+    for x in xs { sum += x.to_i64() }
+    sum
+}
+pub fn checksum(data: [u8]) -> u64 {
+    let sum: u64 = 0
+    for b in data { sum += b.to_u64() }
+    sum
+}
+pub fn scale(mut xs: [f64], by: f64) { for i in 0..xs.len { xs[i] = xs[i] * by } }
+pub fn copy_into(from_: [u8], mut to: [u8]) { for i in 0..from_.len { to[i] = from_[i] } }
+pub fn with_end(move xs: Vec<i64>, end: i64) -> Vec<i64> {
+    xs.push(end)
+    xs
+}
+pub fn reversed_bytes(data: Vec<u8>) -> Vec<u8> { [data[data.len() - 1 - i] for i in 0..data.len()] }
+pub fn halves(xs: [f32]) -> Vec<f32> { [x / 2.0 for x in xs] }
+
+// Nested results.
+
+pub fn summary(xs: [i64]) -> (u64, Option<i64>, Vec<(str, bool)>) {
+    if xs.len == 0 { return (0, .None, []) }
+    (xs.len, .Some(xs[0]), [("${x}", x > 0) for x in xs])
+}
+pub fn grid(n: u64) -> Vec<Vec<u64>> { [[r * n + c for c in 0..n] for r in 0..n] }
+
+// Failures.
+
+pub fn order(amount: i64) -> str fails { Bad, Refused } {
+    if amount == -1 { fail .Negative { at: 3, name: "tea" } }
+    if amount == -2 { fail .Code(418) }
+    if amount == -3 { fail .Empty }
+    if amount == -4 { fail Refused {} }
+    "ok"
+}
+pub fn parse(s: str) -> u64 fails { std.Malformed, std.Overflow } { std.num.parse_u64(s)? }
+pub fn find(s: str, what: str) -> u64 fails { std.NotFound } { s.find(what)? }
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+pub fn at(xs: [i64], i: u64) -> i64 { xs[i] }
+pub fn ratio(a: i64, b: i64) -> i64 { a / b }
+pub fn root(x: f64) -> f64 requires x >= 0.0 { x.sqrt() }
+pub fn root_of_minus_one() -> f64 { root(0.0 - 1.0) }
+
+// Work.
+
+pub fn spin(rounds: u64) -> u64 {
+    let x: u64 = 88172645463325252
+    for _ in 0..rounds {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+    }
+    x
+}
+pub fn squares_in_parallel(xs: Vec<u64>) -> Vec<u64> needs { std.tasks.Tasks } {
+    std.tasks.par_map(xs, { x => x * x })
+}
+
+// Not callable from Python.
+
+pub fn length<T>(xs: Vec<T>) -> u64 { xs.len() }
+priv fn hidden() -> u64 { 1 }

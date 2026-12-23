@@ -1,0 +1,76 @@
+/// Arrays from other libraries, through DLPack or the Arrow C data interface.
+namespace tensors
+
+// Views read an array in place.
+
+pub fn total1(a: nd.View1<f64>) -> f64 {
+    let t = 0.0
+    for i in 0..a.len() { t += a.at(i) }
+    t
+}
+pub fn total2(a: nd.View2<f32>) -> f64 {
+    let t = 0.0
+    for i in 0..a.rows() { for j in 0..a.cols() { t += a.at(i, j).to_f64() } }
+    t
+}
+pub fn at2(a: nd.View2<f64>, i: u64, j: u64) -> f64 { a.at(i, j) }
+pub fn shape(a: nd.ViewN<f64>) -> Vec<u64> { a.shape().to_vec() }
+pub fn mean(xs: [f64]) -> f64 {
+    let t = 0.0
+    for x in xs { t += x }
+    t / xs.len.to_f64()
+}
+pub fn summed(a: nd.View1<f64>, f: f64 -> f64) -> f64 {
+    let t = 0.0
+    for i in 0..a.len() { t += f(a.at(i)) }
+    t
+}
+pub fn listed(move xs: Vec<i64>) -> Vec<i64> { xs }
+pub fn doubled(a: nd.View1<f64>) -> nd.Array1<f64> {
+    let out: Vec<f64> = []
+    for i in 0..a.len() { out.push(2.0 * a.at(i)) }
+    nd.Array1.from_vec(move out)
+}
+
+// Every element type, copied.
+
+pub fn i8s(a: nd.ViewN<i8>) -> nd.ArrayN<i8> { a.to_array() }
+pub fn i16s(a: nd.ViewN<i16>) -> nd.ArrayN<i16> { a.to_array() }
+pub fn i32s(a: nd.ViewN<i32>) -> nd.ArrayN<i32> { a.to_array() }
+pub fn i64s(a: nd.ViewN<i64>) -> nd.ArrayN<i64> { a.to_array() }
+pub fn u8s(a: nd.ViewN<u8>) -> nd.ArrayN<u8> { a.to_array() }
+pub fn u16s(a: nd.ViewN<u16>) -> nd.ArrayN<u16> { a.to_array() }
+pub fn u32s(a: nd.ViewN<u32>) -> nd.ArrayN<u32> { a.to_array() }
+pub fn u64s(a: nd.ViewN<u64>) -> nd.ArrayN<u64> { a.to_array() }
+pub fn f16s(a: nd.ViewN<f16>) -> nd.ArrayN<f16> { a.to_array() }
+pub fn f32s(a: nd.ViewN<f32>) -> nd.ArrayN<f32> { a.to_array() }
+pub fn f64s(a: nd.ViewN<f64>) -> nd.ArrayN<f64> { a.to_array() }
+pub fn bools(a: nd.ViewN<bool>) -> nd.ArrayN<bool> { a.to_array() }
+pub fn c64s(a: nd.ViewN<nd.Complex64>) -> nd.ArrayN<nd.Complex64> { a.to_array() }
+pub fn c128s(a: nd.ViewN<nd.Complex128>) -> nd.ArrayN<nd.Complex128> { a.to_array() }
+
+// Arrays changed in place.
+
+pub fn add_to(mut a: [f64], layout: nd.Layout2, x: f64) {
+    for i in 0..layout.rows { for j in 0..layout.cols { a[layout.at(i, j)] += x } }
+}
+pub fn scale(mut a: [f32], layout: nd.Layout1, by: f32) {
+    for i in 0..layout.len { a[layout.at(i)] = a[layout.at(i)] * by }
+}
+pub fn accumulate(mut into: [f64], at: nd.Layout1, from_: nd.View1<f64>) {
+    for i in 0..at.len { into[at.at(i)] += from_.at(i) }
+}
+
+// A numeric function, which also accepts arrays, and one for several dtypes.
+
+pub fn wave(x: f64, k: f64 = 1.0) -> f64 { (x * k).sin() }
+pub fn total<T: nd.Scalar + std.Copy>(a: nd.View1<T>) -> T {
+    let t: T = nd.Scalar.from_f64(0.0)
+    for i in 0..a.len() { t = t.add(a.at(i)) }
+    t
+}
+
+// Arrays that are copied in both directions.
+
+pub fn clear_row(mut a: nd.Array2<f64>, i: u64) { for j in 0..a.cols() { a.set(i, j, 0.0) } }
+pub fn sizes(all: Vec<nd.Array1<f64>>) -> Vec<u64> { [a.len() for a in all] }

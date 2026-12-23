@@ -1,0 +1,328 @@
+"""NumPy arrays. The Blood side is in packages/arrays.blood."""
+
+import os
+import resource
+import sys
+import time
+
+import arrays
+import numpy as np
+import pytest
+
+
+@pytest.fixture
+def grid():
+    return np.arange(12.0).reshape(3, 4)
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        lambda a: a,
+        lambda a: a.T,
+        lambda a: a[::-1],
+        lambda a: a[::2, ::-2],
+        lambda a: a[1:, 1:3],
+        lambda a: np.asfortranarray(a),
+        lambda a: np.broadcast_to(a[0], (5, 4)),
+        lambda a: a[:0],
+        lambda a: a[1:2, 2:3],
+    ],
+)
+def test_a_view_has_the_elements_of_the_array(grid, view):
+    a = view(grid)
+    got = [[arrays.at2(a, i, j) for j in range(a.shape[1])] for i in range(a.shape[0])]
+    np.testing.assert_array_equal(np.array(got).reshape(a.shape), a)
+    for by_columns in (False, True):
+        copied = arrays.copy2(a, by_columns)
+        np.testing.assert_array_equal(copied, a)
+        assert copied.flags.owndata and copied.flags.writeable
+        assert copied.flags.f_contiguous if by_columns else copied.flags.c_contiguous
+    np.testing.assert_array_equal([arrays.at1(a[:, -1], i) for i in range(a.shape[0])], a[:, -1])
+
+
+def test_arrays_of_any_number_of_dimensions():
+    a = np.arange(120.0).reshape(2, 3, 4, 5).transpose(2, 0, 3, 1)[:, ::-1]
+    assert arrays.shape(a) == list(a.shape)
+    assert arrays.at3(a, [3, 1, 4, 2]) == a[3, 1, 4, 2]
+    assert arrays.shape(np.float64(3)) == [] and arrays.at3(np.array(3.0), []) == 3.0
+    small = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+    np.testing.assert_array_equal(arrays.copy3(small[:, ::-1, ::2]), small[:, ::-1, ::2])
+    seven = np.zeros((1, 2, 1, 2, 1, 2, 1))
+    assert arrays.shape(seven) == [1, 2, 1, 2, 1, 2, 1]
+
+
+def test_element_types():
+    z = np.array([[1 + 2j, 3], [4, 5 - 1j]])
+    assert arrays.trace(z) == 6 + 1j
+    assert arrays.times(1 + 2j, 3 - 1j) == (1 + 2j) * (3 - 1j)
+    assert arrays.times(2, 1.5) == 3 + 0j
+    flipped = arrays.flipped(z.astype(np.complex64))
+    assert flipped.dtype == np.complex64
+    np.testing.assert_array_equal(flipped, z.T)
+    assert arrays.norm(np.array([3j, 4])) == 5.0 == arrays.norm([3j, 4])
+    np.testing.assert_array_equal(arrays.mask([1.0, 3.0], 2.0), [False, True])
+    assert arrays.count_true(np.eye(3, dtype=bool)) == 3
+    assert arrays.copy1(np.array([1, 2], np.int32)).dtype == np.int32
+
+
+def test_what_converts_without_loss_is_converted():
+    assert arrays.at2([[1, 2], [3, 4]], 1, 0) == 3.0
+    assert arrays.at1(np.array([1, 2]), 1) == 2.0
+    assert arrays.at1(np.array([1, 2], np.float32), 1) == 2.0
+    assert arrays.at1(np.array([1.5, 2.5], ">f8"), 1) == 2.5
+    assert arrays.copy1([1, 2]).tolist() == [1, 2]
+    assert arrays.shape([]) == [0]
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "message"),
+    [
+        (lambda: arrays.copy1(np.ones(2)), TypeError, "of int32, got an array of float64"),
+        (lambda: arrays.copy1([1.5]), TypeError, "expected an int, got float"),
+        (lambda: arrays.copy1([2**40]), OverflowError, "out of range"),
+        (lambda: arrays.copy3([[300]]), OverflowError, "300"),
+        (lambda: arrays.at2(np.ones(3), 0, 0), ValueError, "expected 2 dimensions, got 1"),
+        (lambda: arrays.at2("ab", 0, 0), TypeError, "expected a 2-D array of float64, got str"),
+        (lambda: arrays.at2(np.ones((2, 2), "D"), 0, 0), TypeError, "got an array of complex128"),
+        (lambda: arrays.at2(np.ones((2, 2)), 2, 0), RuntimeError, "violated a requires"),
+        (lambda: arrays.clear_row(np.ones((2, 2), "f"), 0), TypeError, "an array of float32"),
+        (lambda: arrays.clear_row([[1.0]], 0), TypeError, "got list"),
+        (lambda: arrays.add_to(np.broadcast_to(1.0, (2, 2)), 1.0), ValueError, "read-only"),
+    ],
+)  # fmt: skip
+def test_unsuitable_arrays_are_refused(call, error, message):
+    with pytest.raises(error, match=message):
+        call()
+
+
+def test_arrays_are_changed_in_place(grid):
+    before = grid.copy()
+    arrays.add_to(grid[::2, ::-1], 10.0)
+    before[::2] += 10.0
+    np.testing.assert_array_equal(grid, before)
+    arrays.accumulate(grid[:, 1], [1.0, 2.0, 3.0])
+    before[:, 1] += [1.0, 2.0, 3.0]
+    np.testing.assert_array_equal(grid, before)
+    arrays.clear_row(grid.T, 1)
+    before[:, 1] = 0.0
+    np.testing.assert_array_equal(grid, before)
+    halved = arrays.halve(np.array([[2, 4]], np.float32))
+    assert halved.dtype == np.float32 and halved.tolist() == [[1.0, 2.0]]
+
+
+def test_arrays_can_lie_between_each_others_elements(grid):
+    swapped = grid.copy()
+    swapped[:, [0, 2]] = swapped[:, [2, 0]]
+    arrays.swap(grid[:, 0], grid[:, 2])
+    np.testing.assert_array_equal(grid, swapped)
+    arrays.accumulate(grid[:, 1], grid[::-1, 0])
+    swapped[:, 1] += swapped[::-1, 0]
+    np.testing.assert_array_equal(grid, swapped)
+
+
+def test_memory_that_is_changed_cannot_be_read_too(grid):
+    with pytest.raises(ValueError, match="changes 'into', which shares memory with 'from_'"):
+        arrays.accumulate(grid[0], grid[0, ::-1])
+    arrays.accumulate(grid[0], grid[1])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_a_generic_function_keeps_the_dtype(dtype):
+    a = np.arange(6).reshape(2, 3).astype(dtype)
+    if a.dtype.kind == "c":
+        a *= 1 + 1j
+    assert arrays.total(a) == a.sum()
+
+
+def test_a_generic_function_picks_a_version():
+    assert arrays.scaled(2.0, np.ones(2, np.float32)).dtype == np.float32
+    assert arrays.scaled(a=np.ones(2, np.float64), by=2).dtype == np.float64
+    assert arrays.scaled(2, [1, 2]).tolist() == [2.0, 4.0]
+    assert arrays.total([[1, 2j]]) == 1 + 2j
+    assert arrays.total(np.ones((2, 2), int)) == 4.0
+    with pytest.raises(TypeError, match="got an array of complex128"):
+        arrays.scaled(1.0, np.ones(2, complex))
+
+
+def test_arrays_inside_other_values():
+    parts = arrays.split(np.array([1.0, 5.0, 2.0]), 3.0)
+    assert (parts.low.tolist(), parts.high.tolist(), parts.at) == ([1.0, 2.0], [5.0], 3.0)
+    assert arrays.joined(parts).tolist() == [1.0, 2.0, 5.0]
+    assert arrays.sizes([np.ones((2, 3)), [[1, 2]]]) == [(2, 3), (1, 2)]
+    small, large = np.ones((2, 3)), np.broadcast_to(np.ones(1), (10**7, 10**7))
+    users = sys.getrefcount(small)
+    with pytest.raises(MemoryError):
+        arrays.sizes([small, large])
+    assert sys.getrefcount(small) == users
+    assert arrays.sizes([np.ones((2, 3))]) == [(2, 3)]
+
+
+def test_arrays_that_stay_in_blood():
+    points = np.array([[0.0, 1.0], [1.0, 3.0], [4.0, 0.0]])
+    curve = arrays.Curve(points)
+    xs = np.linspace(0, 4, 50)
+    np.testing.assert_allclose(curve.at(xs), np.interp(xs, *points.T))
+    np.testing.assert_array_equal(curve.points(), points)
+    with pytest.raises(ValueError, match="^row 1 isn't to the right of the last$"):
+        arrays.Curve(points[::-1])
+    with pytest.raises(ValueError, match=r"requires c.points.rows\(\) >= 2"):
+        arrays.Curve(points[:1]).at(xs)
+
+
+def test_parallel_work_on_an_array():
+    a = np.random.default_rng(0).random((123, 45))
+    np.testing.assert_array_equal(arrays.squares(a.T), a.T**2)
+    assert arrays.squares(a[:0]).shape == (0, 45)
+
+
+def test_fixed_arrays():
+    body = arrays.moved(arrays.Body([1, 2, 3], b"ab"), np.ones(3))
+    assert body == arrays.Body([2.0, 3.0, 4.0], b"ab")
+    assert arrays.swapped(np.arange(4, dtype="i4").reshape(2, 2)) == [[0, 2], [1, 3]]
+    with pytest.raises(ValueError, match="'by': expected 3 items, got 2"):
+        arrays.moved(body, [1, 2])
+    with pytest.raises(ValueError, match="'m': expected 2 items, got 1"):
+        arrays.swapped([[1, 2], [3]])
+
+
+@pytest.mark.parametrize("shape", [(3, 4), (300, 400)])
+def test_a_returned_array_belongs_to_python(shape):
+    a = np.arange(float(np.prod(shape))).reshape(shape)
+    for by_columns in (False, True):
+        b = arrays.copy2(a, by_columns)
+        assert b.flags.writeable and b.flags.aligned
+        b[0, 0] = -1.0
+        part = b[1:]
+        del b
+        np.testing.assert_array_equal(part, a[1:])
+    n = np.zeros((20, 30, 40), np.uint8)
+    np.testing.assert_array_equal(arrays.copy3(n), n)
+
+
+def test_a_returned_array_is_freed():
+    a = np.ones((1000, 1000))
+    unit = 1 if sys.platform == "darwin" else 1024
+    arrays.copy2(a)
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+    for _ in range(100):
+        arrays.copy2(a)
+    assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit - before < 10 * a.nbytes
+
+
+def test_an_array_inside_an_object_that_never_changes_is_seen_in_place():
+    curve = arrays.Curve([[0.0, 1.0], [1.0, 3.0]])
+    points = curve.points()
+    assert np.shares_memory(points, curve.points())
+    with pytest.raises(ValueError, match="read-only"):
+        points[0, 0] = 5.0
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        points.flags.writeable = True
+    del curve
+    assert points.tolist() == [[0.0, 1.0], [1.0, 3.0]]
+
+
+def test_an_array_inside_an_object_that_changes_is_copied():
+    seen = arrays.Histogram(3)
+    before = seen.counts()
+    seen.add(1)
+    assert before.tolist() == [0, 0, 0] and seen.counts().tolist() == [0, 1, 0]
+
+
+def test_an_object_outlives_a_broken_contract():
+    seen = arrays.Histogram(2)
+    with pytest.raises(ValueError, match=r"add\(\) requires value < h.counts.len\(\)"):
+        seen.add(2)
+    seen.add(1)
+    assert seen.counts().tolist() == [0, 1]
+
+
+def test_a_function_of_numbers_takes_arrays():
+    x = np.linspace(-3, 3, 2001)
+    np.testing.assert_allclose(arrays.wave(x), np.sin(x))
+    np.testing.assert_allclose(arrays.wave(x, shift=x[::-1], k=2), np.sin(2 * x + x[::-1]))
+    for n in range(1, 50):
+        np.testing.assert_array_equal(arrays.is_even(np.arange(n)), np.arange(n) % 2 == 0)
+    turned = arrays.turned(np.array([1, 2j], np.complex64))
+    assert turned.dtype == np.complex64 and turned.tolist() == [1j, -2]
+    assert isinstance(arrays.wave(np.float64(1.0)), float)
+    assert arrays.wave(np.ones(1)).shape == (1,)
+
+
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        [(3, 4), (4,)],
+        [(3, 1), (1, 4)],
+        [(2, 3, 4), (3, 1), (2, 1, 1)],
+        [(1, 1), (1,)],
+        [(0, 4), (4,)],
+        [(300, 200), (300, 1)],
+        [(5, 1, 6, 1, 2), (7, 1, 3, 1)],
+    ],
+)
+@pytest.mark.parametrize("view", [np.asarray, np.asfortranarray, lambda a: a[::-1]])
+def test_arrays_broadcast(shapes, view):
+    rng = np.random.default_rng(0)
+    given = [view(rng.random(shape)) for shape in shapes]
+    x, k, shift = (*given, 0.25)[:3] if len(given) < 3 else given
+    got = arrays.wave(x, k, shift)
+    want = np.sin(x * k + shift)
+    assert got.shape == want.shape
+    np.testing.assert_allclose(got, want)
+
+
+def test_a_function_of_numbers_for_several_dtypes():
+    x = np.arange(4, dtype=np.float32)
+    assert arrays.clamped(x, 2.0).dtype == np.float32
+    assert arrays.clamped(x.astype(float), x[::-1]).tolist() == [0, 1, 1, 0]
+    assert arrays.clamped(3.0, 2.0) == 2.0
+
+
+def test_a_method_takes_arrays():
+    curve = arrays.Curve([[0.0, 0.0], [1.0, 2.0]])
+    x = np.linspace(0, 1, 5000).reshape(50, 100)
+    np.testing.assert_allclose(curve.height(x), 2 * x)
+    assert curve.height(0.5) == 1.0
+
+
+def test_elements_that_a_function_refuses():
+    x = np.ones(2_000_000)
+    with pytest.raises(ValueError, match=r"root\(\) requires x >= 0.0"):
+        arrays.root(np.where(np.arange(x.size) == x.size - 1, -1.0, x))
+    x[[70, 90]] = 0.0
+    with pytest.raises(arrays.ValueError, match="1 / 0"):
+        arrays.reciprocal(x)
+    i = np.zeros(2_000_000, np.uint64)
+    assert set(arrays.picked(i)) == {10}
+    i[-5] = 3
+    with pytest.raises(IndexError, match="index 3 out of bounds for len 3"):
+        arrays.picked(i)
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "message"),
+    [
+        (lambda: arrays.wave(np.ones(3), np.ones(4)), ValueError, r"'k': shape \(4,\) doesn't"),
+        (lambda: arrays.wave([1.0]), TypeError, "'x': expected a float, got list"),
+        (lambda: arrays.wave(np.array(["a"])), TypeError, "got an array of <U1"),
+        (lambda: arrays.wave(np.ones(3), "a"), TypeError, "'k': expected a float, got str"),
+        (lambda: arrays.wave(np.ones(3), 1, 2, 3), TypeError, "takes 3 arguments but 4 were"),
+        (lambda: arrays.is_even(np.array([2, -1])), OverflowError, "out of range for uint32"),
+        (lambda: arrays.is_even(np.ones(2)), TypeError, "expected an array of uint32"),
+    ],
+)
+def test_arrays_that_do_not_fit(call, error, message):
+    with pytest.raises(error, match=message):
+        call()
+
+
+def test_costly_functions_use_every_core():
+    x = np.random.default_rng(0).random(400)
+    start = time.perf_counter()
+    one = [arrays.steps(v, 20_000) for v in x.tolist()]
+    alone = time.perf_counter() - start
+    start = time.perf_counter()
+    all_at_once = arrays.steps(x, 20_000)
+    assert time.perf_counter() - start < alone or os.cpu_count() == 1
+    np.testing.assert_array_equal(one, all_at_once)

@@ -1,0 +1,14 @@
+namespace deep.measure
+
+pub const TINY: f64 = 1e-12
+
+pub fn size(a: nd.View2<f64>, kind: deep.Size) -> f64 {
+    let so_far = 0.0
+    for i in 0..a.rows() {
+        for j in 0..a.cols() {
+            let x = a.at(i, j).abs()
+            so_far = match kind { .Total => so_far + x, .Most => if x > so_far { x } else { so_far } }
+        }
+    }
+    so_far
+}

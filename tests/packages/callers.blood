@@ -1,0 +1,98 @@
+/// Blood that calls Python.
+namespace callers
+
+// Callbacks.
+
+pub fn integrate(f: f64 -> f64, a: f64, b: f64, n: u64 = 1000) -> f64 {
+    let h = (b - a) / n.to_f64()
+    let total = 0.0
+    for i in 0..n { total += f(a + (i.to_f64() + 0.5) * h) }
+    total * h
+}
+pub fn kept(xs: Vec<str>, keep: str -> bool fails E) -> Vec<str> fails E {
+    let out: Vec<str> = []
+    for x in xs { if keep(x)? { out.push(x.clone()) } }
+    out
+}
+pub fn each(n: i64, visit: (i64, Option<str>) -> ()) { for i in 0..n { visit(i, if i % 2 == 0 { .Some("even") } else { .None }) } }
+pub fn sorted_by(xs: Vec<i64>, less: (i64, i64) -> bool) -> Vec<i64> {
+    let out = xs.clone()
+    out.sort_by { a, b => if less(a, b) { .Less } else if less(b, a) { .Greater } else { .Equal } }
+    out
+}
+
+/// Sets every element to the result of `next` for its index.
+pub fn fill(mut a: [f64], at: nd.Layout1, next: u64 -> f64) { for i in 0..at.len { a[at.at(i)] = next(i) } }
+
+/// One step of a Runge-Kutta integrator.
+pub fn rk2(f: (f64, nd.View1<f64>) -> nd.Array1<f64>, t: f64, y: nd.View1<f64>, h: f64) -> nd.Array1<f64> {
+    let k = f(t, y)
+    let mid = y.to_array()
+    for i in 0..y.len() { mid.set(i, y.at(i) + 0.5 * h * k.at(i)) }
+    let slope = f(t + 0.5 * h, mid.view())
+    let out = y.to_array()
+    for i in 0..y.len() { out.set(i, y.at(i) + h * slope.at(i)) }
+    out
+}
+
+pub struct Solver { priv steps: u64 }
+pub fn Solver.new() -> Solver { Solver { steps: 0 } }
+pub fn Solver.steps(s: Solver) -> u64 { s.steps }
+/// Halves the interval until it is within `tol` of where `f` changes sign.
+pub fn Solver.bisect(mut s: Solver, f: f64 -> f64, move bracket: (f64, f64), tol: f64 = 1e-9) -> f64 {
+    let (low, high) = bracket
+    while high - low > tol {
+        let mid = (low + high) / 2.0
+        s.steps += 1
+        if (f(mid) < 0.0) == (f(low) < 0.0) { low = mid } else { high = mid }
+    }
+    low
+}
+
+// Python objects.
+
+pub fn real_part(o: python.Object) -> f64 needs { python.Python } fails { python.Error } { o.attr("real")?.to_f64()? }
+pub fn title(o: python.Object) -> str needs { python.Python } fails { python.Error } {
+    "${o.type_name()?} ${o.repr()?} ${o.len() ?? 0}"
+}
+pub fn total(xs: python.Object) -> i64 needs { python.Python } fails { python.Error } {
+    let sum: i64 = 0
+    for x in xs.items()? { sum += x.to_i64()? }
+    sum
+}
+pub fn build(n: i64) -> python.Object needs { python.Python } fails { python.Error } {
+    let numbers = python.list([python.int(n)?, python.float(0.5)?, python.none(), python.bool(true)])?
+    let pair = python.tuple([python.str("é")?, python.bytes(b"\x00\xff")?])?
+    let d = python.dict([(python.str("numbers")?, numbers)])?
+    d.set_item(python.str("pair")?, pair)?
+    d
+}
+pub fn dumps(o: python.Object, indent: i64) -> str needs { python.Python } fails { python.Error } {
+    let dumps = python.import_module("json")?.attr("dumps")?
+    dumps.call_named([o], [("indent", python.int(indent)?)])?.to_str()?
+}
+pub fn lookup(d: python.Object, key: python.Object) -> Option<python.Object> needs { python.Python } fails { python.Error } {
+    let found = try { d.item(key)? } catch {
+        e => {
+            if e.is("KeyError")? { return .None }
+            fail e
+        }
+    }
+    .Some(found)
+}
+pub fn double(n: i64) -> i64 needs { python.Python } fails { python.Error } {
+    if n < 0 { fail python.error("ValueError", "n is negative") }
+    python.release() { n * 2 }
+}
+pub fn rename(o: python.Object, name: str) needs { python.Python } fails { python.Error } { o.set_attr("name", python.str(name)?)? }
+pub fn all_equal(xs: Vec<python.Object>) -> bool needs { python.Python } fails { python.Error } {
+    for x in xs { if !x.equals(xs[0])? { return false } }
+    true
+}
+pub fn wait() needs { python.Python } fails { python.Error } { while true { python.check_signals()? } }
+
+pub struct Keeper { priv o: python.Object }
+pub fn Keeper.new(o: python.Object) -> Keeper needs { python.Python } { Keeper { o } }
+pub fn Keeper.get(k: Keeper) -> python.Object needs { python.Python } { k.o }
+
+pub fn unmarked(o: python.Object) -> u64 { 1 }

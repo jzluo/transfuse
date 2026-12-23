@@ -1,0 +1,7 @@
+/// A package of several namespaces.
+namespace deep
+
+pub enum Size { Total, Most }
+pub fn version() -> str { "1" }
+pub fn size(a: nd.View2<f64>, kind: Size = .Total) -> f64 { deep.measure.size(a, kind) }
+test "there is a version" { assert version() == "1" }

@@ -1,0 +1,78 @@
+/// Functions for `transfuse.testing` to call: some accept every type of value, and some trap.
+namespace tried
+
+// One parameter for each type, and no way to fail.
+
+pub fn numbers(a: i8, b: i16, c: i32, d: i64, e: u8, f: u16, g: u32, h: u64, i: f16, j: f32, k: f64, l: bool, m: nd.Complex64, n: nd.Complex128, o: std.bigint.BigInt) {}
+pub fn texts(a: str, b: [u8], c: Vec<u8>, d: [u8; 4], e: std.bytes.Bytes, f: std.path.OsPath, g: exact.Fraction, h: exact.Decimal) {}
+pub fn times(a: std.time.Date, b: std.time.TimeOfDay, c: std.time.DateTime, d: std.time.Timestamp, e: std.time.Duration, f: nd.DateTime64, g: nd.TimeDelta64) {}
+pub fn names(a: std.Uuid, b: std.sys.Ipv4Addr, c: std.sys.Ipv6Addr, d: std.sys.IpAddr) {}
+pub fn containers(a: [i64], b: Vec<str>, c: [f64; 3], d: Option<i64>, e: (i64, str), f: Map<str, Vec<i64>>, g: Set<i64>, h: std.OrderedMap<i64, bool>, i: std.BTreeMap<str, i64>, j: std.BTreeSet<i64>, k: std.VecDeque<f64>, l: std.Box<i64>) {}
+pub fn objects(a: python.Slice, b: python.Kept, c: f64 -> i64) -> i64 { c(1.0) }
+pub fn views(a: nd.View1<f64>, b: nd.View2<i32>, c: nd.ViewN<bool>, d: nd.Array2<nd.Complex64>, e: nd.View1<nd.DateTime64>) {}
+pub fn changed(mut a: [f64], layout: nd.Layout2, mut b: [u8], mut c: Vec<i64>, mut d: Map<str, i64>, mut e: nd.Array1<f32>) {}
+
+// The package's own types.
+
+pub type Percent = u64 where self <= 100
+pub enum Side { Left, Right }
+pub struct Place { pub x: f64, pub side: Side, pub tags: Vec<str> = [] }
+pub enum Shape { Dot, Circle { at: Place, radius: Percent }, Group(Vec<Shape>) }
+/// @python type Index = int | str
+pub enum Index { At(i64), Named(str) }
+pub struct Folder { pub name: str, pub folders: Vec<Folder>, pub above: Option<std.Box<Folder>> }
+pub fn own(a: Percent, b: Side, c: Place, d: Shape, e: Index, f: Vec<Folder>) {}
+
+/// Counts up to its limit.
+pub struct Meter { priv at: u64, pub limit: u64 }
+pub fn Meter.new(limit: u64) -> Meter requires limit > 0 && limit % 2 == 0 { Meter { at: 0, limit } }
+pub fn Meter.add(mut m: Meter, by: u64) -> u64 {
+    assert by != m.limit
+    m.at = by
+    m.at
+}
+pub fn meters(a: Vec<Meter>, b: Option<Meter>) -> u64 { a.len() }
+
+/// @python def spread(first, /, *rest, scale, **named)
+pub fn spread(first: i64, rest: Vec<i64>, scale: i64, named: Map<str, i64>) -> u64 { rest.len() + named.len() }
+pub fn smallest<T: nd.Real + std.Copy>(a: nd.View1<T>, or_else: T) -> T requires a.len() > 0 { a.at(0) }
+
+// Rules, and errors that are expected.
+
+pub fn between(x: i64, low: i64, high: i64) -> i64 requires low <= high requires low >= -10 {
+    if x < low { low } else { if x > high { high } else { x } }
+}
+pub fn at(xs: Vec<i64>, i: u64) -> i64 requires i < xs.len() { xs[i] }
+pub fn first(xs: Vec<i64>) -> i64 fails { std.NotFound } { xs.get(0)? }
+
+// Mistakes.
+
+pub fn third(xs: Vec<i64>) -> i64 { xs[2] }
+pub fn steps(n: u64) -> u64 {
+    let at = n
+    let steps: u64 = 0
+    while at != 1 {
+        at = if at % 2 == 0 { at / 2 } else { 3 * at + 1 }
+        steps += 1
+    }
+    steps
+}
+pub fn depth(n: u64) -> u64 { if n == 0 { 0 } else { 1 + depth(n - 1) } }
+
+// Functions that aren't called, or only with small numbers.
+
+pub service Source default Source.Live { fn read() -> u64 }
+pub layer Source.Live: Source needs { std.sys.Clock } { fn read() -> u64 { std.sys.Clock.now() } }
+pub fn sample() -> u64 needs { Source, std.sys.Clock } { Source.read() }
+pub service Prices { fn of(name: str) -> f64 }
+pub fn price(name: str) -> f64 needs { Prices } { Prices.of(name) }
+pub fn size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)?.len() }
+pub fn squares(xs: Vec<u32>) -> Vec<u64> needs { std.tasks.Tasks } {
+    std.tasks.par_map(xs, { x => x.to_u64() * x.to_u64() })
+}
+pub fn blank(size: u64) -> nd.Array1<f64> { nd.Array1.filled<f64>(size, 0.0) }
+pub fn repeat(word: str, times: u32) -> u64 {
+    let out = ""
+    for _ in 0..times { out.push(word) }
+    out.len()
+}

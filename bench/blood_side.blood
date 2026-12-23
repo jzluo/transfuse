@@ -1,0 +1,37 @@
+/// The functions in rust/src/lib.rs, written in Blood.
+namespace blood_side
+
+pub fn add(a: i64, b: i64) -> i64 { a + b }
+
+pub fn total(xs: [f64]) -> f64 {
+    let sum = 0.0
+    for x in xs { sum += x }
+    sum
+}
+
+pub fn scale(mut xs: [f64], by: f64) { for i in 0..xs.len { xs[i] = xs[i] * by } }
+
+pub fn upper(s: str) -> str { std.text.ascii_upper_str(s) }
+
+pub fn squares(n: u64) -> Vec<u64> { [i * i for i in 0..n] }
+
+pub fn mandelbrot(width: u64, height: u64, limit: u32) -> u64 {
+    let inside: u64 = 0
+    for row in 0..height {
+        for col in 0..width {
+            let cr = col.to_f64() / width.to_f64() * 3.0 - 2.0
+            let ci = row.to_f64() / height.to_f64() * 2.0 - 1.0
+            let zr: f64 = 0.0
+            let zi: f64 = 0.0
+            let i: u32 = 0
+            while i < limit && zr * zr + zi * zi <= 4.0 {
+                let next = zr * zr - zi * zi + cr
+                zi = 2.0 * zr * zi + ci
+                zr = next
+                i += 1
+            }
+            if i == limit { inside += 1 }
+        }
+    }
+    inside
+}

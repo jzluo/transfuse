@@ -1,0 +1,932 @@
+/// Python objects in Blood.
+///
+/// A function that uses Python objects declares `needs { python.Python }`, and holds the GIL while
+/// it runs, except inside `python.release`. Python exceptions are `python.Error`s. A function that
+/// fails with one raises the original exception.
+///
+/// In a program, which `transfuse run` starts, objects belong to the call of `main`.
+namespace python
+
+/// A Python object. It is valid until the call or the `python.tidy` that created it returns.
+@derive(Copy)
+pub struct Object {
+    priv id: u64
+}
+
+/// A Python object that a value can keep after the call.
+///
+/// If a struct has a field of this type, the struct's Python object holds a reference to the object
+/// in it, which Python's garbage collector can follow. A function can take and return a `Kept`
+/// without `needs { python.Python }`, but it needs that to use the object. Two are equal if they
+/// are the same object.
+@derive(Copy, Eq, Hash)
+pub struct Kept {
+    priv id: u64
+}
+
+/// What `x[start:stop:step]` passes to a `__getitem__`. A part that was left out is `.None`.
+@derive(Copy, Eq)
+pub struct Slice {
+    pub start: Option<i64> = .None
+    pub stop: Option<i64> = .None
+    pub step: Option<i64> = .None
+}
+
+/// The indexes that it selects from a sequence of `len`, in order.
+pub fn Slice.over(s: Slice, len: u64) -> Vec<u64> requires (s.step ?? 1) != 0 {
+    let step = s.step ?? 1
+    let n = len.to_i64()
+    let low: i64 = if step > 0 { 0 } else { -1 }
+    let high = if step > 0 { n } else { n - 1 }
+    let at = if s.start is .Some(x) { bounded(x, n, low, high) } else if step > 0 { low } else { high }
+    let end = if s.stop is .Some(x) { bounded(x, n, low, high) } else if step > 0 { high } else { low }
+    let out: Vec<u64> = []
+    while if step > 0 { at < end } else { at > end } {
+        out.push(at.to_u64())
+        // Adding a step past the end can overflow.
+        if step > n || step < -n { return out }
+        at += step
+    }
+    out
+}
+
+/// The index for a slice's `x` in a sequence of `n`, counting from the end if it is negative.
+priv fn bounded(x: i64, n: i64, low: i64, high: i64) -> i64 {
+    std.num.max(low, std.num.min(if x < 0 { x + n } else { x }, high))
+}
+
+/// The parts of a slice as the bridge passes them: three numbers, and which of them were given.
+pub fn Slice.part(s: Slice, i: u64) -> i64 {
+    match i {
+        0 => s.start ?? 0,
+        1 => s.stop ?? 0,
+        2 => s.step ?? 0,
+        _ => {
+            let given: i64 = if s.start.is_some() { 1 } else { 0 }
+            if s.stop.is_some() { given += 2 }
+            if s.step.is_some() { given += 4 }
+            given
+        }
+    }
+}
+
+pub fn Slice.from_parts(p: [i64]) -> Slice requires p.len == 4 {
+    Slice {
+        start: if p[3] & 1 != 0 { .Some(p[0]) } else { .None }
+        stop: if p[3] & 2 != 0 { .Some(p[1]) } else { .None }
+        step: if p[3] & 4 != 0 { .Some(p[2]) } else { .None }
+    }
+}
+
+/// An exception that Python raised.
+pub struct Error {
+    priv id: u64
+}
+
+pub extern service Python {
+    // Per-call object table and GIL helpers from objects.h (objects are referenced by id).
+    priv fn is_ready() -> bool = "tfpy_is_ready"
+    priv fn address(id: u64) -> u64 = "tfpy_address"
+    priv fn hold(o: u64) -> u64 = "tfpy_hold"
+    priv fn caught() -> u64 = "tfpy_caught"
+    priv fn mark() -> u64 = "tfpy_mark"
+    priv fn sweep(from: u64) = "tfpy_sweep"
+    priv fn failure(from: u64) -> u64 = "tfpy_failure"
+    priv fn keep(id: u64) -> u64 = "tfpy_keep"
+    priv fn kept(id: u64) -> u64 = "tfpy_kept"
+    priv fn release() = "tfpy_release"
+    priv fn acquire() = "tfpy_acquire"
+    priv fn known(which: u32) -> u64 = "tfpy_known"
+    priv fn type_of(o: u64) -> u64 = "tfpy_type_of"
+    priv fn flags_of(o: u64) -> u64 = "tfpy_flags_of"
+    priv fn format_of(mut view: Buffer) -> std.ffi.CStr = "tfpy_format_of"
+
+    // Python's C API (raw `PyObject*` pointers cast to u64, with 0 for NULL).
+    priv fn decref(o: u64) = "Py_DecRef"
+    priv fn incref(o: u64) = "Py_IncRef"
+    priv fn raise(kind: u64, value: u64) = "PyErr_SetObject"
+    priv fn occurred() -> u64 = "PyErr_Occurred"
+    priv fn clear() = "PyErr_Clear"
+    priv fn unraisable(o: u64) = "PyErr_WriteUnraisable"
+    priv fn signals() -> i32 = "PyErr_CheckSignals"
+    priv fn traceback(o: u64) -> u64 = "PyException_GetTraceback"
+    priv fn import_module(name: u64) -> u64 = "PyImport_Import"
+    priv fn get(o: u64, name: u64) -> u64 = "PyObject_GetAttr"
+    priv fn set(o: u64, name: u64, value: u64) -> i32 = "PyObject_SetAttr"
+    priv fn call(o: u64, args: u64, named: u64) -> u64 = "PyObject_Call"
+    priv fn item(o: u64, key: u64) -> u64 = "PyObject_GetItem"
+    priv fn set_item(o: u64, key: u64, value: u64) -> i32 = "PyObject_SetItem"
+    priv fn del_item(o: u64, key: u64) -> i32 = "PyObject_DelItem"
+    priv fn size(o: u64) -> i64 = "PyObject_Size"
+    priv fn iter(o: u64) -> u64 = "PyObject_GetIter"
+    priv fn is_iterator(o: u64) -> i32 = "PyIter_Check"
+    priv fn next(o: u64) -> u64 = "PyIter_Next"
+    priv fn contains(o: u64, value: u64) -> i32 = "PySequence_Contains"
+    priv fn truth(o: u64) -> i32 = "PyObject_IsTrue"
+    priv fn is_instance(o: u64, cls: u64) -> i32 = "PyObject_IsInstance"
+    priv fn str_of(o: u64) -> u64 = "PyObject_Str"
+    priv fn repr_of(o: u64) -> u64 = "PyObject_Repr"
+    priv fn name_of(kind: u64) -> u64 = "PyType_GetName"
+    priv fn compare(a: u64, b: u64, how: i32) -> u64 = "PyObject_RichCompare"
+    priv fn same(a: u64, b: u64, how: i32) -> i32 = "PyObject_RichCompareBool"
+    priv fn add(a: u64, b: u64) -> u64 = "PyNumber_Add"
+    priv fn subtract(a: u64, b: u64) -> u64 = "PyNumber_Subtract"
+    priv fn multiply(a: u64, b: u64) -> u64 = "PyNumber_Multiply"
+    priv fn divide(a: u64, b: u64) -> u64 = "PyNumber_TrueDivide"
+    priv fn floor_divide(a: u64, b: u64) -> u64 = "PyNumber_FloorDivide"
+    priv fn remainder(a: u64, b: u64) -> u64 = "PyNumber_Remainder"
+    priv fn matrix_multiply(a: u64, b: u64) -> u64 = "PyNumber_MatrixMultiply"
+    priv fn power(a: u64, b: u64, modulus: u64) -> u64 = "PyNumber_Power"
+    priv fn bit_and(a: u64, b: u64) -> u64 = "PyNumber_And"
+    priv fn bit_or(a: u64, b: u64) -> u64 = "PyNumber_Or"
+    priv fn bit_xor(a: u64, b: u64) -> u64 = "PyNumber_Xor"
+    priv fn shift_left(a: u64, b: u64) -> u64 = "PyNumber_Lshift"
+    priv fn shift_right(a: u64, b: u64) -> u64 = "PyNumber_Rshift"
+
+    priv fn new_int(x: i64) -> u64 = "PyLong_FromLongLong"
+    priv fn new_float(x: f64) -> u64 = "PyFloat_FromDouble"
+    priv fn new_text(@ptr x: [u8], len: i64, errors: std.ffi.CStr) -> u64 = "PyUnicode_DecodeUTF8"
+    priv fn new_bytes(@ptr x: [u8], len: i64) -> u64 = "PyBytes_FromStringAndSize"
+    priv fn new_tuple(len: i64) -> u64 = "PyTuple_New"
+    priv fn new_list(len: i64) -> u64 = "PyList_New"
+    priv fn new_dict() -> u64 = "PyDict_New"
+    priv fn fill_tuple(o: u64, i: i64, value: u64) -> i32 = "PyTuple_SetItem"
+    priv fn fill_list(o: u64, i: i64, value: u64) -> i32 = "PyList_SetItem"
+    priv fn fill_dict(o: u64, key: u64, value: u64) -> i32 = "PyDict_SetItem"
+    priv fn tuple_of(o: u64) -> u64 = "PySequence_Tuple"
+    priv fn tuple_len(o: u64) -> i64 = "PyTuple_Size"
+    priv fn tuple_at(o: u64, i: i64) -> u64 = "PyTuple_GetItem"
+    priv fn index(o: u64) -> u64 = "PyNumber_Index"
+    priv fn int_of(o: u64) -> i64 = "PyLong_AsLongLong"
+    priv fn float_of(o: u64) -> f64 = "PyFloat_AsDouble"
+    priv fn text_of(o: u64, mut len: i64) -> u64 = "PyUnicode_AsUTF8AndSize"
+    priv fn bytes_of(o: u64) -> u64 = "PyBytes_FromObject"
+    priv fn bytes_at(o: u64) -> u64 = "PyBytes_AsString"
+    priv fn bytes_len(o: u64) -> i64 = "PyBytes_Size"
+    priv fn copy(@ptr mut into: [u8], from: u64, len: u64) -> u64 = "memcpy"
+
+    priv fn is_buffer(o: u64) -> i32 = "PyObject_CheckBuffer"
+    priv fn get_buffer(o: u64, mut view: Buffer, how: i32) -> i32 = "PyObject_GetBuffer"
+    priv fn release_buffer(mut view: Buffer) = "PyBuffer_Release"
+    priv fn write_f64(into: u64, @ptr from: [f64], size: u64) -> u64 = "memcpy"
+    priv fn write_i64(into: u64, @ptr from: [i64], size: u64) -> u64 = "memcpy"
+    // Copy a Py_buffer into a contiguous row-major slice.
+    priv fn read_i8(@ptr mut into: [i8], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_i16(@ptr mut into: [i16], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_i32(@ptr mut into: [i32], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_i64(@ptr mut into: [i64], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_u8(@ptr mut into: [u8], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_u16(@ptr mut into: [u16], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_u32(@ptr mut into: [u32], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_u64(@ptr mut into: [u64], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_f32(@ptr mut into: [f32], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+    priv fn read_f64(@ptr mut into: [f64], mut view: Buffer, len: i64, order: i8) -> i32 = "PyBuffer_ToContiguous"
+}
+
+// Indexes for `Python.known`, matching `tfpy_known` in objects.h.
+priv const NONE: u32 = 0
+priv const FALSE: u32 = 1
+priv const TRUE: u32 = 2
+priv const TYPE_ERROR: u32 = 3
+priv const VALUE_ERROR: u32 = 4
+priv const RUNTIME_ERROR: u32 = 5
+priv const OVERFLOW_ERROR: u32 = 6
+
+// `Py_TPFLAGS_*` subclass flags for built-in types.
+priv const IS_LIST: u64 = 1 << 25
+priv const IS_TUPLE: u64 = 1 << 26
+priv const IS_BYTES: u64 = 1 << 27
+priv const IS_STR: u64 = 1 << 28
+priv const IS_EXCEPTION: u64 = 1 << 30
+
+// Ids refer to objects that the running call holds. The C code checks each one, so an invalid id is
+// an error instead of a bad pointer. The generated bridge uses these.
+pub fn Object.from_id(id: u64) -> Object { Object { id } }
+pub fn Object.id(o: Object) -> u64 { o.id }
+pub fn Error.id(e: Error) -> u64 { e.id }
+pub fn Kept.from_id(id: u64) -> Kept { Kept { id } }
+pub fn Kept.id(k: Kept) -> u64 { k.id }
+
+/// Owned reference to a Python object not yet registered on the call frame.
+priv linear struct Ref { at: u64 }
+
+/// Wraps a new C-API reference, failing with the active Python exception if `at` is 0.
+priv fn new(at: u64) -> Ref needs { Python } fails { Error } {
+    if at == 0 { fail raised() }
+    Ref { at }
+}
+
+priv fn Ref.drop(move r: Ref) needs { Python } {
+    let Ref { at } = move r
+    Python.decref(at)
+}
+
+/// Registers `r` on the call frame and returns its `Object` handle.
+priv fn Ref.held(move r: Ref) -> Object needs { Python } fails { Error } {
+    let Ref { at } = move r
+    let id = Python.hold(at)
+    if id == 0 { fail raised() }
+    Object { id }
+}
+
+/// Captures the active Python exception (or an invalid `Error` if the GIL isn't held).
+priv fn raised() -> Error needs { Python } { Error { id: Python.caught() } }
+
+/// Raises and captures a built-in exception identified by `kind` (from `Python.known`).
+priv fn wrong(kind: u32, why: str) -> Error needs { Python } {
+    let text = try { new_text(why)? } catch { e => return e }
+    Python.raise(Python.known(kind), text.at)
+    (move text).drop()
+    raised()
+}
+
+/// Fails if the GIL isn't held.
+priv fn ready() needs { Python } fails { Error } { if !Python.is_ready() { fail raised() } }
+
+/// Fails with the active exception if `status < 0`; otherwise returns whether `status > 0`.
+priv fn check(status: i32) -> bool needs { Python } fails { Error } {
+    if status < 0 { fail raised() }
+    status > 0
+}
+
+/// Resolves `o` to its borrowed `PyObject*`, failing if invalid or the GIL isn't held.
+priv fn Object.address(o: Object) -> u64 needs { Python } fails { Error } {
+    let at = Python.address(o.id)
+    if at == 0 { fail raised() }
+    at
+}
+
+/// Registers a new C-API reference on the call frame, or fails with the active exception.
+priv fn hold(at: u64) -> Object needs { Python } fails { Error } { new(at)?.held()? }
+
+priv fn new_text(x: [u8]) -> Ref needs { Python } fails { Error } {
+    ready()?
+    new(Python.new_text(x, x.len.to_i64(), c"replace"))?
+}
+
+/// Builds a Python tuple from `items`.
+priv fn packed(items: [Object]) -> Ref needs { Python } fails { Error } {
+    ready()?
+    let out = new(Python.new_tuple(items.len.to_i64()))?
+    errdefer (move out).drop()
+    for i in 0..items.len {
+        let item = items[i].address()?
+        Python.incref(item)
+        let _ = check(Python.fill_tuple(out.at, i.to_i64(), item))?
+    }
+    out
+}
+
+priv fn is_kind(o: u64, flags: u64) -> bool needs { Python } { Python.flags_of(o) & flags != 0 }
+
+/// `import name`. Returns the module itself even if the name has dots.
+pub fn import_module(name: str) -> Object needs { Python } fails { Error } {
+    let text = new_text(name)?
+    defer (move text).drop()
+    hold(Python.import_module(text.at))? // PyImport_Import returns the leaf module
+}
+
+/// A built-in function or type, such as `open` or `range`.
+pub fn builtin(name: str) -> Object needs { Python } fails { Error } { import_module("builtins")?.attr(name)? }
+
+/// The value of a Python expression, with `names` for objects in it:
+/// `python.eval("x[1:]", [("x", x)])`.
+pub fn eval(code: str, move names: Vec<(str, Object)> = []) -> Object needs { Python } fails { Error } {
+    let entries: Vec<(Object, Object)> = []
+    for n in names { entries.push((str(n.0)?, n.1)) }
+    builtin("eval")?.call([str(code)?, dict(entries)?])?
+}
+
+/// Runs Python code as a new module that starts with `names`. Returns the module, which has the
+/// functions and variables that the code defined. The code can be indented as a whole.
+pub fn run(code: str, move names: Vec<(str, Object)> = []) -> Object needs { Python } fails { Error } {
+    let module = import_module("types")?.method("ModuleType", [str("<python.run>")?])?
+    for n in names { module.set_attr(n.0, n.1)? }
+    let text = import_module("textwrap")?.method("dedent", [str(code)?])?
+    let _ = builtin("exec")?.call([text, module.attr("__dict__")?])?
+    module
+}
+
+pub fn none() -> Object needs { Python } { constant(NONE) }
+pub fn bool(x: bool) -> Object needs { Python } { constant(if x { TRUE } else { FALSE }) }
+
+priv fn constant(which: u32) -> Object needs { Python } {
+    if !Python.is_ready() { return Object { id: 0 } }
+    let at = Python.known(which)
+    Python.incref(at)
+    Object { id: Python.hold(at) }
+}
+
+pub fn int(x: i64) -> Object needs { Python } fails { Error } {
+    ready()?
+    hold(Python.new_int(x))?
+}
+
+pub fn float(x: f64) -> Object needs { Python } fails { Error } {
+    ready()?
+    hold(Python.new_float(x))?
+}
+
+pub fn str(x: str) -> Object needs { Python } fails { Error } { new_text(x)?.held()? }
+
+pub fn bytes(x: [u8]) -> Object needs { Python } fails { Error } {
+    ready()?
+    hold(Python.new_bytes(x, x.len.to_i64()))?
+}
+
+pub fn list(items: [Object]) -> Object needs { Python } fails { Error } { filled(items.len, { i => items[i].reference()? })?.held()? }
+pub fn tuple(items: [Object]) -> Object needs { Python } fails { Error } { packed(items)?.held()? }
+
+/// Increments `o`'s refcount and returns an owned `Ref`.
+priv fn Object.reference(o: Object) -> Ref needs { Python } fails { Error } {
+    let at = o.address()?
+    Python.incref(at)
+    Ref { at }
+}
+
+/// Builds a Python list of `n` items produced by `make`.
+priv fn filled(n: u64, make: |u64| -> Ref fails E) -> Ref needs { Python } fails { Error, E } {
+    ready()?
+    let out = new(Python.new_list(n.to_i64()))?
+    errdefer (move out).drop()
+    for i in 0..n {
+        let Ref { at } = make(i)?
+        let _ = check(Python.fill_list(out.at, i.to_i64(), at))?
+    }
+    out
+}
+
+
+pub fn dict(entries: [(Object, Object)]) -> Object needs { Python } fails { Error } { filled_dict(entries)?.held()? }
+
+priv fn filled_dict(entries: [(Object, Object)]) -> Ref needs { Python } fails { Error } {
+    ready()?
+    let out = new(Python.new_dict())?
+    errdefer (move out).drop()
+    for e in entries { let _ = check(Python.fill_dict(out.at, e.0.address()?, e.1.address()?))? }
+    out
+}
+
+/// A list of floats.
+pub fn f64_list(xs: [f64]) -> Object needs { Python } fails { Error } { filled(xs.len, { i => new(Python.new_float(xs[i]))? })?.held()? }
+
+/// A list of ints.
+pub fn i64_list(xs: [i64]) -> Object needs { Python } fails { Error } { filled(xs.len, { i => new(Python.new_int(xs[i]))? })?.held()? }
+
+/// A list of strings.
+pub fn str_list(xs: [str]) -> Object needs { Python } fails { Error } { filled(xs.len, { i => new_text(xs[i])? })?.held()? }
+
+/// A new NumPy array of `float64`. It is one-dimensional unless `shape` is given, and then `xs` is
+/// in row-major order.
+pub fn f64_array(xs: [f64], move shape: Vec<u64> = []) -> Object needs { Python } fails { Error } {
+    new_array("float64", xs.len, shape, { into => { let _ = Python.write_f64(into, xs, xs.len * 8) } })?
+}
+
+/// A new NumPy array of `int64`, like `f64_array`.
+pub fn i64_array(xs: [i64], move shape: Vec<u64> = []) -> Object needs { Python } fails { Error } {
+    new_array("int64", xs.len, shape, { into => { let _ = Python.write_i64(into, xs, xs.len * 8) } })?
+}
+
+/// Allocates a NumPy array of `n` elements (with `shape` or 1-D) and passes its buffer address to
+/// `write`.
+priv fn new_array(dtype: str, n: u64, shape: [u64], write: |u64| -> ()) -> Object needs { Python } fails { Error } {
+    let sizes: Vec<Object> = []
+    let room: u64 = 1
+    for size in shape {
+        room = std.u64.saturating_mul(room, size)
+        sizes.push(int(size.to_i64())?)
+    }
+    if shape.len == 0 { sizes.push(int(n.to_i64())?) } else if room != n {
+        fail wrong(VALUE_ERROR, "${n} numbers don't fill an array of shape ${tuple(sizes)?.repr()?}")
+    }
+    let made = import_module("numpy")?.method("empty", [tuple(sizes)?, str(dtype)?])?
+    let view = Buffer.empty()
+    let _ = check(Python.get_buffer(made.address()?, mut view, WRITABLE))?
+    write(view.buf)
+    Python.release_buffer(mut view)
+    made
+}
+
+/// The value of `o.name`.
+pub fn Object.attr(o: Object, name: str) -> Object needs { Python } fails { Error } {
+    let from = o.address()?
+    let text = new_text(name)?
+    defer (move text).drop()
+    hold(Python.get(from, text.at))?
+}
+
+pub fn Object.set_attr(o: Object, name: str, value: Object) needs { Python } fails { Error } {
+    let (on, to) = (o.address()?, value.address()?)
+    let text = new_text(name)?
+    defer (move text).drop()
+    let _ = check(Python.set(on, text.at, to))?
+}
+
+/// `o(*args)`
+pub fn Object.call(o: Object, args: [Object]) -> Object needs { Python } fails { Error } {
+    let f = o.address()?
+    let items = packed(args)?
+    defer (move items).drop()
+    hold(Python.call(f, items.at, 0))?
+}
+
+/// `o(*args, **named)`
+pub fn Object.call_named(o: Object, args: [Object], named: [(str, Object)]) -> Object needs { Python } fails { Error } {
+    let f = o.address()?
+    let items = packed(args)?
+    defer (move items).drop()
+    let keywords = new(Python.new_dict())?
+    defer (move keywords).drop()
+    for (name, value) in named {
+        let text = new_text(name)?
+        defer (move text).drop()
+        let _ = check(Python.fill_dict(keywords.at, text.at, value.address()?))?
+    }
+    hold(Python.call(f, items.at, keywords.at))?
+}
+
+/// `o.name(*args)`
+pub fn Object.method(o: Object, name: str, args: [Object]) -> Object needs { Python } fails { Error } {
+    o.attr(name)?.call(args)?
+}
+
+/// `o.name(*args, **named)`
+pub fn Object.method_named(o: Object, name: str, args: [Object], named: [(str, Object)]) -> Object needs { Python } fails { Error } {
+    o.attr(name)?.call_named(args, named)?
+}
+
+/// Whether `o` has an attribute of this name.
+pub fn Object.has_attr(o: Object, name: str) -> bool needs { Python } fails { Error } {
+    builtin("hasattr")?.call([o, str(name)?])?.to_bool()?
+}
+
+/// `Py_EQ`
+priv const EQUAL: i32 = 2
+
+/// `o sign b`, where `sign` is a Python operator, such as `+`, `//` or `<=`. Like the operator, it
+/// returns an object: for two arrays, `<` returns an array.
+pub fn Object.op(o: Object, sign: str, b: Object) -> Object needs { Python } fails { Error } {
+    let (x, y) = (o.address()?, b.address()?)
+    let at = match sign {
+        "+" => Python.add(x, y),
+        "-" => Python.subtract(x, y),
+        "*" => Python.multiply(x, y),
+        "/" => Python.divide(x, y),
+        "//" => Python.floor_divide(x, y),
+        "%" => Python.remainder(x, y),
+        "@" => Python.matrix_multiply(x, y),
+        "**" => Python.power(x, y, Python.known(NONE)),
+        "&" => Python.bit_and(x, y),
+        "|" => Python.bit_or(x, y),
+        "^" => Python.bit_xor(x, y),
+        "<<" => Python.shift_left(x, y),
+        ">>" => Python.shift_right(x, y),
+        "<" => Python.compare(x, y, 0),
+        "<=" => Python.compare(x, y, 1),
+        "==" => Python.compare(x, y, EQUAL),
+        "!=" => Python.compare(x, y, 3),
+        ">" => Python.compare(x, y, 4),
+        ">=" => Python.compare(x, y, 5),
+        _ => { fail wrong(VALUE_ERROR, "unsupported operator `${sign}` in python.Object.op") },
+    }
+    hold(at)?
+}
+
+/// `value in o`
+pub fn Object.contains(o: Object, value: Object) -> bool needs { Python } fails { Error } {
+    let (all, x) = (o.address()?, value.address()?)
+    check(Python.contains(all, x))?
+}
+
+/// `with o as x: work(x)`
+///
+/// If `work` fails, `__exit__` gets the Python exception, or a `RuntimeError` for a Blood error. It
+/// can't suppress the failure, which always propagates.
+pub fn Object.with<T>(o: Object, work: Object -> T fails E) -> T needs { Python } fails { Error, E } {
+    let out = entered(o, o.method("__enter__", [])?, work)?
+    let _ = o.method("__exit__", [none(), none(), none()])?
+    out
+}
+
+priv fn entered<T>(o: Object, x: Object, work: Object -> T fails E) -> T needs { Python } fails E {
+    let from = Python.mark()
+    errdefer leave(o, from)
+    work(x)?
+}
+
+/// Calls `__exit__` after `work` fails, passing the latest exception kept since `from` (or a new
+/// RuntimeError if the failure was a Blood error).
+priv fn leave(o: Object, from: u64) needs { Python } {
+    let found = Python.failure(from)
+    let at = Python.address(o.id)
+    if at == 0 { return }
+    try {
+        let e = if found != 0 { Object { id: found } } else { wrong(RUNTIME_ERROR, "the Blood code in this block failed").object() }
+        let error = e.address()?
+        let kind = Python.type_of(error)
+        Python.incref(kind)
+        let traceback = Python.traceback(error)
+        let _ = o.method("__exit__", [hold(kind)?, e, if traceback == 0 { none() } else { hold(traceback)? }])?
+    } catch { e => {
+        let raised = Python.address(e.id)
+        if raised != 0 { Python.raise(Python.type_of(raised), raised) }
+        Python.unraisable(at)
+    } }
+}
+
+/// `o[i]`, counting from the end if `i` is negative.
+pub fn Object.at(o: Object, i: i64) -> Object needs { Python } fails { Error } { o.item(int(i)?)? }
+
+/// `o[key]` for a string key.
+pub fn Object.key(o: Object, key: str) -> Object needs { Python } fails { Error } { o.item(str(key)?)? }
+
+/// `o[key]`, or `.None` if there is no such key or index.
+pub fn Object.get(o: Object, key: Object) -> Option<Object> needs { Python } fails { Error } {
+    try { .Some(o.item(key)?) } catch {
+        e => {
+            if !e.is("LookupError")? { fail e }
+            .None
+        }
+    }
+}
+
+/// `del o[key]`
+pub fn Object.del_item(o: Object, key: Object) needs { Python } fails { Error } {
+    let (all, at) = (o.address()?, key.address()?)
+    let _ = check(Python.del_item(all, at))?
+}
+
+/// `o[key]`
+pub fn Object.item(o: Object, key: Object) -> Object needs { Python } fails { Error } {
+    let (all, at) = (o.address()?, key.address()?)
+    hold(Python.item(all, at))?
+}
+
+/// `o[key] = value`
+pub fn Object.set_item(o: Object, key: Object, value: Object) needs { Python } fails { Error } {
+    let (all, at, to) = (o.address()?, key.address()?, value.address()?)
+    let _ = check(Python.set_item(all, at, to))?
+}
+
+/// `len(o)`
+pub fn Object.len(o: Object) -> u64 needs { Python } fails { Error } {
+    let n = Python.size(o.address()?)
+    if n < 0 { fail raised() }
+    n.to_u64()
+}
+
+/// `list(o)`
+pub fn Object.items(o: Object) -> Vec<Object> needs { Python } fails { Error } {
+    let all = o.collected()?
+    defer (move all).drop()
+    let n = Python.tuple_len(all.at)
+    let out: Vec<Object> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let item = Python.tuple_at(all.at, i)
+        Python.incref(item)
+        out.push(hold(item)?)
+    }
+    out
+}
+
+/// Materializes any iterable into a Python tuple.
+priv fn Object.collected(o: Object) -> Ref needs { Python } fails { Error } { new(Python.tuple_of(o.address()?))? }
+
+/// The keys and values of a dict.
+pub fn Object.entries(o: Object) -> Vec<(Object, Object)> needs { Python } fails { Error } {
+    let out: Vec<(Object, Object)> = []
+    for pair in o.method("items", [])?.items()? { out.push((pair.at(0)?, pair.at(1)?)) }
+    out
+}
+
+/// `iter(o)`, for `next`.
+pub fn Object.iter(o: Object) -> Object needs { Python } fails { Error } { hold(Python.iter(o.address()?))? }
+
+/// The next item of an iterator, or `.None` at the end.
+pub fn Object.next(o: Object) -> Option<Object> needs { Python } fails { Error } {
+    let at = o.address()?
+    if Python.is_iterator(at) == 0 { fail wrong(TYPE_ERROR, "python.Object.next needs an iterator") }
+    let item = Python.next(at)
+    if item == 0 && Python.occurred() == 0 { return .None }
+    .Some(hold(item)?)
+}
+
+/// Calls `f` with each item of an iterable, and releases the objects that `f` created or obtained
+/// after each item, like `tidy`. So a long iterable doesn't fill up the memory.
+pub fn Object.each(o: Object, f: Object -> () fails E) needs { Python } fails { Error, E } {
+    let items = o.iter()?
+    while true {
+        let from = Python.mark()
+        let .Some(item) = items.next()? else { return }
+        f(item)?
+        Python.sweep(from)
+    }
+}
+
+/// All numbers of an array, a list or another iterable. An array with several dimensions is read in
+/// row-major order, and `o.attr("shape")?.to_i64s()?` is its shape.
+pub fn Object.to_f64s(o: Object) -> Vec<f64> needs { Python } fails { Error } {
+    let from = o.array()?
+    let view = Buffer.empty()
+    let kind = view.open(from.address()?)
+    if kind == "" { return from.numbers({ item => float_of(item)? })? }
+    defer Python.release_buffer(mut view)
+    match kind {
+        "f8" => view.read(0.0, { mut to, mut v, n => Python.read_f64(mut to, mut v, n, ROWS) })?,
+        "f4" => {
+            let xs: Vec<f32> = view.read(0.0, { mut to, mut v, n => Python.read_f32(mut to, mut v, n, ROWS) })?
+            [x.to_f64() for x in xs]
+        },
+        "u8" => {
+            let xs: Vec<u64> = view.read(0, { mut to, mut v, n => Python.read_u64(mut to, mut v, n, ROWS) })?
+            [x.to_f64() for x in xs]
+        },
+        _ => [x.to_f64() for x in view.integers(kind)?],
+    }
+}
+
+/// The integers of an array, a list or another iterable, like `to_f64s`. It doesn't round floats,
+/// but fails with a `TypeError`.
+pub fn Object.to_i64s(o: Object) -> Vec<i64> needs { Python } fails { Error } {
+    let from = o.array()?
+    let view = Buffer.empty()
+    let kind = view.open(from.address()?)
+    if kind == "" { return from.numbers({ item => int_of(item)? })? }
+    defer Python.release_buffer(mut view)
+    view.integers(kind)?
+}
+
+/// Returns `o`, or `o.__array__()` for non-buffer, non-sequence objects that define it.
+priv fn Object.array(o: Object) -> Object needs { Python } fails { Error } {
+    let at = o.address()?
+    if Python.is_buffer(at) != 0 || is_kind(at, IS_LIST | IS_TUPLE) || !o.has_attr("__array__")? { return o }
+    o.method("__array__", [])?
+}
+
+/// Iterates over `o` (calling `ravel()` on multi-dimensional buffers) and converts each item.
+priv fn Object.numbers<T>(o: Object, read: |u64| -> T fails E) -> Vec<T> needs { Python } fails { Error, E } {
+    // Iterating a multi-dimensional buffer yields sub-arrays rather than scalars.
+    let flat = if Python.is_buffer(o.address()?) != 0 && o.has_attr("ravel")? { o.method("ravel", [])? } else { o }
+    let all = flat.collected()?
+    defer (move all).drop()
+    let n = Python.tuple_len(all.at)
+    let out: Vec<T> = Vec.with_capacity(n.to_u64())
+    for i in 0..n { out.push(read(Python.tuple_at(all.at, i))?) }
+    out
+}
+
+priv fn float_of(o: u64) -> f64 needs { Python } fails { Error } {
+    let x = Python.float_of(o)
+    if x == -1.0 && Python.occurred() != 0 { fail raised() }
+    x
+}
+
+priv fn int_of(o: u64) -> i64 needs { Python } fails { Error } {
+    let index = new(Python.index(o))?
+    let x = Python.int_of(index.at)
+    (move index).drop()
+    if x == -1 && Python.occurred() != 0 { fail raised() }
+    x
+}
+
+/// Python's `Py_buffer`, whose layout is part of the stable ABI.
+@repr(C)
+@derive(Copy)
+priv struct Buffer {
+    buf: u64
+    obj: u64
+    len: i64
+    itemsize: i64
+    readonly: i32
+    ndim: i32
+    format: u64
+    shape: u64
+    strides: u64
+    suboffsets: u64
+    internal: u64
+}
+
+// Flags for `PyObject_GetBuffer` and `'C'` order for `PyBuffer_ToContiguous`.
+priv const WRITABLE: i32 = 0x1
+priv const FULL_READABLE: i32 = 0x11C
+priv const ROWS: i8 = 67
+
+priv fn Buffer.empty() -> Buffer {
+    Buffer {
+        buf: 0, obj: 0, len: 0, itemsize: 0, readonly: 0, ndim: 0, format: 0, shape: 0, strides: 0, suboffsets: 0,
+        internal: 0,
+    }
+}
+
+/// Opens `o`'s buffer and returns its element tag (`i`/`u`/`f` plus byte size, or `"complex"`).
+/// Returns `""` if `o` doesn't expose a buffer of native numeric elements.
+priv fn Buffer.open(mut view: Buffer, o: u64) -> str needs { Python } {
+    if Python.is_buffer(o) == 0 { return "" }
+    if Python.get_buffer(o, mut view, FULL_READABLE) < 0 {
+        Python.clear() // e.g. NumPy date arrays don't support this buffer request
+        return ""
+    }
+    let kind = view.element()
+    if kind == "" { Python.release_buffer(mut view) }
+    kind
+}
+
+priv fn Buffer.element(mut view: Buffer) -> str needs { Python } {
+    let format = try { Python.format_of(mut view).to_str()? } catch { std.Malformed { .. } => return "" }
+    let at: u64 = if format.starts_with("@") || format.starts_with("=") || format.starts_with("<") { 1 } else { 0 }
+    if format.len() > at && format.byte(at) == 'Z' { return "complex" }
+    if format.len() != at + 1 || view.itemsize > 8 { return "" }
+    let kind = match format.byte(at) {
+        'b' | 'h' | 'i' | 'l' | 'q' | 'n' => "i",
+        '?' | 'B' | 'H' | 'I' | 'L' | 'Q' | 'N' => "u",
+        'f' | 'd' => "f",
+        _ => return "",
+    }
+    "${kind}${view.itemsize}"
+}
+
+/// Copies all buffer elements into a contiguous `Vec<T>`.
+priv fn Buffer.read<T: std.Clone>(mut view: Buffer, move zero: T, copy: |mut [T], mut Buffer, i64| -> i32) -> Vec<T> needs { Python } fails { Error } {
+    let size = view.len
+    let out: Vec<T> = Vec.filled((size / view.itemsize).to_u64(), move zero)
+    let _ = check(copy(mut out, mut view, size))?
+    out
+}
+
+priv fn Buffer.integers(mut view: Buffer, kind: str) -> Vec<i64> needs { Python } fails { Error } {
+    match kind {
+        "i8" => view.read(0, { mut to, mut v, n => Python.read_i64(mut to, mut v, n, ROWS) })?,
+        "i4" => {
+            let xs: Vec<i32> = view.read(0, { mut to, mut v, n => Python.read_i32(mut to, mut v, n, ROWS) })?
+            [x.to_i64() for x in xs]
+        },
+        "i2" => {
+            let xs: Vec<i16> = view.read(0, { mut to, mut v, n => Python.read_i16(mut to, mut v, n, ROWS) })?
+            [x.to_i64() for x in xs]
+        },
+        "i1" => {
+            let xs: Vec<i8> = view.read(0, { mut to, mut v, n => Python.read_i8(mut to, mut v, n, ROWS) })?
+            [x.to_i64() for x in xs]
+        },
+        "u8" => {
+            let xs: Vec<u64> = view.read(0, { mut to, mut v, n => Python.read_u64(mut to, mut v, n, ROWS) })?
+            for x in xs { if x > std.i64.MAX.to_u64() { fail wrong(OVERFLOW_ERROR, "a number doesn't fit in an i64") } }
+            [x.to_i64() for x in xs]
+        },
+        "u4" => {
+            let xs: Vec<u32> = view.read(0, { mut to, mut v, n => Python.read_u32(mut to, mut v, n, ROWS) })?
+            [x.to_i64() for x in xs]
+        },
+        "u2" => {
+            let xs: Vec<u16> = view.read(0, { mut to, mut v, n => Python.read_u16(mut to, mut v, n, ROWS) })?
+            [x.to_i64() for x in xs]
+        },
+        "u1" => {
+            let xs: Vec<u8> = view.read(0, { mut to, mut v, n => Python.read_u8(mut to, mut v, n, ROWS) })?
+            [x.to_i64() for x in xs]
+        },
+        "complex" => { fail wrong(TYPE_ERROR, "expected real numbers, got a complex array") },
+        _ => { fail wrong(TYPE_ERROR, "expected an array of integers, got a float array") },
+    }
+}
+
+/// The strings of a list or another iterable.
+pub fn Object.to_strs(o: Object) -> Vec<str> needs { Python } fails { Error } {
+    let all = o.collected()?
+    defer (move all).drop()
+    let n = Python.tuple_len(all.at)
+    let out: Vec<str> = Vec.with_capacity(n.to_u64())
+    for i in 0..n {
+        let item = Python.tuple_at(all.at, i)
+        if !is_kind(item, IS_STR) {
+            fail wrong(TYPE_ERROR, "expected a str at index ${i}, got ${text(Python.name_of(Python.type_of(item)))?}")
+        }
+        out.push(contents(item)?)
+    }
+    out
+}
+
+pub fn Object.to_i64(o: Object) -> i64 needs { Python } fails { Error } { int_of(o.address()?)? }
+
+pub fn Object.to_f64(o: Object) -> f64 needs { Python } fails { Error } { float_of(o.address()?)? }
+
+/// `bool(o)`
+pub fn Object.to_bool(o: Object) -> bool needs { Python } fails { Error } {
+    let at = o.address()?
+    check(Python.truth(at))?
+}
+
+/// `str(o)`
+pub fn Object.to_str(o: Object) -> str needs { Python } fails { Error } { text(Python.str_of(o.address()?))? }
+
+/// `repr(o)`
+pub fn Object.repr(o: Object) -> str needs { Python } fails { Error } { text(Python.repr_of(o.address()?))? }
+
+/// `type(o).__name__`
+pub fn Object.type_name(o: Object) -> str needs { Python } fails { Error } { text(Python.name_of(Python.type_of(o.address()?)))? }
+
+/// Decodes a new Python `str` reference to a Blood `str` and drops it.
+priv fn text(at: u64) -> str needs { Python } fails { Error } {
+    let from = new(at)?
+    defer (move from).drop()
+    contents(from.at)?
+}
+
+/// Copies a borrowed Python `str` into a Blood `str`.
+priv fn contents(o: u64) -> str needs { Python } fails { Error } {
+    let n: i64 = 0
+    let from = Python.text_of(o, mut n)
+    if from == 0 { fail raised() }
+    std.text.from_utf8_lossy(copied(from, n))
+}
+
+/// The contents of a `bytes` object.
+pub fn Object.to_bytes(o: Object) -> Vec<u8> needs { Python } fails { Error } {
+    let at = o.address()?
+    let from = if is_kind(at, IS_BYTES) { o.reference()? } else { new(Python.bytes_of(at))? }
+    let out = copied(Python.bytes_at(from.at), Python.bytes_len(from.at))
+    (move from).drop()
+    out
+}
+
+priv fn copied(from: u64, n: i64) -> Vec<u8> needs { Python } {
+    let out: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    let _ = Python.copy(mut out, from, n.to_u64())
+    out
+}
+
+/// The object as a `Kept`, which a value can keep after the call.
+pub fn Object.keep(o: Object) -> Kept needs { Python } { Kept { id: Python.keep(o.id) } }
+
+/// The object that it keeps.
+pub fn Kept.object(k: Kept) -> Object needs { Python } { Object { id: Python.kept(k.id) } }
+
+pub fn Object.is_none(o: Object) -> bool needs { Python } { o.is_same(none()) }
+
+/// `a is b`
+pub fn Object.is_same(a: Object, b: Object) -> bool needs { Python } {
+    let at = Python.address(a.id)
+    at != 0 && at == Python.address(b.id)
+}
+
+/// `a == b`
+pub fn Object.equals(a: Object, b: Object) -> bool needs { Python } fails { Error } {
+    let (x, y) = (a.address()?, b.address()?)
+    check(Python.same(x, y, EQUAL))?
+}
+
+/// `isinstance(o, cls)`
+pub fn Object.is_instance(o: Object, cls: Object) -> bool needs { Python } fails { Error } {
+    let (x, kind) = (o.address()?, cls.address()?)
+    check(Python.is_instance(x, kind))?
+}
+
+/// The exception object.
+pub fn Error.object(e: Error) -> Object { Object { id: e.id } }
+
+/// Whether this is a built-in exception such as `KeyError`, or a subclass of it.
+pub fn Error.is(e: Error, name: str) -> bool needs { Python } fails { Error } {
+    e.object().is_instance(builtin(name)?)?
+}
+
+/// The message of the exception: `str(e)`.
+pub fn Error.message(e: Error) -> str needs { Python } fails { Error } { e.object().to_str()? }
+
+/// The text that Python prints for an uncaught exception, with its traceback.
+pub fn Error.report(e: Error) -> str needs { Python } fails { Error } {
+    let lines = import_module("traceback")?.method("format_exception", [e.object()])?
+    std.text.join(lines.to_strs()?, "")
+}
+
+/// A new built-in exception to fail with: `fail python.error("ValueError", "n is odd")`.
+pub fn error(kind: str, message: str) -> Error needs { Python } {
+    try {
+        let made = builtin(kind)?.call([str(message)?])?
+        if !is_kind(made.address()?, IS_EXCEPTION) { fail wrong(TYPE_ERROR, "${kind} isn't an exception") }
+        Error { id: made.id }
+    } catch { e => e }
+}
+
+/// Lets Python handle signals. Call it regularly in a long loop so that Ctrl-C can stop it.
+pub fn check_signals() needs { Python } fails { Error } {
+    ready()?
+    let _ = check(Python.signals())?
+}
+
+/// Runs `work`, and then releases every object that was created or obtained inside it. Use it in
+/// long loops, since Python objects otherwise stay until the call returns. Objects from before it
+/// remain valid. If `work` fails, its objects are kept, because the error can refer to one of them.
+pub fn tidy<T>(work: () -> T fails E) -> T needs { Python } fails E {
+    let from = Python.mark()
+    let out = work()?
+    Python.sweep(from)
+    out
+}
+
+/// Releases the GIL while `work` runs. `work` can't use Python objects.
+pub fn release<T>(work: () -> T from { work }) -> T needs { Python } {
+    Python.release()
+    let out = work()
+    Python.acquire()
+    out
+}

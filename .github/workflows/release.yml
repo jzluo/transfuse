@@ -1,0 +1,39 @@
+# Tests transfuse and publishes it to PyPI when a tag such as v0.1.0 is pushed. PyPI has to know the
+# workflow first: https://docs.pypi.org/trusted-publishers, with the name `release.yml` and the
+# environment `pypi`.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run build
+      - name: Check that the tag matches the version
+        run: test -f "dist/transfuse-${GITHUB_REF_NAME#v}.tar.gz"
+      - run: pipx run twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write # which PyPI recognizes the workflow by
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

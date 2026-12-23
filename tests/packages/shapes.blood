@@ -1,0 +1,208 @@
+/// Structs, enums and containers.
+namespace shapes
+
+/// The most points a path can have.
+pub const LIMIT: u64 = 1_000
+pub const NAME: str = "shapes"
+pub const ORIGIN: Point = Point { x: 0.0, y: 0.0 }
+pub const Point.UP: Point = Point { x: 0.0, y: 1.0 }
+
+/// A place on the plane.
+@derive(Eq, Ord, Hash, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64 = 0.0
+    pub tag: Option<str> = .None
+    pub near: Vec<i64> = []
+}
+
+pub fn Point.length(p: Point) -> f64 { (p.x * p.x + p.y * p.y).sqrt() }
+pub fn Point.shift(mut p: Point, by: f64 = 1.0) { p.x += by }
+pub fn Point.unit() -> Point { Point { x: 1.0 } }
+pub fn Point.__add__(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+
+pub struct Node {
+    pub name: str
+    pub children: Vec<Node> = []
+}
+
+pub fn count(n: Node) -> u64 {
+    let total: u64 = 1
+    for c in n.children { total += count(c) }
+    total
+}
+pub fn chain(depth: u64) -> Node {
+    let node = Node { name: "leaf" }
+    for i in 0..depth { node = Node { name: "n$i", children: [move node] } }
+    node
+}
+
+/// How to join two lines.
+@derive(Copy, Eq, Ord, Show)
+pub enum Join {
+    Miter
+    Round
+    Bevel
+}
+
+pub fn Join.sharp(j: Join) -> bool { j == .Miter }
+pub fn next_join(j: Join = .Miter) -> Join {
+    match j { .Miter => .Round, .Round => .Bevel, .Bevel => .Miter }
+}
+
+/// A closed curve.
+pub enum Shape {
+    Circle { center: Point, radius: f64 = 1.0 }
+    Rect(f64, f64)
+    Group(Vec<Shape>)
+    Nothing
+}
+
+pub fn Shape.area(s: Shape) -> f64 {
+    match s {
+        .Circle { radius, .. } => 3.0 * radius * radius,
+        .Rect(w, h) => w * h,
+        .Group(all) => {
+            let total = 0.0
+            for one in all { total += one.area() }
+            total
+        }
+        .Nothing => 0.0,
+    }
+}
+pub fn doubled(s: Shape) -> Shape {
+    match s {
+        .Circle { center, radius } => .Circle { center: center.clone(), radius: radius * 2.0 },
+        .Rect(w, h) => .Rect(w * 2.0, h * 2.0),
+        .Group(all) => .Group([doubled(one) for one in all]),
+        .Nothing => .Nothing,
+    }
+}
+
+pub struct Pair<T> { pub first: T, pub second: T }
+pub fn swap_floats(p: Pair<f64>) -> Pair<f64> { Pair { first: p.second, second: p.first } }
+pub fn swap_words(p: Pair<str>) -> Pair<str> { Pair { first: p.second.clone(), second: p.first.clone() } }
+
+pub type Percent = u64 where self <= 100
+pub fn remaining(p: Percent) -> Percent {
+    let done: u64 = p
+    Percent(100 - done)
+}
+
+// Containers.
+
+pub fn tally(words: Vec<str>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for w in words {
+        let n = out.lookup(w) ?? 0
+        out.insert(w.clone(), n + 1)
+    }
+    out
+}
+pub fn invert(m: Map<str, Vec<i64>>) -> Map<i64, str> {
+    let out: Map<i64, str> = Map.new()
+    let keys = m.keys_view()
+    let values = m.values_view()
+    for i in 0..keys.len() { for v in values[i] { out.insert(v, keys[i].clone()) } }
+    out
+}
+pub fn evens(xs: Set<i64>) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    for x in xs.items_view() { if x % 2 == 0 { let _ = out.insert(x) } }
+    out
+}
+@derive(Copy, Eq, Hash)
+pub struct Cell { pub row: i64, pub col: i64 }
+pub fn numbered(m: Map<Cell, Join>) -> Map<Cell, (Join, Option<u64>)> {
+    let out: Map<Cell, (Join, Option<u64>)> = Map.new()
+    let keys = m.keys_view()
+    let values = m.values_view()
+    for i in 0..keys.len() { out.insert(keys[i], (values[i], .Some(i))) }
+    out
+}
+pub fn add_all(mut into: Vec<str>, mut seen: Map<str, i64>, mut kinds: Set<str>, more: Vec<(str, i64)>) {
+    for m in more {
+        into.push(m.0.clone())
+        seen.insert(m.0.clone(), m.1)
+        let _ = kinds.insert(m.0.clone())
+    }
+}
+pub fn later(d: std.time.Duration, times: i64) -> std.time.Duration { std.time.Duration { ns: d.ns * times } }
+pub fn sibling(p: std.path.OsPath, name: str) -> std.path.OsPath { p.join_str(name) }
+
+// Defaults.
+
+pub fn describe(x: i64, scale: f64 = 2.5, name: str = "x", flags: Vec<bool> = [], limit: Option<u64> = .None, most: u64 = LIMIT) -> str {
+    "$name=$x*$scale ${flags.len()} ${limit ?? 0} $most"
+}
+
+// Values that stay in Blood.
+
+/// Counts up to a limit.
+@derive(Eq, Hash, Show)
+pub struct Counter {
+    priv n: i64
+    pub step: i64
+    pub label: str
+}
+
+pub struct Exhausted { pub at: i64 }
+
+/// Starts at `start`.
+pub fn Counter.new(start: i64 = 0, step: i64 = 1) -> Counter fails { Exhausted } {
+    if start < 0 { fail Exhausted { at: start } }
+    Counter { n: start, step, label: "" }
+}
+pub fn Counter.at(n: i64) -> Counter { Counter { n, step: 1, label: "at" } }
+/// Advances by one step.
+pub fn Counter.bump(mut c: Counter) -> i64 {
+    c.n += c.step
+    c.n
+}
+pub fn Counter.bump_to(mut c: Counter, most: i64) -> i64 fails { Exhausted } {
+    if c.n >= most { fail Exhausted { at: c.n } }
+    c.n += c.step
+    c.n
+}
+pub fn Counter.break_down(mut c: Counter) { c.n = [c.n][5] }
+pub fn Counter.look_down(c: Counter) -> i64 { [c.n][5] }
+pub fn Counter.finish(move c: Counter) -> str { "${c.label}:${c.n}" }
+pub fn Counter.absorb(mut c: Counter, other: Counter) { c.n += other.n }
+pub fn Counter.name(c: Counter) -> view str { c.label }
+pub fn sum(a: Counter, b: Counter) -> i64 { a.n + b.n }
+pub fn counters(n: i64) -> Vec<Counter> { [Counter { n: i, step: 1, label: "c$i" } for i in 0..n] }
+pub fn labelled(n: i64) -> Option<(str, Counter)> { if n > 0 { .Some(("n", Counter.at(n))) } else { .None } }
+
+pub struct Report { pub counter: Counter, pub note: str }
+pub fn report(n: i64) -> Report { Report { counter: Counter.at(n), note: "done" } }
+
+/// A list with Python's protocols.
+pub struct Bag { priv items: Vec<i64>, priv next: u64 }
+pub fn Bag.new(items: Vec<i64>) -> Bag { Bag { items: items.clone(), next: 0 } }
+pub fn Bag.__len__(b: Bag) -> u64 { b.items.len() }
+pub fn Bag.__getitem__(b: Bag, i: i64) -> i64 fails { NotFound } {
+    if i < 0 { fail NotFound {} }
+    b.items.get(i.to_u64())?
+}
+pub fn Bag.__getattr__(b: Bag, name: str) -> u64 fails { NotFound } {
+    if name == "size" { b.items.len() } else { fail NotFound {} }
+}
+pub fn Bag.__contains__(b: Bag, x: i64) -> bool { b.items.contains(x) }
+pub fn Bag.__add__(a: Bag, b: Bag) -> Bag {
+    let items = a.items.clone()
+    for x in b.items { items.push(x) }
+    Bag { items: move items, next: 0 }
+}
+pub fn Bag.__next__(mut b: Bag) -> Option<i64> {
+    b.next += 1
+    b.items.get_cloned(b.next - 1)
+}
+pub fn Bag.__call__(b: Bag, x: i64) -> i64 { x * b.items.len().to_i64() }
+pub fn Bag.__exit__(mut b: Bag) { b.items.clear() }
+
+// Not callable from Python.
+
+pub fn apply(f: (mut Vec<i64>) -> ()) {}
+pub fn by_place(xs: Vec<Point>) -> Map<Point, u64> { Map.new() }
+pub fn borrow_out(c: Counter) -> view Counter { c }
+pub fn set_scalar(mut x: i64) { x += 1 }

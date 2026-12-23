@@ -1,0 +1,55 @@
+/// Types that both standard libraries have.
+namespace standard
+
+pub fn next_day(d: std.time.Date) -> std.time.Date { std.time.add_days(d, 1) }
+pub fn hours(t: std.time.TimeOfDay) -> (i64, std.time.TimeOfDay) { (t.hour.to_i64(), t) }
+pub fn split(d: std.time.DateTime) -> (std.time.Date, std.time.TimeOfDay) { (d.date, d.time) }
+pub fn same(d: std.time.DateTime) -> std.time.DateTime { d }
+pub fn later(t: std.time.Timestamp, by: std.time.Duration) -> std.time.Timestamp fails { std.Overflow } { std.time.add(t, by)? }
+pub fn elapsed(a: std.time.Timestamp, b: std.time.Timestamp) -> std.time.Duration { std.time.between(a, b) }
+pub fn days_apart(dates: Vec<std.time.Date>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 1..dates.len() { out.push(std.time.days_from_civil(dates[i]) - std.time.days_from_civil(dates[i - 1])) }
+    out
+}
+pub fn version(u: std.Uuid) -> (u8, std.Uuid) { (u.version(), u) }
+pub fn next_ip(ip: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr { addr: ip.addr + 1 } }
+pub fn ip_text(ip: std.sys.IpAddr) -> (str, std.sys.IpAddr) { ("$ip", ip) }
+
+pub fn factorial(n: u64) -> std.bigint.BigInt {
+    let out = std.bigint.BigInt.one()
+    for i in 1..n + 1 { out = out.mul(std.bigint.BigInt.from_u64(i)) }
+    out
+}
+pub fn negated(x: std.bigint.BigInt) -> std.bigint.BigInt { x.neg() }
+
+/// @python type When = datetime.date | datetime.datetime | int
+pub enum When { Day(std.time.Date), Moment(std.time.Timestamp), Number(std.bigint.BigInt) }
+pub fn kind_of(w: When) -> (str, When) {
+    (match w { .Day(_) => "day", .Moment(_) => "moment", .Number(_) => "number" }, w.clone())
+}
+
+// Half floats and times in arrays.
+
+pub fn halved(x: f16) -> f16 { x / 2.0 }
+pub fn half_total(xs: nd.View1<f16>) -> f32 {
+    let t: f32 = 0.0
+    for i in 0..xs.len() { t += xs.at(i).to_f32() }
+    t
+}
+pub fn halves(n: u64) -> nd.Array1<f16> { nd.Array1.filled<f16>(n, 0.5) }
+
+pub fn weekday(t: nd.DateTime64) -> i64 {
+    if t.is_nat() { return -1 }
+    let days = std.time.days_from_civil(std.time.utc(t.timestamp()).date)
+    ((days + 3) % 7 + 7) % 7
+}
+pub fn gaps(ts: nd.View1<nd.DateTime64>) -> nd.Array1<nd.TimeDelta64> {
+    let out: Vec<nd.TimeDelta64> = []
+    for i in 1..ts.len() { out.push(nd.TimeDelta64 { ns: ts.at(i).ns - ts.at(i - 1).ns }) }
+    nd.Array1.from_vec(move out)
+}
+pub fn shift(mut ts: [nd.DateTime64], by: nd.TimeDelta64) {
+    for t in mut ts { t.ns += by.ns }
+}
+pub fn first(ts: [nd.DateTime64]) -> Option<nd.DateTime64> { if ts.len == 0 { .None } else { .Some(ts[0]) } }

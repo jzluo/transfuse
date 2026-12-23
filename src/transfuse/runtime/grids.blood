@@ -1,0 +1,102 @@
+// Building NumPy arrays returned from Blood to Python.
+namespace transfuse_bridge
+
+/// Converts a shape slice into a Python tuple of ints.
+fn put_dims(shape: [u64]) -> Ref needs { Py } { put_list_as_tuple(shape, { len => put_unsigned(len) }) }
+
+@inline
+fn put_list_as_tuple<T>(xs: [T], f: T -> Ref from {}) -> Ref needs { Py } {
+    let out = Items.tuple(xs.len)
+    for x in xs { out.add(f(x)) }
+    (move out).done()
+}
+
+/// Allocates a NumPy array of `shape` and element `code`, returning `(array, data_ptr)`.
+fn new_array(shape: [u64], code: u32, columns: bool) -> (Ref, u64) needs { Py } {
+    // Zero-initialize bool arrays so uninitialized bytes can't hold values outside 0 and 1.
+    let make = if code == BOOL { numpy(SLOT_ZEROS, c"zeros") } else { numpy(SLOT_EMPTY, c"empty") }
+    let dtype = dtype_of(if is_moment(code) { INT64 } else { code })
+    if dtype == 0 { return (Ref { at: 0 }, 0) }
+    let made = call(make, tuple3(put_dims(shape), Ref.to(dtype), put_str(if columns { "F" } else { "C" })))
+    let view = NO_BUFFER
+    if !made.ok() || Py.get_buffer(made.at, mut view, ANY_CONTIGUOUS | TO_WRITE) < 0 {
+        (move made).drop()
+        return (Ref { at: 0 }, 0)
+    }
+    let into = view.buf // stays valid for the lifetime of the NumPy array
+    Py.release_buffer(mut view)
+    if !is_moment(code) { return (move made, into) }
+    let seen = ask(made.at, c"view", tuple1(Ref.to(dtype_of(code))))
+    (move made).drop()
+    (move seen, into)
+}
+
+/// Wraps a Blood-owned buffer (`memory`) in a NumPy ndarray view without copying.
+fn show(move memory: Ref, code: u32, offset: u64, shape: [u64], strides: [i64]) -> Ref needs { Py } {
+    let size = SIZES[code.to_u64()]
+    let dtype = dtype_of(code)
+    let args = Items.tuple(5)
+    args.add(put_dims(shape))
+    args.add(if dtype != 0 { Ref.to(dtype) } else { Ref { at: 0 } })
+    args.add(move memory)
+    args.add(put_unsigned(offset * size))
+    args.add(put_list_as_tuple(strides, { stride => put_int(stride * size.to_i64()) }))
+    call(numpy(SLOT_NDARRAY, c"ndarray"), (move args).done())
+}
+
+/// Transfers a Blood vector stored in `room` at `place` to a NumPy ndarray without copying.
+fn put_owned(tf: u64, code: u32, room: u32, place: (u64, u64), data: u64, len: u64, shape: [u64], strides: [i64]) -> Ref needs { Py } {
+    show(Ref { at: Py.new_memory(data, len * SIZES[code.to_u64()], room, place.0, place.1) }, code, 0, shape, strides)
+}
+
+/// Whether the layout is contiguous in row-major (`!columns`) or column-major (`columns`) order.
+fn is_packed(shape: [u64], strides: [i64], columns: bool) -> bool {
+    let step: i64 = 1
+    for k in 0..shape.len {
+        let i = if columns { k } else { shape.len - 1 - k }
+        if shape[i] > 1 && strides[i] != step { return false }
+        step *= shape[i].to_i64()
+    }
+    true
+}
+
+/// Whether every element addressed by `(offset, shape, strides)` lies within `0..len`.
+fn fits(len: u64, offset: u64, shape: [u64], strides: [i64]) -> bool {
+    for n in shape { if n == 0 { return true } }
+    let low = offset.to_i64()
+    let high = low
+    for i in 0..shape.len {
+        let reach = std.i64.saturating_mul((shape[i] - 1).to_i64(), strides[i])
+        if reach < 0 { low = std.i64.saturating_add(low, reach) } else { high = std.i64.saturating_add(high, reach) }
+    }
+    low >= 0 && high.to_u64() < len
+}
+
+/// Returns a NumPy array for `len` elements at `data`. If `lender >= 0`, returns a read-only view
+/// borrowing argument `lender`'s memory; if `lender < 0`, copies the elements instead.
+@export("tf_put_grid")
+pub fn put_grid(tf: u64, lender: i64, code: u32, data: u64, len: u64, offset: u64, shape: [u64], strides: [i64]) -> u64 {
+    provide { Py, std.Unsafe } {
+        if !fits(len, offset, shape, strides) {
+            raise(INDEX_ERROR, "the function returned a view extending past its buffer")
+            return 0
+        }
+        let size = SIZES[code.to_u64()]
+        let count = count_of(shape)
+        if lender >= 0 && count > 0 {
+            let memory = Ref { at: Py.lend_memory(tf, lender.to_u64(), data, len * size) }
+            return show(move memory, code, offset, shape, strides).give()
+        }
+        let rows = is_packed(shape, strides, false)
+        let columns = !rows && is_packed(shape, strides, true)
+        let (made, into) = new_array(shape, code, columns)
+        if made.ok() && count > 0 {
+            if rows || columns {
+                copy_elements(size, data, offset, [count], [1], into)
+            } else {
+                copy_elements(size, data, offset, shape, strides, into)
+            }
+        }
+        (move made).give()
+    }
+}

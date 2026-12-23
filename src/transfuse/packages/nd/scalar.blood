@@ -1,0 +1,189 @@
+namespace nd
+
+/// NumPy's `complex128`, and Python's `complex`.
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct Complex128 {
+    pub re: f64
+    pub im: f64 = 0.0
+}
+
+/// NumPy's `complex64`.
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct Complex64 {
+    pub re: f32
+    pub im: f32 = 0.0
+}
+
+/// NumPy's `datetime64[ns]`: nanoseconds since the start of 1970 in UTC.
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct DateTime64 { pub ns: i64 }
+
+/// NumPy's `timedelta64[ns]`.
+@repr(C)
+@derive(Copy, Eq, Show, Default)
+pub struct TimeDelta64 { pub ns: i64 }
+
+/// The `ns` of a missing time, which is `NaT` in NumPy.
+pub const NAT: i64 = -9223372036854775808
+
+pub fn DateTime64.is_nat(t: DateTime64) -> bool { t.ns == NAT }
+pub fn DateTime64.timestamp(t: DateTime64) -> std.time.Timestamp { std.time.Timestamp { ns: t.ns } }
+pub fn TimeDelta64.is_nat(d: TimeDelta64) -> bool { d.ns == NAT }
+pub fn TimeDelta64.duration(d: TimeDelta64) -> std.time.Duration { std.time.Duration { ns: d.ns } }
+
+/// Arithmetic for generic code over `f32`, `f64`, `Complex64` and `Complex128`.
+///
+/// A public function with one type parameter bounded by `nd.Scalar` accepts all four in Python,
+/// and one bounded by `nd.Real` accepts the first two.
+pub trait Scalar {
+    fn from_f64(x: f64) -> Self
+    fn add(a: Self, b: Self) -> Self
+    fn sub(a: Self, b: Self) -> Self
+    fn mul(a: Self, b: Self) -> Self
+    fn div(a: Self, b: Self) -> Self
+    fn neg(a: Self) -> Self
+    /// The complex conjugate, which for a real number is the number itself.
+    fn conj(a: Self) -> Self
+    /// The absolute value.
+    fn abs(a: Self) -> f64
+    fn sqrt(a: Self) -> Self
+}
+
+/// A number with an order.
+pub trait Real {
+    fn to_f64(a: Self) -> f64
+    fn less(a: Self, b: Self) -> bool
+}
+
+impl Real for f64 {
+    @inline
+    fn to_f64(a: f64) -> f64 { a }
+    @inline
+    fn less(a: f64, b: f64) -> bool { a < b }
+}
+
+impl Real for f32 {
+    @inline
+    fn to_f64(a: f32) -> f64 { a.to_f64() }
+    @inline
+    fn less(a: f32, b: f32) -> bool { a < b }
+}
+
+impl Scalar for f64 {
+    @inline
+    fn from_f64(x: f64) -> f64 { x }
+    @inline
+    fn add(a: f64, b: f64) -> f64 { a + b }
+    @inline
+    fn sub(a: f64, b: f64) -> f64 { a - b }
+    @inline
+    fn mul(a: f64, b: f64) -> f64 { a * b }
+    @inline
+    fn div(a: f64, b: f64) -> f64 { a / b }
+    @inline
+    fn neg(a: f64) -> f64 { -a }
+    @inline
+    fn conj(a: f64) -> f64 { a }
+    @inline
+    fn abs(a: f64) -> f64 { std.f64.abs(a) }
+    @inline
+    fn sqrt(a: f64) -> f64 { std.f64.sqrt(a) }
+}
+
+impl Scalar for f32 {
+    @inline
+    fn from_f64(x: f64) -> f32 { x.to_f32() }
+    @inline
+    fn add(a: f32, b: f32) -> f32 { a + b }
+    @inline
+    fn sub(a: f32, b: f32) -> f32 { a - b }
+    @inline
+    fn mul(a: f32, b: f32) -> f32 { a * b }
+    @inline
+    fn div(a: f32, b: f32) -> f32 { a / b }
+    @inline
+    fn neg(a: f32) -> f32 { -a }
+    @inline
+    fn conj(a: f32) -> f32 { a }
+    @inline
+    fn abs(a: f32) -> f64 { std.f64.abs(a.to_f64()) }
+    @inline
+    fn sqrt(a: f32) -> f32 { std.f32.sqrt(a) }
+}
+
+impl Scalar for Complex128 {
+    @inline
+    fn from_f64(x: f64) -> Complex128 { Complex128 { re: x } }
+    @inline
+    fn add(a: Complex128, b: Complex128) -> Complex128 { Complex128 { re: a.re + b.re, im: a.im + b.im } }
+    @inline
+    fn sub(a: Complex128, b: Complex128) -> Complex128 { Complex128 { re: a.re - b.re, im: a.im - b.im } }
+    @inline
+    fn mul(a: Complex128, b: Complex128) -> Complex128 {
+        Complex128 { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+    }
+    fn div(a: Complex128, b: Complex128) -> Complex128 {
+        // Smith's method: scaling by the larger part keeps the denominator from overflowing.
+        if std.f64.abs(b.re) >= std.f64.abs(b.im) {
+            let r = b.im / b.re
+            let d = b.re + b.im * r
+            Complex128 { re: (a.re + a.im * r) / d, im: (a.im - a.re * r) / d }
+        } else {
+            let r = b.re / b.im
+            let d = b.re * r + b.im
+            Complex128 { re: (a.re * r + a.im) / d, im: (a.im * r - a.re) / d }
+        }
+    }
+    @inline
+    fn neg(a: Complex128) -> Complex128 { Complex128 { re: -a.re, im: -a.im } }
+    @inline
+    fn conj(a: Complex128) -> Complex128 { Complex128 { re: a.re, im: -a.im } }
+    fn abs(a: Complex128) -> f64 { hypot(a.re, a.im) }
+    /// The root whose real part isn't negative.
+    fn sqrt(a: Complex128) -> Complex128 {
+        let r = hypot(a.re, a.im)
+        if r == 0.0 { return Complex128 { re: 0.0 } }
+        let half = std.f64.sqrt((r + std.f64.abs(a.re)) / 2.0)
+        let other = a.im / (2.0 * half)
+        if a.re >= 0.0 { return Complex128 { re: half, im: other } }
+        let sign = if a.im < 0.0 { -1.0 } else { 1.0 }
+        Complex128 { re: std.f64.abs(other), im: half * sign }
+    }
+}
+
+priv fn wide(a: Complex64) -> Complex128 { Complex128 { re: a.re.to_f64(), im: a.im.to_f64() } }
+priv fn narrow(a: Complex128) -> Complex64 { Complex64 { re: a.re.to_f32(), im: a.im.to_f32() } }
+
+impl Scalar for Complex64 {
+    @inline
+    fn from_f64(x: f64) -> Complex64 { Complex64 { re: x.to_f32() } }
+    @inline
+    fn add(a: Complex64, b: Complex64) -> Complex64 { Complex64 { re: a.re + b.re, im: a.im + b.im } }
+    @inline
+    fn sub(a: Complex64, b: Complex64) -> Complex64 { Complex64 { re: a.re - b.re, im: a.im - b.im } }
+    @inline
+    fn mul(a: Complex64, b: Complex64) -> Complex64 {
+        Complex64 { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+    }
+    fn div(a: Complex64, b: Complex64) -> Complex64 { narrow(Scalar.div(wide(a), wide(b))) }
+    @inline
+    fn neg(a: Complex64) -> Complex64 { Complex64 { re: -a.re, im: -a.im } }
+    @inline
+    fn conj(a: Complex64) -> Complex64 { Complex64 { re: a.re, im: -a.im } }
+    fn abs(a: Complex64) -> f64 { hypot(a.re.to_f64(), a.im.to_f64()) }
+    fn sqrt(a: Complex64) -> Complex64 { narrow(Scalar.sqrt(wide(a))) }
+}
+
+/// `sqrt(x * x + y * y)` without intermediate overflow.
+priv fn hypot(x: f64, y: f64) -> f64 {
+    let a = std.f64.abs(x)
+    let b = std.f64.abs(y)
+    let big = if a > b { a } else { b }
+    let small = if a > b { b } else { a }
+    if big == 0.0 { return 0.0 }
+    let r = small / big
+    big * std.f64.sqrt(1.0 + r * r)
+}

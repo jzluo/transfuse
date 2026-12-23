@@ -1,0 +1,89 @@
+/// Reports on a CSV file of temperatures, with the columns `station`, `day` and `celsius`. Python's
+/// `csv` module reads the file, and Blood does the rest.
+///
+///     transfuse run examples/weather.blood examples/weather.csv
+namespace weather
+
+/// One station's measurements, in the order of the file.
+pub struct Station {
+    name: str
+    days: Vec<str> = []
+    celsius: Vec<f64> = []
+}
+
+/// The mean of the last `n` temperatures up to each day.
+pub fn smooth(celsius: [f64], n: u64) -> Vec<f64> requires n > 0 {
+    let out: Vec<f64> = Vec.with_capacity(celsius.len)
+    let sum = 0.0
+    for i in 0..celsius.len {
+        sum += celsius[i]
+        if i >= n { sum -= celsius[i - n] }
+        out.push(sum / std.num.min(i + 1, n).to_f64())
+    }
+    out
+}
+
+/// A small chart with one character for each number.
+pub fn spark(xs: [f64]) -> str {
+    let low = xs[0]
+    let high = xs[0]
+    for x in xs {
+        low = std.num.min(low, x)
+        high = std.num.max(high, x)
+    }
+    let bars = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let out = ""
+    for x in xs {
+        let at = if high > low { ((x - low) / (high - low) * 7.0).round().to_u64() } else { 0 }
+        out.push(bars[at])
+    }
+    out
+}
+
+/// The stations in a file. Rows without a temperature are skipped.
+fn read(path: str) -> Vec<Station> needs { python.Python } fails { python.Error } {
+    let stations: Vec<Station> = []
+    let places: Map<str, u64> = Map.new()
+    let file = python.builtin("open")?.call_named([python.str(path)?], [("newline", python.str("")?)])?
+    file.with() { file =>
+        python.import_module("csv")?.method("DictReader", [file])?.each() { row =>
+            let celsius = row.key("celsius")?
+            if celsius.to_bool()? {
+                let name = row.key("station")?.to_str()?
+                if !places.contains(name) {
+                    places.insert(name.clone(), stations.len())
+                    stations.push(Station { name: name.clone() })
+                }
+                let at = places.lookup(name) ?? 0
+                stations[at].days.push(row.key("day")?.to_str()?)
+                stations[at].celsius.push(python.builtin("float")?.call([celsius])?.to_f64()?)
+            }
+        }?
+    }?
+    stations
+}
+
+pub fn main() -> u8 needs { python.Python, std.sys.Env, std.sys.Stdio } fails { python.Error, std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: weather FILE.csv")
+        return 2
+    }
+    for s in read(args[0])? {
+        let warmest: u64 = 0
+        let sum = 0.0
+        for i in 0..s.celsius.len() {
+            if s.celsius[i] > s.celsius[warmest] { warmest = i }
+            sum += s.celsius[i]
+        }
+        let mean = std.text.fmt_f64_fixed(sum / s.celsius.len().to_f64(), 1)
+        let most = std.text.fmt_f64_fixed(s.celsius[warmest], 1)
+        std.sys.Stdio.write_out("${s.name}: $mean °C on average, $most °C on ${s.days[warmest]}\n")?
+        std.sys.Stdio.write_out("  ${spark(smooth(s.celsius, 5))}\n")?
+    }
+    0
+}
+
+test "the mean of the last few days" {
+    assert smooth([1.0, 3.0, 5.0], 2) == [1.0, 2.0, 4.0]
+}

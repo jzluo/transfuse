@@ -1,0 +1,56 @@
+// Forwarding Blood's std.Log to Python's logging module.
+namespace transfuse_bridge
+
+/// Sends Blood's log messages to Python's `logging`.
+layer Logged(tf: u64): std.Log needs { Py } {
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        if Py.would_hang(tf) { return never() }
+        let gil = Py.ensure()
+        let on = tell(target, c"isEnabledFor", tuple1(put_int(python_level(level))))
+        let yes = on.at == Py.known(TRUE)
+        (move on).drop()
+        Py.release(gil)
+        yes
+    }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let gil = Py.ensure()
+        tell(target, c"log", tuple3(put_int(python_level(level)), put_str("%s"), put_str(with_fields(msg, fields)))).drop()
+        Py.release(gil)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// Maps a Blood/OpenTelemetry log level to a Python logging level number.
+fn python_level(level: std.log.Level) -> i64 {
+    let severity = level.severity().to_i64()
+    if severity < 5 { 5 } else if severity < 9 { 10 } else if severity < 13 { 20 } else if severity < 17 { 30 } else { 40 }
+}
+
+/// Calls `method` on the Python logger for `target` (or the extension module if `target` is
+/// empty). Logging errors are reported via `PyErr_WriteUnraisable` and ignored by Blood.
+fn tell(target: str, method: std.ffi.CStr, move args: Ref) -> Ref needs { Py } {
+    let name = if target.is_empty() { Ref.to(Py.slot(SLOT_HOME)) } else { put_str(target) }
+    let logger = call1(imported(SLOT_LOGGER, c"logging", c"getLogger"), move name)
+    let out = ask(logger.at, method, move args)
+    if !out.ok() { Py.unraisable(logger.at) }
+    (move logger).drop()
+    out
+}
+
+fn with_fields(msg: str, fields: [std.log.Field]) -> str {
+    let out = msg.clone()
+    for i in 0..fields.len {
+        out.push(" ${fields[i].key()}=")
+        match fields[i] {
+            .Str(_, x) => out.push_quoted(x.to_owned()),
+            .Int(_, x) => out.push("$x"),
+            .Uint(_, x) => out.push("$x"),
+            .Float(_, x) => out.push("$x"),
+            .Bool(_, x) => out.push("$x"),
+        }
+    }
+    out
+}

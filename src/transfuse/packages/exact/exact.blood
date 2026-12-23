@@ -1,0 +1,216 @@
+/// Exact numbers of any size.
+///
+/// In Python a `Fraction` is a `fractions.Fraction`, and a `Decimal` is a `decimal.Decimal`.
+namespace exact
+
+/// A ratio of two integers, in lowest terms and with a positive denominator.
+@derive(Eq, Hash)
+pub struct Fraction { priv num: std.bigint.BigInt, priv den: std.bigint.BigInt }
+
+/// `num / den`
+pub fn Fraction.new(num: std.bigint.BigInt, den: std.bigint.BigInt) -> Fraction requires !den.is_zero() {
+    let a = num.abs()
+    let b = den.abs()
+    while !b.is_zero() {
+        let next = divided(a, b).1
+        a = b
+        b = next
+    }
+    let by = if den.is_neg() { a.neg() } else { a }
+    Fraction { num: divided(num, by).0, den: divided(den, by).0 }
+}
+
+pub fn Fraction.from_i64(x: i64) -> Fraction { Fraction { num: std.bigint.BigInt.from_i64(x), den: std.bigint.BigInt.one() } }
+
+/// Reads `3/4`, or just `3`.
+pub fn Fraction.parse(text: str) -> Fraction fails { std.Malformed } {
+    let parts = std.text.split(text, "/")
+    let num = std.bigint.BigInt.parse(parts[0])?
+    if parts.len() == 1 { return Fraction { num, den: std.bigint.BigInt.one() } }
+    let den = std.bigint.BigInt.parse(parts[1])?
+    if parts.len() > 2 || den.is_zero() { fail std.Malformed { at: 0 } }
+    Fraction.new(num, den)
+}
+
+pub fn Fraction.num(x: Fraction) -> view std.bigint.BigInt { x.num }
+pub fn Fraction.den(x: Fraction) -> view std.bigint.BigInt { x.den }
+pub fn Fraction.is_zero(x: Fraction) -> bool { x.num.is_zero() }
+pub fn Fraction.neg(x: Fraction) -> Fraction { Fraction { num: x.num.neg(), den: x.den.clone() } }
+pub fn Fraction.abs(x: Fraction) -> Fraction { Fraction { num: x.num.abs(), den: x.den.clone() } }
+
+pub fn Fraction.add(a: Fraction, b: Fraction) -> Fraction {
+    Fraction.new(a.num.mul(b.den).add(b.num.mul(a.den)), a.den.mul(b.den))
+}
+
+pub fn Fraction.sub(a: Fraction, b: Fraction) -> Fraction { a.add(b.neg()) }
+pub fn Fraction.mul(a: Fraction, b: Fraction) -> Fraction { Fraction.new(a.num.mul(b.num), a.den.mul(b.den)) }
+
+pub fn Fraction.div(a: Fraction, b: Fraction) -> Fraction requires !b.is_zero() {
+    Fraction.new(a.num.mul(b.den), a.den.mul(b.num))
+}
+
+/// The largest integer that isn't greater than it.
+pub fn Fraction.floor(x: Fraction) -> std.bigint.BigInt {
+    let (whole, left) = divided(x.num, x.den)
+    if left.is_neg() { whole.sub(std.bigint.BigInt.one()) } else { whole }
+}
+
+impl std.Ord for Fraction {
+    fn cmp(a: Fraction, b: Fraction) -> std.Ordering { std.Ord.cmp(a.num.mul(b.den), b.num.mul(a.den)) }
+    fn unordered(x: Fraction) -> bool { false }
+}
+
+impl std.Show for Fraction {
+    fn show(x: Fraction, mut s: str) {
+        s.push(x.num.to_str())
+        if x.den != std.bigint.BigInt.one() {
+            s.push("/")
+            s.push(x.den.to_str())
+        }
+    }
+}
+
+/// An integer divided by a power of ten. It keeps trailing zeros, as in `1.50`, but `==` ignores
+/// them.
+pub struct Decimal {
+    priv digits: std.bigint.BigInt
+    /// The number of digits after the decimal point, or if negative, of zeros that end the number.
+    priv places: i64
+}
+
+/// `digits` with the last `places` of them after the decimal point.
+pub fn Decimal.new(digits: std.bigint.BigInt, places: i64) -> Decimal { Decimal { digits: digits.clone(), places } }
+pub fn Decimal.from_i64(x: i64) -> Decimal { Decimal { digits: std.bigint.BigInt.from_i64(x), places: 0 } }
+
+/// Reads `-12.50`, or `1.5E+6`.
+pub fn Decimal.parse(text: str) -> Decimal fails { std.Malformed } {
+    let lower = std.text.replace(text, "E", "e")
+    let parts = std.text.split(lower, "e")
+    let power: i64 = 0
+    if parts.len() == 2 {
+        power = try { std.text.parse_i64(std.text.trim_matches(parts[1], "+"))? } catch {
+            _ => { fail std.Malformed { at: 0 } }
+        }
+    }
+    let halves = std.text.split(parts[0], ".")
+    if parts.len() > 2 || halves.len() > 2 { fail std.Malformed { at: 0 } }
+    let after = if halves.len() == 2 { halves[1].clone() } else { "" }
+    let digits = std.bigint.BigInt.parse("${halves[0]}${after}")?
+    Decimal { digits, places: after.len.to_i64() - power }
+}
+
+pub fn Decimal.digits(x: Decimal) -> view std.bigint.BigInt { x.digits }
+pub fn Decimal.places(x: Decimal) -> i64 { x.places }
+pub fn Decimal.is_zero(x: Decimal) -> bool { x.digits.is_zero() }
+pub fn Decimal.neg(x: Decimal) -> Decimal { Decimal { digits: x.digits.neg(), places: x.places } }
+pub fn Decimal.abs(x: Decimal) -> Decimal { Decimal { digits: x.digits.abs(), places: x.places } }
+
+/// The exact sum.
+pub fn Decimal.add(a: Decimal, b: Decimal) -> Decimal {
+    let places = std.num.max(a.places, b.places)
+    Decimal { digits: widened(a, places).add(widened(b, places)), places }
+}
+
+/// The exact difference.
+pub fn Decimal.sub(a: Decimal, b: Decimal) -> Decimal { a.add(b.neg()) }
+
+/// The exact product.
+pub fn Decimal.mul(a: Decimal, b: Decimal) -> Decimal {
+    Decimal { digits: a.digits.mul(b.digits), places: a.places + b.places }
+}
+
+/// The quotient with `places` digits after the decimal point, rounding ties to even.
+pub fn Decimal.div(a: Decimal, b: Decimal, places: i64) -> Decimal requires !b.is_zero() {
+    let up = places + b.places - a.places
+    let num = if up > 0 { a.digits.mul(ten_to(up)) } else { a.digits.clone() }
+    let den = if up < 0 { b.digits.mul(ten_to(-up)) } else { b.digits.clone() }
+    Decimal { digits: nearest(num, den), places }
+}
+
+/// The number with `places` digits after the decimal point, rounding ties to even.
+pub fn Decimal.round(x: Decimal, places: i64) -> Decimal {
+    if places >= x.places { return Decimal { digits: widened(x, places), places } }
+    Decimal { digits: nearest(x.digits, ten_to(x.places - places)), places }
+}
+
+/// The number without trailing zeros.
+pub fn Decimal.trimmed(x: Decimal) -> Decimal {
+    if x.is_zero() { return Decimal.from_i64(0) }
+    let digits = x.digits.clone()
+    let places = x.places
+    let ten = std.bigint.BigInt.from_i64(10)
+    loop {
+        let (less, left) = divided(digits, ten)
+        if !left.is_zero() { return Decimal { digits, places } }
+        digits = less
+        places -= 1
+    }
+}
+
+impl std.Eq for Decimal {
+    fn eq(a: Decimal, b: Decimal) -> bool { std.Ord.cmp(a, b) == .Equal }
+}
+
+impl std.Ord for Decimal {
+    fn cmp(a: Decimal, b: Decimal) -> std.Ordering {
+        let places = std.num.max(a.places, b.places)
+        std.Ord.cmp(widened(a, places), widened(b, places))
+    }
+    fn unordered(x: Decimal) -> bool { false }
+}
+
+impl std.Hash for Decimal {
+    fn hash(x: Decimal) -> u64 {
+        let short = x.trimmed()
+        std.Hash.hash(short.digits) ^ std.Hash.hash(short.places)
+    }
+}
+
+impl std.Show for Decimal {
+    fn show(x: Decimal, mut s: str) {
+        if x.digits.is_neg() { s.push("-") }
+        let digits = x.digits.abs().to_str()
+        // The number of digits before the decimal point.
+        let whole = digits.len.to_i64() - x.places
+        if x.places >= 0 && whole > -6 {
+            if whole <= 0 {
+                digits = "${std.text.repeat("0", (1 - whole).to_u64())}$digits"
+                whole = 1
+            }
+            s.push(digits[..whole.to_u64()])
+            if x.places > 0 {
+                s.push(".")
+                s.push(digits[whole.to_u64()..])
+            }
+        } else {
+            s.push(digits[..1])
+            if digits.len > 1 {
+                s.push(".")
+                s.push(digits[1..])
+            }
+            s.push(if whole > 0 { "E+" } else { "E" })
+            s.push("${whole - 1}")
+        }
+    }
+}
+
+priv fn divided(a: std.bigint.BigInt, b: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) requires !b.is_zero() {
+    try { a.div_rem(b)? } catch { std.DivByZero { .. } => (std.bigint.BigInt.zero(), std.bigint.BigInt.zero()) }
+}
+
+/// The integer nearest to `num / den`, rounding ties to even.
+priv fn nearest(num: std.bigint.BigInt, den: std.bigint.BigInt) -> std.bigint.BigInt requires !den.is_zero() {
+    let (whole, left) = divided(num, den)
+    let twice = left.abs().shl(1)
+    let limit = den.abs()
+    let odd = whole.to_u64_wrapping() % 2 == 1
+    if twice < limit || twice == limit && !odd { return whole }
+    if num.is_neg() == den.is_neg() { whole.add(std.bigint.BigInt.one()) } else { whole.sub(std.bigint.BigInt.one()) }
+}
+
+priv fn ten_to(n: i64) -> std.bigint.BigInt requires n >= 0 && n < 100_000_000 { std.bigint.BigInt.from_i64(10).pow(n.to_u32()) }
+
+/// The digits of `x` with `places` digits after the decimal point.
+priv fn widened(x: Decimal, places: i64) -> std.bigint.BigInt requires places >= x.places {
+    if places == x.places { x.digits.clone() } else { x.digits.mul(ten_to(places - x.places)) }
+}

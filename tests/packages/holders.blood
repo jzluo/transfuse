@@ -1,0 +1,70 @@
+/// Values inside other values.
+namespace holders
+
+/// A row of numbers that supports indexes and slices.
+/// @python class Row(Sequence[int])
+pub struct Row { priv xs: Vec<i64> }
+
+/// @python type Place = int | slice
+pub enum Place { One(i64), Many(python.Slice) }
+/// @python type Some = int | Row
+pub enum Some { Number(i64), Part(Row) }
+
+pub fn Row.new(xs: Vec<i64>) -> Row { Row { xs: xs.clone() } }
+pub fn Row.__len__(r: Row) -> u64 { r.xs.len() }
+pub fn Row.__getitem__(r: Row, at: Place) -> Some fails { std.NotFound } {
+    match at {
+        .One(i) => .Number(r.xs.get((if i < 0 { i + r.xs.len().to_i64() } else { i }).to_u64())?),
+        .Many(s) => .Part(Row { xs: [r.xs[i] for i in s.over(r.xs.len())] }),
+    }
+}
+pub fn Row.add(mut r: Row, x: i64) { r.xs.push(x) }
+pub fn same(s: python.Slice) -> python.Slice { s }
+
+// Objects inside other arguments, which Blood copies.
+
+pub struct Table { pub name: str, pub rows: Vec<Row> }
+pub fn joined(rows: Vec<Row>, last: Option<Row> = .None) -> Row {
+    let out: Vec<i64> = []
+    for r in rows { for x in r.xs { out.push(x) } }
+    if last is .Some(r) { for x in r.xs { out.push(x) } }
+    Row { xs: out }
+}
+pub fn longest(t: Table) -> Option<Row> {
+    let best: Option<Row> = .None
+    for r in t.rows {
+        let more = if best is .Some(b) { r.xs.len() > b.xs.len() } else { true }
+        if more { best = .Some(r.clone()) }
+    }
+    best
+}
+pub fn named(rows: Map<str, Row>, pick: (str, Row) -> bool) -> Vec<str> {
+    [k.clone() for k in rows.keys_view() if pick(k, rows.get(k) ?? Row { xs: [] })]
+}
+
+/// Holds a Python object.
+pub struct Label { priv on: python.Kept }
+pub fn Label.new(on: python.Kept) -> Label { Label { on } }
+pub fn Label.on(l: Label) -> python.Kept { l.on }
+pub fn last(labels: Vec<Label>) -> Option<Label> { if labels.len() == 0 { .None } else { .Some(labels[labels.len() - 1].clone()) } }
+
+// Containers.
+
+pub fn ordered(m: std.OrderedMap<str, i64>) -> std.OrderedMap<str, Vec<i64>> {
+    let out: std.OrderedMap<str, Vec<i64>> = std.OrderedMap.new()
+    for i in 0..m.len() { out.insert(m.keys()[i].clone(), [m.values()[i]]) }
+    out
+}
+pub fn rows(n: i64) -> std.OrderedMap<i64, Row> {
+    let out: std.OrderedMap<i64, Row> = std.OrderedMap.new()
+    for i in 0..n { out.insert(i, Row { xs: [i] }) }
+    out
+}
+pub fn sorted_map(m: std.BTreeMap<i64, str>) -> std.BTreeMap<i64, str> { m.clone() }
+pub fn sorted_set(s: std.BTreeSet<str>) -> std.BTreeSet<str> { s.clone() }
+pub fn turned(d: std.VecDeque<i64>) -> std.VecDeque<Option<i64>> {
+    let out: std.VecDeque<Option<i64>> = std.VecDeque.new()
+    for i in 0..d.len() { if d.get(i) is .Some(x) { out.push_front(if x.to_owned() < 0 { .None } else { .Some(x.to_owned()) }) } }
+    out
+}
+pub fn boxed(b: std.Box<Vec<i64>>) -> std.Box<Vec<i64>> { b.clone() }

@@ -1,0 +1,101 @@
+/// Functions that need services from the caller.
+namespace shop
+
+pub struct Item { pub name: str, pub count: i64 }
+
+/// @python class SoldOut(LookupError)
+pub struct SoldOut { pub name: str, pub until: Option<str> }
+pub enum Refusal { Closed, TooMany { limit: i64 } }
+
+/// Where prices come from.
+pub service Prices {
+    /// The price of one thing.
+    fn of(name: str) -> f64 fails { SoldOut, std.NotFound }
+    fn sold(items: [Item], total: f64) -> Option<str>
+}
+
+pub service Till default Till.Free {
+    fn charge(amount: f64) -> i64 fails { Refusal, std.sys.IoError }
+}
+pub layer Till.Free: Till { fn charge(amount: f64) -> i64 { -1 } }
+
+pub fn total(items: Vec<Item>) -> f64 needs { Prices } fails { std.NotFound } {
+    let sum = 0.0
+    for item in items {
+        sum += item.count.to_f64() * try { Prices.of(item.name)? } catch {
+            SoldOut { until, .. } => if until is .Some(_) { 0.0 } else { 1000.0 }
+            std.NotFound {} => { fail std.NotFound {} }
+        }
+    }
+    sum
+}
+
+pub fn receipt(items: Vec<Item>, currency: str = "EUR") -> str needs { Prices } fails { std.NotFound } {
+    let sum = total(items)?
+    "${Prices.sold(items, sum) ?? "nobody"} pays $sum $currency"
+}
+
+/// Charges twice, and returns the outcome.
+pub fn charge(amount: f64) -> str needs { Till } {
+    let first = try { "${Till.charge(amount)?}" } catch {
+        Refusal.Closed => "closed"
+        Refusal.TooMany { limit } => "at most $limit"
+        std.sys.IoError { kind, path } => "${kind is .NotFound} $path"
+    }
+    let second = try { Till.charge(amount)? } catch {
+        Refusal.Closed => -2
+        Refusal.TooMany { .. } => -2
+        std.sys.IoError { .. } => -2
+    }
+    "$first, $second"
+}
+
+pub struct Register { priv sales: Vec<f64> }
+pub fn Register.new() -> Register { Register { sales: [] } }
+pub fn Register.sell(mut r: Register, name: str) -> f64 needs { Prices, Till } fails { SoldOut, Refusal, std.NotFound, std.sys.IoError } {
+    let price = Prices.of(name)?
+    let _ = Till.charge(price)?
+    r.sales.push(price)
+    r.sales.len().to_f64() * price
+}
+
+pub fn chatty(n: i64) -> i64 needs { std.Log } {
+    std.Log.info("starting", [.Int("n", n), .Str("who", "you")])
+    let sum: i64 = 0
+    for i in 0..n {
+        std.Log.log(.Debug, "shop.detail", "step $i")
+        sum += i
+    }
+    std.Log.error("done 100%")
+    sum
+}
+
+/// Counts days, by default with the system's clock.
+pub service Watch default Watch.System {
+    fn day() -> i64
+}
+pub layer Watch.System: Watch needs { std.sys.Clock } {
+    fn day() -> i64 { (std.sys.Clock.now() / 86_400_000_000_000).to_i64() }
+}
+pub service Diary default Diary.Dated {
+    fn entry(text: str) -> str
+}
+pub layer Diary.Dated: Diary needs { Watch } {
+    fn entry(text: str) -> str { "${Watch.day()}: $text" }
+}
+
+/// Several threads can use this at once.
+pub shareable service Scale default Scale.Letters {
+    fn weigh(name: str) -> i64
+}
+pub layer Scale.Letters: Scale { fn weigh(name: str) -> i64 { name.len.to_i64() } }
+pub fn weigh_all(names: [str]) -> Vec<i64> needs { Scale, std.tasks.Tasks } {
+    std.tasks.par_map(names, { name => Scale.weigh(name) })
+}
+
+/// The default layer of this service is in Blood's standard library, and calls C.
+pub fn processors() -> u32 needs { std.sys.HostTelemetry } { std.sys.HostTelemetry.sample().logical_cpus }
+
+pub fn note(text: str) -> str needs { Diary } { Diary.entry(text) }
+/// `Diary` comes first here, but its default layer still uses the `Watch` that was passed.
+pub fn dated(text: str) -> str needs { Diary, Watch } { "${Diary.entry(text)} (${Watch.day()})" }

@@ -1,0 +1,367 @@
+// Python-to-Blood call dispatch.
+//
+// Python invokes the generated `tf_entry_*` functions directly. Because they are `signal_safe`
+// callbacks, Blood enters them without trap-handling or allocator setup, so the shared helpers in
+// the first half of this file cannot allocate and must not trap (a trap would abort the process).
+// Everything else lives in `@export` functions: generated `tf_call_*` wrappers run package
+// functions, and `Slow` holds cold-path helpers for error reporting and array setup.
+namespace transfuse_bridge
+
+/// Metadata for a bound function as seen from Python.
+struct Function {
+    /// Its name in error messages, such as "mean" or "Counter.add".
+    name: std.ffi.CStr
+    flags: i32
+    /// Starting index in `PARAMS` of its `count` parameter names (including `self`).
+    first: u32
+    count: u32
+    /// Whether argument 0 is `self`.
+    method: bool
+    /// Bit `i` is set if argument `i` has a default.
+    optional: u64
+    /// Expected trap prefix for a failed `requires` clause, and the source text of the rule.
+    contract: std.ffi.CStr
+    rule: std.ffi.CStr
+    /// When `SHAPED` is set: indexes where keyword-accepted and keyword-only parameters begin
+    /// (counting `self`), and indexes of `*args` and `**kwargs` (-1 if absent).
+    positional: u32
+    named: u32
+    rest: i32
+    extra: i32
+}
+
+// Flags for `Function.flags`. runtime.c mirrors the subset it uses.
+/// Return NotImplemented when an operand has the wrong type.
+const OPERATOR: i32 = 1
+/// Treat None as StopIteration.
+const NEXT: i32 = 2
+/// Map std.NotFound to IndexError.
+const BY_INDEX: i32 = 8
+/// Map std.NotFound to KeyError.
+const BY_KEY: i32 = 16
+/// Accept and ignore any arguments.
+const NO_ARGS: i32 = 32
+/// Keep the GIL held (for `needs { python.Python }`).
+const HOLDS_GIL: i32 = 64
+/// Map std.NotFound to AttributeError.
+const BY_NAME: i32 = 128
+/// `self` is a class (`@classmethod`); construct results using it.
+const OF_CLASS: i32 = 256
+/// Uses positional-only, keyword-only, `*args`, or `**kwargs`.
+const SHAPED: i32 = 512
+/// Calls an extern C service (disables parallel trap retry).
+const CALLS_C: i32 = 1024
+
+/// Opaque stack buffer for `tf_call` (defined in runtime.c).
+@repr(C)
+pub struct Call { state: [u64; 48] }
+
+const NEW_CALL: Call = Call { state: [0; 48] }
+
+/// Opaque stack buffer for `tf_loan` (defined in runtime.c).
+@repr(C)
+@derive(Copy)
+pub struct Loan { object: u64, state: u64 }
+
+const NO_LOAN: Loan = Loan { object: 0, state: 0 }
+
+/// C helpers managing the stack-allocated `tf_call` frame in runtime.c.
+extern service Frame {
+    fn open(mut memory: Call, function: u32, flags: i32, mut given: [u64]) -> u64 = "tf_open"
+    fn set_maker(tf: u64, cls: u64) = "tf_set_maker"
+    fn use_python(tf: u64) = "tf_use_python"
+    fn use_arrays(tf: u64, mut arrays: [Array]) -> u64 = "tf_use_arrays"
+    fn use_loans(tf: u64, mut loans: [Loan]) = "tf_use_loans"
+    fn leave(tf: u64) -> i32 = "tf_leave"
+    fn end(tf: u64, out: u64) -> u64 = "tf_end"
+    fn restart(tf: u64) = "tf_restart"
+    fn spread_again(tf: u64) -> bool = "tf_spread_again"
+    fn trapped() -> i32 = "blood_cdylib_last_trap"
+    fn trap_text() -> u64 = "blood_last_trap_msg"
+    fn text_len(at: u64, most: u64) -> u64 = "strnlen"
+    fn address(mut arrays: [Array]) -> u64 = "tf_address"
+    fn get_ready() -> bool = "tf_get_ready"
+    fn make_module(name: std.ffi.CStr, doc: std.ffi.CStr, fill: std.ffi.CFn<fn(u64) -> i32>) -> u64 = "tf_make_module"
+}
+
+/// Cold-path runtime exports that may allocate or trap.
+extern service Slow {
+    fn take_arrays(tf: u64, first: u64, mut arrays: [Array], wanted: [Wanted]) -> bool = "tf_take_arrays"
+    fn misplaced(tf: u64, why: u32, arg: u64) = "tf_misplaced"
+    fn item(@ptr items: [u64], len: u64, i: u64) -> u64 = "tf_item"
+    fn failed(tf: u64, why: i32) = "tf_failed"
+    fn raise_trap(message: [u8], function: u32) = "tf_raise_trap"
+    fn has_arrays(tf: u64, count: u64, numbers: u64) -> bool = "tf_has_arrays"
+    fn refuse_object(tf: u64, i: u64, cls: u32, why: i32) = "tf_refuse_object"
+    fn spread_over(tf: u64, first: u64, mut arrays: [Array], wanted: [Wanted], code: u32, mut spread: [Spread]) -> bool = "tf_spread_over"
+    fn end_spread(mut arrays: [Array], mut spread: [Spread], ok: bool) -> u64 = "tf_end_spread"
+    fn pick(@ptr args: [u64], count: u64, positional: u64, keywords: u64, at: u64, name: std.ffi.CStr, codes: [u32]) -> u32 = "tf_pick"
+    fn values(tf: u64, i: u64) -> u64 = "tf_values"
+    fn set_up(root: u64) -> bool = "tf_set_up"
+}
+
+// Fast-path helpers called before and after an `@export`.
+
+/// Initializes the call frame and returns its address as `tf`.
+fn open(mut memory: Call, function: u32, mut given: [u64]) -> u64 needs { Frame } {
+    Frame.open(mut memory, function, FUNCTIONS[function.to_u64()].flags, mut given)
+}
+
+/// Binds positional and keyword arguments to `given`, following Python rules.
+fn matched(tf: u64, function: u32, mut given: [u64], o: u64, args: [u64], keywords: u64) -> bool needs { Py, Frame, Slow } {
+    let f = FUNCTIONS[function.to_u64()]
+    if f.method { given[0] = o }
+    if f.flags & NO_ARGS != 0 { return true }
+    if f.flags & OF_CLASS != 0 { Frame.set_maker(tf, o) }
+    if f.flags & SHAPED != 0 { return matched_shaped(tf, f, mut given, args, keywords) }
+    let first: u64 = if f.method { 1 } else { 0 }
+    if args.len > f.count.to_u64() - first {
+        Slow.misplaced(tf, TOO_MANY, args.len)
+        return false
+    }
+    for i in 0..args.len { given[first + i] = args[i] }
+    for k in 0..count_named(keywords) {
+        let keyword = Py.tuple_at(keywords, k.to_i64())
+        let i = first
+        while i < f.count.to_u64() && !f.is_named(i, keyword) { i += 1 }
+        if i == f.count.to_u64() || given[i] != 0 {
+            Slow.misplaced(tf, if i == f.count.to_u64() { UNEXPECTED } else { TWICE }, keyword)
+            return false
+        }
+        given[i] = keyword_value(args, k)
+    }
+    complete(tf, f, given)
+}
+
+/// Argument matching for `SHAPED` functions (positional-only, keyword-only, `*args`, `**kwargs`).
+fn matched_shaped(tf: u64, f: Function, mut given: [u64], args: [u64], keywords: u64) -> bool needs { Py, Slow } {
+    let first: u64 = if f.method { 1 } else { 0 }
+    let count = f.count.to_u64()
+    let placed = std.num.min(args.len, f.named.to_u64() - first)
+    if args.len > placed && f.rest < 0 {
+        Slow.misplaced(tf, TOO_MANY, args.len)
+        return false
+    }
+    for i in 0..placed { given[first + i] = args[i] }
+    if f.rest >= 0 {
+        let rest = Py.new_tuple((args.len - placed).to_i64())
+        if rest == 0 { return false }
+        for i in placed..args.len {
+            Py.incref(args[i])
+            let _ = Py.fill_tuple(rest, (i - placed).to_i64(), args[i])
+        }
+        given[f.rest.to_u64()] = Py.keep(tf, rest)
+        if given[f.rest.to_u64()] == 0 { return false }
+    }
+    if f.extra >= 0 {
+        given[f.extra.to_u64()] = Py.keep(tf, Py.new_dict())
+        if given[f.extra.to_u64()] == 0 { return false }
+    }
+    for k in 0..count_named(keywords) {
+        let keyword = Py.tuple_at(keywords, k.to_i64())
+        let i = std.num.max(f.positional.to_u64(), first)
+        while i < count && (i.to_i64() == f.rest.to_i64() || i.to_i64() == f.extra.to_i64() || !f.is_named(i, keyword)) { i += 1 }
+        let value = keyword_value(args, k)
+        if i < count && given[i] == 0 {
+            given[i] = value
+        } else if i == count && f.extra >= 0 {
+            if Py.dict_put(given[f.extra.to_u64()], keyword, value) != 0 { return false }
+        } else {
+            Slow.misplaced(tf, if i == count { UNEXPECTED } else { TWICE }, keyword)
+            return false
+        }
+    }
+    complete(tf, f, given)
+}
+
+fn count_named(keywords: u64) -> u64 needs { Py } { if keywords == 0 { 0 } else { Py.tuple_len(keywords).to_u64() } }
+
+/// Keyword values follow positional arguments in Python's vectorcall `args` array.
+fn keyword_value(args: [u64], k: u64) -> u64 needs { Slow } { Slow.item(args, args.len + k + 1, args.len + k) }
+
+fn Function.is_named(f: Function, i: u64, keyword: u64) -> bool needs { Py } {
+    Py.compare_text(keyword, PARAMS[f.first.to_u64() + i]) == 0
+}
+
+/// Checks that every parameter without a default received a value.
+fn complete(tf: u64, f: Function, given: [u64]) -> bool needs { Slow } {
+    for i in 0..f.count.to_u64() {
+        if given[i] == 0 && f.optional >> i & 1 == 0 {
+            Slow.misplaced(tf, MISSING, i)
+            return false
+        }
+    }
+    true
+}
+
+/// Borrows directly passed arrays and strings into `arrays`.
+fn lend(tf: u64, given: [u64], mut arrays: [Array], wanted: [Wanted]) -> bool needs { Py, Frame, Slow } {
+    let first = Frame.use_arrays(tf, mut arrays)
+    let strs: u64 = 0 // fast path for strings to avoid an export call
+    while strs < wanted.len && lend_text(given[wanted[strs].arg.to_u64()], mut arrays[strs], wanted[strs]) { strs += 1 }
+    strs == wanted.len || checked(tf, Slow.take_arrays(tf, first, mut arrays, wanted))
+}
+
+/// Fast-path string borrow; returns false to fall back to arrays.blood (which also reports errors).
+fn lend_text(o: u64, mut array: Array, wanted: Wanted) -> bool needs { Py } {
+    if wanted.code != TEXT || o == 0 || !is_kind(o, IS_STR) { return false }
+    let n: i64 = 0
+    let text = Py.text(o, mut n)
+    if text == 0 {
+        Py.clear()
+        return false
+    }
+    array.data = text
+    array.length = n.to_u64()
+    true
+}
+
+/// Reports a trap if an export failed by trapping rather than setting a Python exception.
+fn checked(tf: u64, ok: bool) -> bool needs { Py, Frame, Slow } {
+    if !ok && Frame.trapped() != 0 { report_trap(Py.function(tf)) }
+    ok
+}
+
+/// Copies and reports the last trap message before entering another export clears it.
+@inline(never)
+fn report_trap(function: u32) needs { Py, Frame, Slow } {
+    Py.clear()
+    let text: [u8; 4096] = [0; 4096]
+    let at = Frame.trap_text()
+    let len = Frame.text_len(at, text.len())
+    Py.copy(at, mut text[..len])
+    Slow.raise_trap(text[..len], function)
+}
+
+/// Reacquires the GIL after a package `@export` returns and reports any failure (`ok` is whether
+/// it produced a result).
+fn left(tf: u64, ok: bool) -> bool needs { Py, Frame, Slow } {
+    let why = Frame.leave(tf)
+    if ok && why == DONE { return true }
+    if why == TRAPPED { report_trap(Py.function(tf)) } else { Slow.failed(tf, why) }
+    false
+}
+
+/// Like `left`, for exports returning a new Python object reference.
+fn result(tf: u64, out: u64) -> u64 needs { Py, Frame, Slow } {
+    if left(tf, out != 0) { return out }
+    if out != 0 {
+        let raised = set_aside() // decref can run arbitrary Python destructors
+        Py.decref(out)
+        raised.put_back()
+    }
+    0
+}
+
+/// Resets loans and restarts the call in array-broadcasting mode.
+fn spread_out(tf: u64, mut arrays: [Array], wanted: [Wanted], code: u32, mut spread: [Spread]) -> bool needs { Py, Frame, Slow } {
+    Frame.restart(tf)
+    checked(tf, Slow.spread_over(tf, Frame.address(mut arrays), mut arrays, wanted, code, mut spread))
+}
+
+/// Borrows a Blood-backed object argument for a broadcast call.
+fn use_object(tf: u64, i: u64, cls: u32, mut page: u64, mut at: u64) -> bool needs { Py, Slow } {
+    let why = Py.take_object(tf, i, cls, READ, mut page, mut at)
+    if why != 0 { Slow.refuse_object(tf, i, cls, why) }
+    why == 0
+}
+
+/// Selects the concrete overload index for a generic function.
+fn picked(args: [u64], keywords: u64, at: u64, name: std.ffi.CStr, codes: [u32]) -> u32 needs { Py, Slow } {
+    Slow.pick(args, args.len + count_named(keywords), args.len, keywords, at, name, codes)
+}
+
+/// Finishes a property setter call, converting a Python result to CPython's 0/-1 convention.
+fn set_property(done: u64) -> i32 needs { Py } {
+    if done == 0 { return -1 }
+    Py.decref(done)
+    0
+}
+
+/// Rejects `del obj.prop` on a property.
+fn cannot_delete() -> i32 needs { Py } {
+    Py.raise_text(Py.known(ATTRIBUTE_ERROR), c"can't delete this attribute")
+    -1
+}
+
+/// Default `__iter__` or `__enter__` returning `self`.
+@c_fn("tf_itself", signal_safe: true)
+pub fn itself(o: u64, ignored: u64) -> u64 needs { Py } {
+    Py.incref(o)
+    o
+}
+
+/// Evaluates a module or class constant expression by index.
+@c_fn("tf_value", signal_safe: true)
+pub fn value(ignored: u64, i: u64) -> u64 needs { Py, Frame, Slow } {
+    let call = NEW_CALL
+    let given: [u64; 1] = [0]
+    let tf = open(mut call, VALUE, mut given)
+    Py.start(tf)
+    Frame.end(tf, result(tf, Slow.values(tf, Py.unsigned_of(i))))
+}
+
+/// `Py_mod_exec` callback populating the module on import or reload.
+@c_fn("tf_exec", signal_safe: true)
+pub fn exec(root: u64) -> i32 needs { Py, Frame, Slow } {
+    if !Frame.get_ready() { return -1 }
+    if Slow.set_up(root) { return 0 }
+    if Py.occurred() == 0 { report_trap(IMPORT) }
+    -1
+}
+
+// Cold-path runtime exports.
+
+// Error codes for `tf_misplaced`.
+const TOO_MANY: u32 = 0
+const UNEXPECTED: u32 = 1
+const TWICE: u32 = 2
+const MISSING: u32 = 3
+
+/// Raises TypeError for mismatched call arguments (`arg` is the count, keyword object, or
+/// parameter index depending on `why`).
+@export("tf_misplaced")
+pub fn misplaced(tf: u64, why: u32, arg: u64) {
+    provide { Py } {
+        let f = FUNCTIONS[Py.function(tf).to_u64()]
+        raise(TYPE_ERROR, "${function_name(tf)}() ${match why {
+            TOO_MANY => "takes ${f.most()} but ${arg} ${if arg == 1 { "was" } else { "were" }} given",
+            UNEXPECTED => "got an unexpected keyword argument '${shown(arg)}'",
+            TWICE => "got multiple values for argument '${shown(arg)}'",
+            _ => "missing required argument '${param_name(tf, arg)}'",
+        }}")
+    }
+}
+
+/// Formats the maximum positional argument count for TypeError messages.
+fn Function.most(f: Function) -> str {
+    let shaped = f.flags & SHAPED != 0
+    let n = (if shaped { f.named } else { f.count }) - if f.method { 1 } else { 0 }
+    "${n} ${if shaped { "positional " } else { "" }}argument${if n == 1 { "" } else { "s" }}"
+}
+
+/// Reads `items[i]` via an export so `signal_safe` code can index past `args.len` without trapping.
+@export("tf_item")
+pub fn item(items: [u64], i: u64) -> u64 { items[i] }
+
+// Return codes from `Frame.leave`.
+const DONE: i32 = 0
+const RAISED: i32 = 1
+const WAITED: i32 = 2
+const TRAPPED: i32 = 3
+const BROKEN: i32 = 4
+
+/// Raises the exception for a failed call if none is already set.
+@export("tf_failed")
+pub fn failed(tf: u64, why: i32) {
+    provide { Py } {
+        let name = function_name(tf)
+        if why == WAITED {
+            raise(RUNTIME_ERROR, "${name}() holds the GIL while a worker thread needs it; put the parallel part in python.release")
+        } else if why == BROKEN {
+            raise(VALUE_ERROR, "${name}() requires ${plain_text(FUNCTIONS[Py.function(tf).to_u64()].rule)}")
+        } else if Py.occurred() == 0 {
+            raise(SYSTEM_ERROR, "${name}() failed without an exception")
+        }
+    }
+}

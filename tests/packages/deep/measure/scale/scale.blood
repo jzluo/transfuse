@@ -1,0 +1,14 @@
+/// Scales to weigh things on.
+namespace deep.measure.scale
+
+pub struct TooLight { pub weight: f64 }
+pub struct Reading { pub weight: f64, pub kind: deep.Size }
+pub struct Scale { priv load: nd.Array2<f64>, pub uses: u64 }
+
+pub fn Scale.new(load: nd.View2<f64>) -> Scale fails { TooLight } {
+    let weight = deep.measure.size(load, .Total)
+    if weight < deep.measure.TINY { fail TooLight { weight } }
+    Scale { load: load.to_array(), uses: 0 }
+}
+pub fn Scale.kind(s: Scale) -> deep.Size { .Most }
+pub fn Scale.read(s: Scale) -> Reading { Reading { weight: deep.measure.size(s.load.view(), .Total), kind: .Total } }

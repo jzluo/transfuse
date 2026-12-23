@@ -1,0 +1,712 @@
+// Borrowing and converting Python array arguments for Blood calls.
+namespace transfuse_bridge
+
+// Element types in the same order as `ELEMENTS` in crossing.py, using NumPy dtype kind codes.
+const KINDS: [str; 16] = ["i", "i", "i", "i", "u", "u", "u", "u", "f", "f", "f", "b", "c", "c", "M", "m"]
+const SIZES: [u64; 16] = [1, 2, 4, 8, 1, 2, 4, 8, 2, 4, 8, 1, 8, 16, 8, 8]
+const DTYPES: [str; 16] = [
+    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float16", "float32", "float64", "bool",
+    "complex64", "complex128", "datetime64[ns]", "timedelta64[ns]",
+]
+const INT64: u32 = 3
+const FLOAT64: u32 = 10
+const BOOL: u32 = 11
+const DATETIME: u32 = 14
+/// Sentinel `Wanted.code` for a Python `str` lent as UTF-8 bytes (not an array element type).
+const TEXT: u32 = 16
+
+/// Whether `code` is a datetime64 or timedelta64 (which NumPy exposes as int64 buffers).
+fn is_moment(code: u32) -> bool { code == DATETIME || code == DATETIME + 1 }
+
+/// Python's `Py_buffer`, whose layout is part of the stable ABI.
+@repr(C)
+@derive(Copy)
+pub struct Buffer {
+    buf: u64
+    obj: u64
+    len: i64
+    itemsize: i64
+    readonly: i32
+    ndim: i32
+    format: u64
+    shape: u64
+    strides: u64
+    suboffsets: u64
+    internal: u64
+}
+
+/// An array lent to Blood: a backing memory range covering every element plus its strided layout
+/// (strides in elements). Stored on the call frame so teardown still releases it after a trap.
+@repr(C)
+@derive(Copy)
+pub struct Array {
+    /// Inline lengths followed by strides when `ndim <= 8`.
+    dims: [u64; 16]
+    data: u64
+    length: u64
+    offset: u64
+    /// Element size in bytes.
+    size: u64
+    ndim: u64
+    /// Pointers to `ndim` axis lengths and `ndim` element strides.
+    shape: u64
+    strides: u64
+    /// Parameter index of this argument.
+    arg: u64
+    writable: bool
+    /// Whether `view` is open.
+    viewed: bool
+    /// Whether Blood needs a contiguous copy.
+    tangled: bool
+    /// Whether a bool array has values other than 0 and 1 (normalized on copy).
+    rough: bool
+    /// Heap-allocated lengths and strides when `ndim > 8`.
+    grid: u64
+    /// Heap-allocated contiguous copy, or 0.
+    owned: u64
+    /// Original `data` and `offset` to write back to when releasing a writable copy.
+    home: u64
+    home_offset: u64
+    /// Claim ID in the global claims table, or 0.
+    claim: u64
+    /// Next array in the call's linked list of dynamically lent arrays.
+    later: u64
+    /// Open buffer view. Exporters may point `view.shape`/`view.strides` into the original
+    /// `Py_buffer`, so don't read them after copying `Array`.
+    view: Buffer
+}
+
+/// Specification for an argument lent to Blood. `dense` requires contiguous elements; a negative
+/// `ndim` accepts any rank.
+@repr(C)
+@derive(Copy)
+pub struct Wanted {
+    arg: u32
+    code: u32
+    ndim: i32
+    writable: bool
+    dense: bool
+}
+
+const NO_ARRAY: Array = Array {
+    dims: [0; 16], data: 0, length: 0, offset: 0, size: 0, ndim: 0, shape: 0, strides: 0, arg: 0, writable: false,
+    viewed: false, tangled: false, rough: false, grid: 0, owned: 0, home: 0, home_offset: 0, claim: 0, later: 0,
+    view: NO_BUFFER,
+}
+
+const NO_BUFFER: Buffer = Buffer {
+    buf: 0, obj: 0, len: 0, itemsize: 0, readonly: 0, ndim: 0, format: 0, shape: 0, strides: 0, suboffsets: 0,
+    internal: 0,
+}
+
+fn Array.empty(arg: u64, writable: bool) -> Array {
+    let a = NO_ARRAY
+    a.arg = arg
+    a.writable = writable
+    a
+}
+
+fn Array.len_at(a: Array, axis: u64) -> u64 needs { std.Unsafe } {
+    if a.grid == 0 { a.dims[axis] } else { std.ffi.Ptr.from_raw<u64>(a.grid).read_at(axis) }
+}
+
+/// Element stride along `axis` in the original array (ignoring any packed copy).
+fn Array.step_at(a: Array, axis: u64) -> i64 needs { std.Unsafe } { a.len_at(a.ndim + axis).to_i64() }
+
+fn Array.set_axis(mut a: Array, axis: u64, len: u64, step: i64) needs { std.Unsafe } {
+    if a.grid == 0 {
+        a.dims[axis] = len
+        a.dims[a.ndim + axis] = step.to_u64()
+    } else {
+        let to = std.ffi.MutPtr.from_raw<u64>(a.grid)
+        to.write_at(axis, len)
+        to.write_at(a.ndim + axis, step.to_u64())
+    }
+}
+
+/// Populates `shape` and `strides` pointers for an `Array` stored at address `at`.
+fn Array.locate(mut a: Array, at: u64) {
+    a.shape = if a.grid == 0 { at } else { a.grid }
+    if a.owned == 0 || a.strides == 0 { a.strides = a.shape + a.ndim * 8 }
+}
+
+/// Returns `(shape, strides)`, treating a 0-D array as length 1 with stride 1.
+fn Array.axes(a: Array) -> (Vec<u64>, Vec<i64>) needs { std.Unsafe } {
+    if a.ndim == 0 { return ([1], [1]) }
+    ([a.len_at(i) for i in 0..a.ndim], [a.step_at(i) for i in 0..a.ndim])
+}
+
+fn Array.count(a: Array) -> u64 needs { std.Unsafe } {
+    let n: u64 = 1
+    for i in 0..a.ndim { n *= a.len_at(i) }
+    n
+}
+
+/// Allocates `size` bytes via `PyMem_Malloc`, or raises `MemoryError` and fails with `Stop`.
+fn alloc(size: u64) -> u64 needs { Py } fails { Stop } {
+    let at = Py.alloc(size)
+    if at == 0 {
+        let _ = Py.no_memory()
+        fail Stop {}
+    }
+    at
+}
+
+// Flags for `PyObject_GetBuffer`.
+const WITH_STRIDES: i32 = 0x18
+const WITH_FORMAT: i32 = 0x4
+const TO_WRITE: i32 = 0x1
+const ANY_READABLE: i32 = 0x11C
+const ANY_CONTIGUOUS: i32 = 0x98
+
+/// Whether the buffer's format is a native-endian element matching `code`.
+fn Buffer.holds(view: Buffer, code: u32) -> bool needs { std.Unsafe } {
+    if view.itemsize.to_u64() != SIZES[code.to_u64()] { return false }
+    if view.format == 0 { return KINDS[code.to_u64()] == "u" }
+    let format = std.ffi.Ptr.from_raw<u8>(view.format)
+    let first = format.read()
+    if first == '@' || first == '=' || first == '<' { format = format.add(1) }
+    let kind = KINDS[code.to_u64()]
+    let codes = if kind == "f" || kind == "c" { "efd" } else if kind == "i" { "bhilqn" } else if kind == "b" { "?" } else { "BHILQNc" }
+    if kind == "c" {
+        if format.read() != 'Z' { return false }
+        format = format.add(1)
+    }
+    let found = format.read()
+    if found == 0 || format.read_at(1) != 0 { return false }
+    for i in 0..codes.len { if codes.byte(i) == found { return true } }
+    false
+}
+
+/// Populates `Array` layout fields from the open `view`. Returns false if the buffer is misaligned
+/// or any stride isn't a multiple of the element size.
+fn Array.lay_out(mut a: Array) -> bool needs { Py, std.Unsafe } fails { Stop } {
+    let size = a.view.itemsize.to_u64()
+    a.size = size
+    let ndim = a.view.ndim.to_u64()
+    a.ndim = ndim
+    if ndim > 8 { a.grid = alloc(ndim * 16)? }
+    let lens = std.ffi.Ptr.from_raw<i64>(a.view.shape)
+    let strides = std.ffi.Ptr.from_raw<i64>(a.view.strides)
+    let low: i64 = 0
+    let high: i64 = 0
+    let empty = false
+    for i in 0..ndim {
+        let len = lens.read_at(i)
+        let stride = strides.read_at(i)
+        if len > 1 && stride % size.to_i64() != 0 { return false }
+        let step = if len > 1 { stride / size.to_i64() } else { 1 }
+        a.set_axis(i, len.to_u64(), step)
+        if len == 0 { empty = true }
+        if len > 1 && step < 0 { low += (len - 1) * step }
+        if len > 1 && step > 0 { high += (len - 1) * step }
+    }
+    if empty {
+        a.data = a.view.buf
+        return true
+    }
+    a.offset = (-low).to_u64()
+    a.length = (high - low + 1).to_u64()
+    a.data = (a.view.buf.to_i64() + low * size.to_i64()).to_u64()
+    a.view.buf % std.num.min(size, 8) == 0
+}
+
+/// Computes the bounding byte range of the open buffer (fallback when `lay_out` fails).
+fn Array.cover(mut a: Array) needs { std.Unsafe } {
+    let lens = std.ffi.Ptr.from_raw<i64>(a.view.shape)
+    let strides = std.ffi.Ptr.from_raw<i64>(a.view.strides)
+    let low: i64 = 0
+    let high = a.view.itemsize
+    for i in 0..a.view.ndim.to_u64() {
+        let reach = (lens.read_at(i) - 1) * strides.read_at(i)
+        if reach < 0 { low += reach } else { high += reach }
+    }
+    a.data = (a.view.buf.to_i64() + low).to_u64()
+    a.length = (high - low).to_u64()
+    a.offset = 0
+    a.size = 1
+    a.ndim = 1
+    a.set_axis(0, a.length, 1)
+}
+
+/// Calls `f` with the starting offset of each row along the last axis, in row-major order.
+@inline
+fn each_run(offset: i64, shape: [u64], steps: [i64], f: |i64| -> ()) {
+    for len in shape { if len == 0 { return } }
+    let last = shape.len - 1
+    let index: Vec<u64> = Vec.filled(last, 0)
+    let at = offset
+    loop {
+        f(at)
+        let k = last
+        loop {
+            if k == 0 { return }
+            k -= 1
+            index[k] += 1
+            at += steps[k]
+            if index[k] < shape[k] { break }
+            at -= steps[k] * shape[k].to_i64()
+            index[k] = 0
+        }
+    }
+}
+
+/// Packs strided elements from `from` into a contiguous buffer `to`.
+fn pack_into<T: std.Copy>(from: std.ffi.Ptr<T>, offset: i64, shape: [u64], steps: [i64], to: std.ffi.MutPtr<T>) needs { std.Unsafe } {
+    let len = shape[shape.len - 1]
+    let step = steps[steps.len - 1]
+    let done: u64 = 0
+    each_run(offset, shape, steps, { at =>
+        if step == 1 {
+            for i in 0..len { to.write_at(done + i, from.read_at(at.to_u64() + i)) }
+        } else {
+            for i in 0..len { to.write_at(done + i, from.read_at((at + i.to_i64() * step).to_u64())) }
+        }
+        done += len
+    })
+}
+
+/// Scatters contiguous elements from `from` back into strided memory `to`.
+fn unpack_into<T: std.Copy>(from: std.ffi.Ptr<T>, to: std.ffi.MutPtr<T>, offset: i64, shape: [u64], steps: [i64]) needs { std.Unsafe } {
+    let len = shape[shape.len - 1]
+    let step = steps[steps.len - 1]
+    let done: u64 = 0
+    each_run(offset, shape, steps, { at =>
+        for i in 0..len { to.write_at((at + i.to_i64() * step).to_u64(), from.read_at(done + i)) }
+        done += len
+    })
+}
+
+/// Packs strided elements of `size` bytes each from `from` into contiguous memory at `to`.
+fn copy_elements(size: u64, from: u64, offset: u64, shape: [u64], steps: [i64], to: u64) needs { std.Unsafe } {
+    let at = offset.to_i64()
+    match size {
+        1 => pack_into<u8>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
+        2 => pack_into<u16>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
+        4 => pack_into<u32>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
+        8 => pack_into<u64>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
+        _ => pack_into<Complex<f64>>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
+    }
+}
+
+/// Copies all elements into contiguous memory at `to`, normalizing rough bools to 0 or 1.
+fn Array.copy_to(a: Array, to: u64) needs { std.Unsafe } {
+    let (shape, steps) = a.axes()
+    copy_elements(a.size, a.data, a.offset, shape, steps, to)
+    if a.rough {
+        let bytes = std.ffi.MutPtr.from_raw<u8>(to)
+        for i in 0..a.count() { bytes.write_at(i, if bytes.read_at(i) != 0 { 1 } else { 0 }) }
+    }
+}
+
+/// Writes a modified contiguous copy back into the original array's memory.
+fn Array.write_home(a: Array) needs { std.Unsafe } {
+    let (shape, steps) = a.axes()
+    let at = a.home_offset.to_i64()
+    match a.size {
+        1 => unpack_into<u8>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
+        2 => unpack_into<u16>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
+        4 => unpack_into<u32>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
+        8 => unpack_into<u64>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
+        _ => unpack_into<Complex<f64>>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
+    }
+}
+
+/// Whether a bool array contains any byte other than 0 or 1 (invalid for Blood `bool`).
+fn Array.has_rough_bools(a: Array) -> bool needs { std.Unsafe } {
+    let (shape, steps) = a.axes()
+    let from = std.ffi.Ptr.from_raw<u8>(a.data)
+    let len = shape[shape.len() - 1]
+    let step = steps[steps.len() - 1]
+    let seen: u8 = 0
+    each_run(a.offset.to_i64(), shape, steps, { at =>
+        if step == 1 {
+            for i in 0..len { seen = seen | from.read_at(at.to_u64() + i) }
+        } else {
+            for i in 0..len { seen = seen | from.read_at((at + i.to_i64() * step).to_u64()) & 0xFE }
+        }
+    })
+    seen > 1
+}
+
+/// Replaces the array's data with a contiguous copy while keeping the claim on the original
+/// memory. If writable, changes are copied back on release.
+fn Array.pack(mut a: Array) needs { Py, std.Unsafe } fails { Stop } {
+    let count = a.count()
+    let owned = alloc(a.ndim * 8 + count * a.size + 1)?
+    let copy = owned + a.ndim * 8
+    a.copy_to(copy)
+    let strides = std.ffi.MutPtr.from_raw<i64>(owned)
+    let step: i64 = 1
+    for k in 0..a.ndim {
+        let axis = a.ndim - 1 - k
+        strides.write_at(axis, step)
+        step *= a.len_at(axis).to_i64()
+    }
+    if a.writable {
+        a.home = a.data
+        a.home_offset = a.offset
+    }
+    a.owned = owned
+    a.strides = owned
+    a.data = copy
+    a.length = count
+    a.offset = 0
+}
+
+/// Releases all buffers, claims, and allocations held by the array (idempotent).
+fn Array.release(mut a: Array) needs { Py, std.Unsafe } {
+    if a.home != 0 { a.write_home() }
+    if a.claim != 0 { unclaim(a.claim) }
+    if a.owned != 0 { Py.free(a.owned) }
+    if a.grid != 0 { Py.free(a.grid) }
+    a.home = 0
+    a.claim = 0
+    a.owned = 0
+    a.grid = 0
+    if a.viewed {
+        a.viewed = false
+        Py.release_buffer(mut a.view)
+    }
+}
+
+/// Borrows `o` directly via the buffer protocol; returns false if conversion is needed.
+fn Array.lend(mut a: Array, tf: u64, o: u64, code: u32, ndim: i32) -> bool needs { Py, std.Unsafe } fails { Stop } {
+    let writing = if a.writable { TO_WRITE } else { 0 }
+    if Py.get_buffer(o, mut a.view, WITH_STRIDES | WITH_FORMAT | writing) < 0 {
+        Py.clear()
+        if a.writable && Py.get_buffer(o, mut a.view, ANY_READABLE) == 0 {
+            Py.release_buffer(mut a.view)
+            fail refuse(tf, VALUE_ERROR, "the array is read-only")
+        }
+        Py.clear()
+        return false
+    }
+    a.viewed = true
+    if a.view.holds(code) {
+        if ndim >= 0 && a.view.ndim != ndim {
+            fail refuse(tf, VALUE_ERROR, "expected ${ndim} dimension${if ndim == 1 { "" } else { "s" }}, got ${a.view.ndim}")
+        }
+        if a.lay_out()? {
+            if code == BOOL && a.length > 0 && a.has_rough_bools() {
+                if a.writable { fail refuse(tf, VALUE_ERROR, "the array has bools that are neither 0 nor 1") }
+                a.rough = true
+                a.tangled = true
+            }
+            return true
+        }
+    }
+    a.release()
+    a.length = 0
+    a.offset = 0
+    false
+}
+
+fn expected_array(code: u32, ndim: i32) -> str {
+    let dtype = DTYPES[code.to_u64()]
+    if ndim == 1 { "an array or list of ${dtype}" } else if ndim < 0 { "an array of ${dtype}" } else { "a ${ndim}-D array of ${dtype}" }
+}
+
+fn wrong_array(tf: u64, code: u32, ndim: i32, got: u64) -> Stop needs { Py } {
+    let expected = expected_array(code, ndim)
+    let dtype = Ref { at: Py.get_named(got, c"dtype") }
+    if !dtype.ok() {
+        (move dtype).drop()
+        Py.clear()
+        return wrong_type(tf, expected, got)
+    }
+    let found = shown(dtype.at)
+    (move dtype).drop()
+    refuse(tf, TYPE_ERROR, "expected ${expected}, got an array of ${found}")
+}
+
+// Cache slots for objects imported from NumPy.
+const SLOT_DTYPE: u32 = 16
+const SLOT_ASARRAY: u32 = 17
+const SLOT_ARRAY: u32 = 18
+const SLOT_CAN_CAST: u32 = 19
+const SLOT_ARRAY_EQUAL: u32 = 20
+const SLOT_EMPTY: u32 = 21
+const SLOT_ZEROS: u32 = 22
+const SLOT_NDARRAY: u32 = 23
+/// First of 16 cached NumPy dtype objects (indexed by element `code`).
+const SLOT_DTYPES: u32 = 32
+
+fn numpy(slot: u32, name: std.ffi.CStr) -> u64 needs { Py } { imported(slot, c"numpy", name) }
+
+fn dtype_of(code: u32) -> u64 needs { Py } {
+    let known = Py.slot(SLOT_DTYPES + code)
+    if known != 0 { return known }
+    settled(SLOT_DTYPES + code, call1(numpy(SLOT_DTYPE, c"dtype"), put_str(DTYPES[code.to_u64()])))
+}
+
+fn asarray(o: u64) -> Ref needs { Py } { call1(numpy(SLOT_ASARRAY, c"asarray"), Ref.to(o)) }
+
+/// Returns `array.dtype.kind`, or `""` with a Python exception set.
+fn kind_of(array: u64) -> str needs { Py } {
+    let dtype = Ref { at: if array != 0 { Py.get_named(array, c"dtype") } else { 0 } }
+    let kind = Ref { at: if dtype.ok() { Py.get_named(dtype.at, c"kind") } else { 0 } }
+    let out = if kind.ok() { text_of(kind.at) } else { "" }
+    (move kind).drop()
+    (move dtype).drop()
+    out
+}
+
+/// Calls `f` with `args` and returns the truthiness of its result.
+fn asks(f: u64, move args: Ref) -> bool needs { Py } fails { Stop } {
+    let answer = call(f, move args).some()?
+    let yes = Py.is_true(answer.at) > 0
+    (move answer).drop()
+    yes
+}
+
+/// Losslessly converts `o` to a NumPy array matching `code`, or fails.
+fn converted(tf: u64, o: u64, code: u32, ndim: i32) -> Ref needs { Py, std.Unsafe } fails { Stop } {
+    let source = claimed_source(tf, o)?
+    defer source.release()
+    let is_array = has(o, c"dtype")
+    let plain = asarray(o).some()?
+    defer (move plain).drop()
+    let kind = kind_of(plain.at)
+    if kind.is_empty() { fail Stop {} }
+    let wanted = KINDS[code.to_u64()]
+    let ints = kind == "i" || kind == "u"
+    // Lists don't have a dtype, so their ints can convert to any non-bool numeric type.
+    let loose = !is_array && (ints && wanted != "b" || Py.size(o) == 0)
+    Py.clear() // objects without __len__ still convert via asarray
+    let dtype = put_str(DTYPES[code.to_u64()])
+    defer (move dtype).drop()
+    let how = if is_array { "safe" } else { "same_kind" }
+    let from = Ref { at: Py.get_named(plain.at, c"dtype") }
+    if asks(numpy(SLOT_CAN_CAST, c"can_cast"), tuple3(move from, Ref.to(dtype.at), put_str(how)))? || loose {
+        let given = if loose { o } else { plain.at }
+        return call2(numpy(SLOT_ARRAY, c"array"), Ref.to(given), Ref.to(dtype.at)).some()?
+    }
+    if !(is_array && ints && (wanted == "i" || wanted == "u")) {
+        fail wrong_array(tf, code, ndim, if is_array { o } else { plain.at })
+    }
+    // An array of ints can become another int dtype if every value fits.
+    let made = ask(plain.at, c"astype", tuple1(Ref.to(dtype.at))).some()?
+    errdefer (move made).drop()
+    if !asks(numpy(SLOT_ARRAY_EQUAL, c"array_equal"), tuple2(Ref.to(made.at), Ref.to(plain.at)))? {
+        fail refuse(tf, OVERFLOW_ERROR, "a value is out of range for ${DTYPES[code.to_u64()]}")
+    }
+    made
+}
+
+/// Returns an int64 view of a datetime64/timedelta64 array, sharing memory if it already uses
+/// nanoseconds and converting losslessly otherwise.
+fn moments(tf: u64, o: u64, code: u32, ndim: i32, writable: bool) -> Ref needs { Py, std.Unsafe } fails { Stop } {
+    let plain = if is_kind(o, IS_STR) { Ref { at: 0 } } else { asarray(o) }
+    defer (move plain).drop()
+    let kind = kind_of(plain.at)
+    Py.clear()
+    if kind.is_empty() { fail wrong_array(tf, code, ndim, o) }
+    let dtype = some(dtype_of(code))?
+    let known = Ref { at: Py.get_named(plain.at, c"dtype") }.some()?
+    defer (move known).drop()
+    if Py.compare(known.at, dtype, EQUAL) == 1 && plain.at == o { return as_int64(o).some()? }
+    if writable || kind != KINDS[code.to_u64()] { fail wrong_array(tf, code, ndim, o) }
+    let bits = as_int64(plain.at).some()?
+    defer (move bits).drop()
+    let source = claimed_source(tf, bits.at)?
+    defer source.release()
+    let made = ask(plain.at, c"astype", tuple1(Ref.to(dtype)))
+    defer (move made).drop()
+    if !made.ok() || !same_moments(plain.at, ask(made.at, c"astype", tuple1(Ref.to(known.at)))) {
+        Py.clear()
+        fail refuse(tf, OVERFLOW_ERROR, "a value is out of range for ${DTYPES[code.to_u64()]}")
+    }
+    as_int64(made.at).some()?
+}
+
+/// Whether two datetime64/timedelta64 arrays are equal, treating NaT values as equal.
+fn same_moments(a: u64, move b: Ref) -> bool needs { Py } {
+    let options = Pairs.new()
+    options.add(put_str("equal_nan"), put_bool(true))
+    let options = (move options).done()
+    let pair = tuple2(Ref.to(a), move b)
+    let same = Ref { at: if pair.ok() && options.ok() { Py.call_with(numpy(SLOT_ARRAY_EQUAL, c"array_equal"), pair.at, options.at) } else { 0 } }
+    (move pair).drop()
+    (move options).drop()
+    let yes = same.ok() && Py.is_true(same.at) > 0
+    (move same).drop()
+    yes
+}
+
+/// `Py_EQ`
+const EQUAL: i32 = 2
+
+fn as_int64(array: u64) -> Ref needs { Py } { ask(array, c"view", tuple1(put_str("int64"))) }
+
+/// Claims `o`'s buffer (if it exposes one) before NumPy reads it during conversion.
+fn claimed_source(tf: u64, o: u64) -> Array needs { Py, std.Unsafe } fails { Stop } {
+    let a = Array.empty(Py.arg_now(tf), false)
+    if Py.get_buffer(o, mut a.view, WITH_STRIDES) < 0 {
+        Py.clear()
+        return a
+    }
+    a.viewed = true
+    errdefer a.release()
+    if a.view.len != 0 && !a.lay_out()? { a.cover() }
+    stake(tf, mut a)?
+    a
+}
+
+/// Reads a 1-D list or tuple directly into an owned buffer without going through NumPy.
+fn Array.read_list(mut a: Array, tf: u64, o: u64, code: u32) needs { Py, std.Unsafe } fails { Stop } {
+    let items = Ref { at: Py.tuple_of(o) }.some()?
+    defer (move items).drop()
+    a.ndim = 1
+    a.size = SIZES[code.to_u64()]
+    a.length = items.len()
+    a.set_axis(0, a.length, 1)
+    a.owned = alloc(a.length * a.size + 1)?
+    a.data = a.owned
+    read_into(tf, items.at, code, a.owned)?
+}
+
+fn has_numpy() -> bool needs { Py } {
+    let numpy = Ref { at: Py.import(c"numpy") }
+    let found = numpy.ok()
+    (move numpy).drop()
+    Py.clear()
+    found
+}
+
+/// Borrows a third-party array via DLPack or Arrow. Returns false if `o` supports neither.
+fn Array.take_tensor(mut a: Array, tf: u64, o: u64, code: u32, ndim: i32) -> bool needs { Py, std.Unsafe, Library } fails { Stop } {
+    let tensor = open_tensor(o, code, ndim)
+    defer (move tensor).drop() // the view keeps it
+    if !tensor.ok() {
+        if Py.occurred() == 0 { return false }
+        fail retold(tf)
+    }
+    if a.writable && is_unsaid(tensor.at) {
+        fail refuse(tf, VALUE_ERROR, "the array's library doesn't report whether it is writable; pass a NumPy array that shares its memory")
+    }
+    a.take(tf, tensor.at, code, ndim)?
+    true
+}
+
+/// Borrows an array of rank `ndim` (or any rank if negative). Read-only inputs are losslessly
+/// converted if their dtype differs; writable inputs must already match.
+fn Array.take(mut a: Array, tf: u64, o: u64, code: u32, ndim: i32) needs { Py, std.Unsafe, Library } fails { Stop } {
+    if !a.writable && ndim == 1 && is_kind(o, IS_LIST | IS_TUPLE) {
+        a.read_list(tf, o, code)?
+        return
+    }
+    if is_moment(code) {
+        let bits = moments(tf, o, code, ndim, a.writable)?
+        defer (move bits).drop() // the view keeps it
+        if !a.lend(tf, bits.at, INT64, ndim)? { fail wrong_array(tf, code, ndim, o) }
+        return
+    }
+    if a.lend(tf, o, code, ndim)? { return }
+    if Py.is_buffer(o) == 0 && a.take_tensor(tf, o, code, ndim)? { return }
+    if a.writable || is_kind(o, IS_STR) || !has_numpy() || ndim == 1 && !has(o, c"__array__") && Py.is_buffer(o) == 0 && Py.is_sequence(o) == 0 {
+        fail wrong_array(tf, code, ndim, o)
+    }
+    let made = converted(tf, o, code, ndim)?
+    defer (move made).drop() // the view keeps it
+    if !a.lend(tf, made.at, code, ndim)? { fail wrong_array(tf, code, ndim, o) }
+}
+
+/// Borrows one `Wanted` parameter (either a UTF-8 `str` or an array).
+fn Array.take_wanted(mut a: Array, tf: u64, wanted: Wanted, at: u64) needs { Py, std.Unsafe, Library } fails { Stop } {
+    let o = Py.arg(tf, wanted.arg.to_u64())
+    if o == 0 { return }
+    if wanted.code == TEXT {
+        if !is_kind(o, IS_STR) { fail wrong_type(tf, "a str", o) }
+        let n: i64 = 0
+        a.data = some(Py.text(o, mut n))?
+        a.length = n.to_u64()
+        return
+    }
+    a.take(tf, o, wanted.code, wanted.ndim)?
+    a.locate(at)
+    if !wanted.dense || a.len_at(0) <= 1 || a.step_at(0) == 1 { return }
+    if wanted.writable { fail refuse(tf, VALUE_ERROR, "array elements must be contiguous") }
+    a.tangled = true
+}
+
+/// Borrows and claims all directly passed arrays and strings for a call. `first` is the address
+/// of the zero-initialized `arrays` slice.
+@export("tf_take_arrays")
+pub fn take_arrays(tf: u64, first: u64, mut arrays: [Array], wanted: [Wanted]) -> bool {
+    provide { Py, std.Unsafe } {
+        provide { Library } {
+            for i in 0..wanted.len {
+                arrays[i].arg = wanted[i].arg.to_u64()
+                arrays[i].writable = wanted[i].writable
+            }
+            try {
+                for i in 0..wanted.len { arrays[i].take_wanted(tf, wanted[i], first + i * std.mem.size_of<Array>())? }
+                claim_arrays(tf, mut arrays)?
+                true
+            } catch { Stop { .. } => false }
+        }
+    }
+}
+
+@export("tf_release_arrays")
+pub fn release_arrays(mut arrays: [Array]) {
+    provide { Py, std.Unsafe } { for a in mut arrays { a.release() } }
+}
+
+/// Borrows an array until generated code copies its elements (or until call end if `exact` is
+/// true for write-back). Writes axis lengths into `shape` (empty accepts any rank); returns the
+/// `Array` address or 0 on error.
+@export("tf_lend_array")
+pub fn lend_array(tf: u64, o: u64, code: u32, exact: bool, mut shape: [u64]) -> u64 {
+    provide { Py, std.Unsafe } {
+        provide { Library } {
+            let a = Array.empty(Py.arg_now(tf), exact)
+            try {
+                a.take(tf, o, code, if shape.len == 0 { -1 } else { shape.len.to_i32() })?
+                stake(tf, mut a)?
+                for i in 0..shape.len { shape[i] = a.len_at(i) }
+                let at = some(Py.keep_array(tf))?
+                a.later = std.ffi.Ptr.from_raw<Array>(at).read().later
+                std.ffi.MutPtr.from_raw<Array>(at).write(a)
+                at
+            } catch { Stop { .. } => {
+                a.release()
+                0
+            } }
+        }
+    }
+}
+
+/// Rank of a lent array.
+@export("tf_axes")
+pub fn axes_of(at: u64) -> u64 { provide { std.Unsafe } { std.ffi.Ptr.from_raw<Array>(at).read().ndim } }
+
+/// Length of `axis` in a lent array.
+@export("tf_axis")
+pub fn axis_of(at: u64, axis: u64) -> u64 { provide { std.Unsafe } { std.ffi.Ptr.from_raw<Array>(at).read().len_at(axis) } }
+
+/// Shape of a lent array as a `Vec<u64>`.
+fn shape_at(at: u64) -> Vec<u64> needs { Py } { [Py.axis(at, i) for i in 0..Py.axes(at)] }
+
+fn count_of(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for len in shape { n *= len }
+    n
+}
+
+/// Copies `len` elements from lent array `at` into `into`, releasing the array unless it is
+/// writable (kept claimed until write-back).
+@export("tf_copy_array")
+pub fn copy_array(at: u64, into: u64, len: u64) -> bool {
+    provide { Py, std.Unsafe } {
+        let place = std.ffi.MutPtr.from_raw<Array>(at)
+        let a = place.read()
+        if len > 0 { a.copy_to(into) }
+        if !a.writable {
+            a.release()
+            place.write(a)
+        }
+        true
+    }
+}

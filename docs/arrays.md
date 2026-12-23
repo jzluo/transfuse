@@ -1,0 +1,162 @@
+# Arrays
+
+The `nd` package comes with transfuse. Its types are NumPy arrays in Python.
+
+```blood
+namespace waves
+
+/// The sum of each row.
+pub fn row_sums(a: nd.View2<f64>) -> nd.Array1<f64> {
+    let sums = nd.Array1.filled<f64>(a.rows(), 0.0)
+    for i in 0..a.rows() {
+        for j in 0..a.cols() { sums.set(i, sums.at(i) + a.at(i, j)) }
+    }
+    sums
+}
+
+/// Multiplies every element of `a` by `by`, in place.
+pub fn scale(mut a: [f64], layout: nd.Layout2, by: f64) {
+    for i in 0..layout.rows {
+        for j in 0..layout.cols { a[layout.at(i, j)] = a[layout.at(i, j)] * by }
+    }
+}
+```
+
+```python
+import numpy as np
+import transfuse
+import waves
+
+a = np.ones((4, 6))
+waves.row_sums(a[::2, ::-1].T).tolist()  # [2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+waves.scale(a[1:, 1:], 2.0)
+a[1].tolist()  # [1.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+waves.row_sums([[1, 2], [3, 4]]).tolist()  # [3.0, 7.0]
+```
+
+| Parameter | What it takes | Copies |
+|---|---|---|
+| `nd.View1`, `View2`, `ViewN` | an array with any strides | no |
+| `[T]` | a 1-D array, or a list | only if the array isn't contiguous |
+| `mut [T]` with an `nd.Layout1` or `nd.Layout2` after it | a writable array with any strides, which Blood changes in place. Python only passes the array | never |
+| `mut [T]` | a writable contiguous 1-D array | never |
+| `nd.Array1`, `Array2`, `ArrayN`, `Vec<T>` | an array, for Blood to own | yes |
+
+An array with another dtype, or a list, is converted first if NumPy counts that as safe. A `float64`
+array won't become `float32` behind your back. Integers can become smaller ones, and one that
+doesn't fit raises an `OverflowError`.
+
+The elements can be `i8` to `i64`, `u8` to `u64`, `f16`, `f32`, `f64`, `bool`, `nd.Complex64`,
+`nd.Complex128`, `nd.DateTime64` and `nd.TimeDelta64`. The last two are `datetime64[ns]` and
+`timedelta64[ns]`. `nd` works without NumPy too, as long as arrays aren't passed or returned.
+
+## PyTorch, JAX, Arrow and polars
+
+Arrays from other libraries work wherever a NumPy array does, without copying their data. This
+covers everything with a `__dlpack__`, `__arrow_c_array__` or `__arrow_c_stream__` method. Results
+are NumPy arrays.
+
+```py
+waves.row_sums(torch.ones(3, 4, dtype=torch.float64))
+waves.scale(tensor[1:], 2.0)  # changes the tensor
+stats.mean(polars_series)
+```
+
+- A tensor has to be in the CPU's memory. One from PyTorch that tracks gradients needs `detach()`.
+- Blood can only change an array if its library marks it as writable. PyTorch does so from version
+  2.12 on. JAX and Arrow arrays are read-only.
+- Missing values become NaN where floats are expected, and are an error elsewhere.
+- A column in several chunks, or one of bools, is copied.
+
+## Results
+
+Returning an `nd.Array1`, `Array2` or `ArrayN` gives a NumPy array in the same memory order. A large
+one isn't copied: NumPy uses Blood's memory directly, and frees it when the array is gone. A small
+one is copied, since that is quicker.
+
+A method that returns a view into its object gives a read-only array backed directly by the object's
+memory. This only happens if no function takes that type as `mut` or `move`. Otherwise the array is
+a copy.
+
+```blood
+/// Samples that don't change any more.
+pub struct Recording { priv samples: nd.Array1<f32> }
+pub fn Recording.new(samples: nd.Array1<f32>) -> Recording { Recording { samples: samples.clone() } }
+pub fn Recording.samples(r: Recording) -> nd.View1<f32> { r.samples.view() }
+pub fn Recording.__array__(r: Recording) -> nd.View1<f32> { r.samples.view() }
+```
+
+```python
+r = waves.Recording(np.arange(3, dtype="f4"))
+r.samples().flags.writeable  # False
+np.asarray(r).base is None  # False
+np.add(r, 1.5).tolist()  # [1.5, 2.5, 3.5]
+np.array(r, dtype="f8").dtype.name  # 'float64'
+```
+
+With a method called `__array__`, the object counts as an array for NumPy's own functions.
+
+## Numeric functions
+
+A function that takes numbers and returns one also accepts arrays. They broadcast like NumPy's own
+functions, and a long loop runs on every core.
+
+```blood
+/// A damped wave.
+pub fn wave(t: f64, decay: f64 = 0.0) -> f64 { (-decay * t).exp() * t.sin() }
+```
+
+```python
+waves.wave(0.0)  # 0.0
+waves.wave(np.zeros((2, 3)), decay=np.ones(3)).shape  # (2, 3)
+```
+
+This works for functions and methods whose parameters are all numbers, other array elements such as
+`bool`, or Blood objects that they only read. They can't need a service, unless it is a
+[`shareable extern service`](packaging.md#c-code). If the function can fail, the loop runs on one
+core, and the first element that fails raises the exception.
+
+## Several dtypes
+
+A function with one type parameter, bounded by `nd.Real` or `nd.Scalar`, picks its version by the
+array's dtype. `nd.Real` covers `f32` and `f64`, and `nd.Scalar` adds the two complex types.
+
+```blood
+/// The sum of the squares.
+pub fn power<T: nd.Scalar + std.Copy>(xs: nd.View1<T>) -> T {
+    let sum: T = nd.Scalar.from_f64(0.0)
+    for i in 0..xs.len() { sum = sum.add(xs.at(i).mul(xs.at(i))) }
+    sum
+}
+```
+
+```python
+waves.power(np.ones(3, np.complex64))  # (3+0j)
+```
+
+## Arrays in use
+
+Blood assumes that an array isn't modified while it is being read. So a call claims its arrays, and
+another call that would conflict with it raises a `RuntimeError`, on any thread and in any extension
+that transfuse built. Two calls can read the same array at once.
+
+Passing the same memory twice to one call is an error too, if Blood would change it:
+
+```blood
+/// Adds `xs` to `into`.
+pub fn add_to(mut into: [f64], xs: [f64]) { for i in 0..xs.len { into[i] = into[i] + xs[i] } }
+```
+
+```python
+b = np.arange(6.0)
+waves.add_to(b[:3], b[3:])
+b[:3].tolist()  # [3.0, 5.0, 7.0]
+waves.add_to(b[:3], b[1:4])  # raises ValueError
+```
+
+Two columns of one array don't share any elements, so they can be changed in the same call. Blood
+needs separate memory ranges, though, so it works on a copy of one of them, which is written back at
+the end of the call.
+
+transfuse can't check Python code and other libraries for this. While a call runs, don't write to an
+array that it reads, and don't touch one that it writes.

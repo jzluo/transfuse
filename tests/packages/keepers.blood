@@ -1,0 +1,68 @@
+/// Values that keep Python objects.
+namespace keepers
+
+/// Returns the items that were put in, the most urgent first.
+pub struct Queue { priv items: Vec<(f64, python.Kept)> }
+
+pub fn Queue.new() -> Queue { Queue { items: [] } }
+pub fn Queue.push(mut q: Queue, urgency: f64, item: python.Kept) {
+    q.items.push((urgency, item))
+    let at = q.items.len() - 1
+    while at > 0 && q.items[at - 1].0 >= urgency {
+        q.items[at] = q.items[at - 1]
+        at -= 1
+    }
+    q.items[at] = (urgency, item)
+}
+pub fn Queue.pop(mut q: Queue) -> Option<python.Kept> {
+    try { .Some(q.items.pop()?.1) } catch { std.NotFound {} => .None }
+}
+pub fn Queue.clear(mut q: Queue) { q.items = [] }
+/// Changes the queue, and then fails.
+pub fn Queue.push_twice(mut q: Queue, item: python.Kept, limit: u64) fails { std.Overflow } {
+    q.push(0.0, item)
+    if q.items.len() >= limit { fail std.Overflow {} }
+    q.push(0.0, item)
+}
+/// Moves everything out of another queue.
+pub fn Queue.steal(mut q: Queue, mut from: Queue) {
+    for x in from.items { q.push(x.0, x.1) }
+    from.items = []
+}
+/// Moves everything into another queue.
+pub fn Queue.pour(mut q: Queue, mut into: Queue) {
+    for x in q.items { into.push(x.0, x.1) }
+    q.items = []
+}
+pub fn Queue.merge(a: Queue, move b: Queue) -> Queue {
+    let out = Queue { items: a.items.clone() }
+    for x in b.items { out.push(x.0, x.1) }
+    out
+}
+pub fn Queue.__len__(q: Queue) -> u64 { q.items.len() }
+
+/// Calls the connected functions.
+pub struct Signal { priv handlers: Map<str, python.Kept>, pub last: Option<python.Kept> }
+
+pub fn Signal.new() -> Signal { Signal { handlers: Map.new(), last: .None } }
+pub fn Signal.connect(mut s: Signal, name: str, handler: python.Kept) { s.handlers.insert(name.clone(), handler) }
+pub fn Signal.emit(mut s: Signal, value: python.Object) -> u64 needs { python.Python } fails { python.Error } {
+    for handler in s.handlers.values_view() { let _ = handler.object().call([value])? }
+    s.last = .Some(value.keep())
+    s.handlers.len()
+}
+
+pub enum Branch { Leaf, Fork { item: python.Kept, sides: Vec<Branch> } }
+
+/// A tree with an object in each node.
+pub struct Tree { priv top: Branch, priv known: std.VecDeque<Option<python.Kept>> }
+
+pub fn Tree.new(items: Vec<python.Kept>) -> Tree {
+    let top: Branch = .Leaf
+    for item in items { top = .Fork { item, sides: [move top] } }
+    Tree { top, known: std.VecDeque.new() }
+}
+pub fn Tree.remember(mut t: Tree, item: python.Kept) { t.known.push_back(.Some(item)) }
+
+pub fn is_same(a: python.Kept, b: python.Kept) -> bool { a == b }
+pub fn made_up() -> python.Kept { python.Kept.from_id(4096) }

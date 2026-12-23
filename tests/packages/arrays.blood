@@ -1,0 +1,174 @@
+/// NumPy arrays.
+namespace arrays
+
+// Views read an array in place.
+
+pub fn at1(a: nd.View1<f64>, i: u64) -> f64 { a.at(i) }
+pub fn at2(a: nd.View2<f64>, i: u64, j: u64) -> f64 { a.at(i, j) }
+pub fn at3(a: nd.ViewN<f64>, index: Vec<u64>) -> f64 { a.at(index) }
+pub fn shape(a: nd.ViewN<f64>) -> Vec<u64> { a.shape().to_vec() }
+pub fn count_true(a: nd.View2<bool>) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.rows() { for j in 0..a.cols() { if a.at(i, j) { n += 1 } } }
+    n
+}
+pub fn trace(a: nd.View2<nd.Complex128>) -> nd.Complex128 {
+    let t = nd.Complex128 { re: 0.0 }
+    for i in 0..a.rows() { t = nd.Scalar.add(t, a.at(i, i)) }
+    t
+}
+pub fn times(z: nd.Complex128, by: nd.Complex64) -> nd.Complex128 {
+    nd.Scalar.mul(z, nd.Complex128 { re: by.re.to_f64(), im: by.im.to_f64() })
+}
+
+// Arrays that Blood owns.
+
+pub fn copy1(a: nd.View1<i32>) -> nd.Array1<i32> { a.to_array() }
+pub fn copy2(a: nd.View2<f64>, by_columns: bool = false) -> nd.Array2<f64> {
+    if by_columns { a.to_column_major() } else { a.to_array() }
+}
+pub fn copy3(a: nd.ViewN<u8>) -> nd.ArrayN<u8> { a.to_array() }
+pub fn flipped(a: nd.View2<nd.Complex64>) -> nd.View2<nd.Complex64> { a.transpose() }
+pub fn mask(a: nd.View1<f64>, above: f64) -> nd.Array1<bool> {
+    let out: Vec<bool> = []
+    for i in 0..a.len() { out.push(a.at(i) > above) }
+    nd.Array1.from_vec(move out)
+}
+pub fn halve(move a: nd.Array2<f32>) -> nd.Array2<f32> {
+    let all = a.as_mut_slice()
+    for x in mut all { x = x / 2.0 }
+    a
+}
+pub fn clear_row(mut a: nd.Array2<f64>, i: u64) { for j in 0..a.cols() { a.set(i, j, 0.0) } }
+pub fn norm(xs: [nd.Complex128]) -> f64 {
+    let t = 0.0
+    for x in xs { t += x.re * x.re + x.im * x.im }
+    t.sqrt()
+}
+
+// Arrays changed in place.
+
+pub fn add_to(mut a: [f64], layout: nd.Layout2, x: f64) {
+    for i in 0..layout.rows { for j in 0..layout.cols { a[layout.at(i, j)] += x } }
+}
+pub fn swap(mut a: [f64], in_a: nd.Layout1, mut b: [f64], in_b: nd.Layout1) {
+    for i in 0..in_a.len {
+        let x = a[in_a.at(i)]
+        a[in_a.at(i)] = b[in_b.at(i)]
+        b[in_b.at(i)] = x
+    }
+}
+pub fn accumulate(mut into: [f64], at: nd.Layout1, from_: nd.View1<f64>) {
+    for i in 0..at.len { into[at.at(i)] += from_.at(i) }
+}
+
+// Numeric functions, which also accept arrays.
+
+pub fn wave(x: f64, k: f64 = 1.0, shift: f64 = 0.0) -> f64 { (x * k + shift).sin() }
+pub fn is_even(n: u32) -> bool { n % 2 == 0 }
+pub fn turned(z: nd.Complex64) -> nd.Complex64 { nd.Scalar.mul(z, nd.Complex64 { re: 0.0, im: 1.0 }) }
+pub fn root(x: f64) -> f64 requires x >= 0.0 { x.sqrt() }
+pub fn reciprocal(x: f64) -> f64 fails { ValueError } {
+    if x == 0.0 { fail ValueError { message: "1 / $x" } }
+    1.0 / x
+}
+pub fn clamped<T: nd.Real + nd.Scalar + std.Copy>(x: T, most: T) -> T { if x.less(most) { x.clone() } else { most.clone() } }
+/// Traps unless `i` is one of the first three.
+pub fn picked(i: u64) -> i64 { [10i64, 20, 30][i] }
+pub fn steps(x: f64, n: u32) -> f64 {
+    let t = x
+    for _ in 0..n { t = (t * 1.1).sin() }
+    t
+}
+
+// One function for several dtypes.
+
+/// The sum of the elements.
+pub fn total<T: nd.Scalar + std.Copy>(a: nd.View2<T>) -> T {
+    let t: T = nd.Scalar.from_f64(0.0)
+    for i in 0..a.rows() { for j in 0..a.cols() { t = t.add(a.at(i, j)) } }
+    t
+}
+pub fn scaled<T: nd.Real + nd.Scalar + std.Copy>(by: T, a: nd.View1<T>) -> nd.Array1<T> {
+    let out: Vec<T> = []
+    for i in 0..a.len() { out.push(by.mul(a.at(i))) }
+    nd.Array1.from_vec(move out)
+}
+
+// Arrays inside other values.
+
+pub struct Split { pub low: nd.Array1<f64>, pub high: nd.Array1<f64>, pub at: f64 }
+pub fn split(a: nd.View1<f64>, at: f64) -> Split {
+    let low: Vec<f64> = []
+    let high: Vec<f64> = []
+    for i in 0..a.len() { if a.at(i) < at { low.push(a.at(i)) } else { high.push(a.at(i)) } }
+    Split { low: nd.Array1.from_vec(move low), high: nd.Array1.from_vec(move high), at }
+}
+pub fn joined(s: Split) -> nd.Array1<f64> {
+    let all = s.low.view().to_vec()
+    for x in s.high.as_slice() { all.push(x) }
+    nd.Array1.from_vec(move all)
+}
+pub fn sizes(all: Vec<nd.Array2<f64>>) -> Vec<(u64, u64)> { [(a.rows(), a.cols()) for a in all] }
+
+/// Linear interpolation between points, which are stored in Blood.
+pub struct Curve { priv points: nd.Array2<f64> }
+pub struct ValueError { pub message: str }
+
+pub fn Curve.new(points: nd.View2<f64>) -> Curve fails { ValueError } {
+    for i in 1..points.rows() {
+        if points.at(i, 0) <= points.at(i - 1, 0) { fail ValueError { message: "row $i isn't to the right of the last" } }
+    }
+    Curve { points: points.to_array() }
+}
+pub fn Curve.at(c: Curve, xs: nd.View1<f64>) -> nd.Array1<f64> requires c.points.rows() >= 2 {
+    let p = c.points.view()
+    let out = nd.Array1.filled<f64>(xs.len(), 0.0)
+    for k in 0..xs.len() {
+        let i: u64 = 1
+        while i + 1 < p.rows() && p.at(i, 0) < xs.at(k) { i += 1 }
+        let along = (xs.at(k) - p.at(i - 1, 0)) / (p.at(i, 0) - p.at(i - 1, 0))
+        out.set(k, p.at(i - 1, 1) + along * (p.at(i, 1) - p.at(i - 1, 1)))
+    }
+    out
+}
+pub fn Curve.height(c: Curve, x: f64) -> f64 { c.at(nd.View1.from_slice([x])).at(0) }
+pub fn Curve.points(c: Curve) -> nd.View2<f64> { c.points.view() }
+
+/// Counts how often each value from 0 on was seen.
+pub struct Histogram { priv counts: nd.Array1<u64> }
+pub fn Histogram.new(size: u64) -> Histogram { Histogram { counts: nd.Array1.filled<u64>(size, 0) } }
+pub fn Histogram.add(mut h: Histogram, value: u64) requires value < h.counts.len() {
+    h.counts.set(value, h.counts.at(value) + 1)
+}
+pub fn Histogram.counts(h: Histogram) -> nd.View1<u64> { h.counts.view() }
+
+/// The square of every element, on every core.
+pub fn squares(a: nd.View2<f64>) -> nd.Array2<f64> needs { std.tasks.Tasks } {
+    let xs = a.to_vec()
+    let out: Vec<f64> = Vec.filled(xs.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut out, 1000, { chunk, mut part => square_into(xs[chunk * 1000..], mut part) })
+    nd.Array2.from_vec(a.rows(), a.cols(), move out)
+}
+priv fn square_into(xs: [f64], mut out: [f64]) {
+    let i: u64 = 0
+    while i + 4 <= out.len {
+        let x = std.simd.f64x4.load_slice(xs, i)
+        std.simd.f64x4.store_slice(std.simd.f64x4.mul(x, x), mut out, i)
+        i += 4
+    }
+    while i < out.len {
+        out[i] = xs[i] * xs[i]
+        i += 1
+    }
+}
+
+// Fixed arrays.
+
+pub struct Body { pub at: [f64; 3], pub tag: [u8; 2] }
+pub fn moved(b: Body, by: [f64; 3]) -> Body {
+    let at = b.at
+    for i in 0..3 { at[i] += by[i] }
+    Body { at, tag: b.tag }
+}
+pub fn swapped(m: [[i32; 2]; 2]) -> [[i32; 2]; 2] { [[m[0][0], m[1][0]], [m[0][1], m[1][1]]] }

@@ -1,0 +1,288 @@
+// NumPy-style broadcasting for numeric functions. `steps` holds element strides per axis.
+namespace transfuse_bridge
+
+/// Adaptive work scheduler for broadcast loops: times an initial prefix and splits the rest
+/// across threads only if the loop is slow enough to justify parallelism.
+@derive(Copy)
+pub struct Pace { started: u64, done: u64, next: u64, grain: u64 }
+
+pub fn Pace.new(tf: u64) -> Pace needs { Crew } { Pace { started: Crew.clock(tf), done: 0, next: 0, grain: 0 } }
+
+/// Advances past the completed slice; returns false when the rest should run in parallel.
+pub fn Pace.step(mut p: Pace, tf: u64, len: u64) -> bool needs { Crew } {
+    p.done += p.next
+    p.next = std.num.min(std.num.max(p.done, 1), len - p.done)
+    let ns = Crew.clock(tf) - p.started
+    if ns > 20_000 {
+        p.grain = std.num.max(1, p.done * 50_000 / ns)
+        if len - p.done > p.grain { return false }
+        p.next = len - p.done
+    }
+    p.next > 0
+}
+
+/// Chunk size copied into stack buffers so the inner loop operates on contiguous slices.
+const BLOCK: u64 = 256
+
+/// Converts flat row-major index `from` into multi-dimensional coordinates.
+fn index_of(from: u64, shape: [u64]) -> Vec<u64> {
+    let index: Vec<u64> = Vec.filled(shape.len, 0)
+    let left = from
+    for i in 0..shape.len {
+        let k = shape.len - 1 - i
+        index[k] = left % shape[k]
+        left = left / shape[k]
+    }
+    index
+}
+
+/// Number of contiguous elements along the last axis to process next (capped at `BLOCK`).
+fn stretch(index: [u64], shape: [u64], left: u64) -> u64 {
+    std.num.min(std.num.min(left, BLOCK), shape[shape.len - 1] - index[shape.len - 1])
+}
+
+fn advance(mut index: Vec<u64>, shape: [u64], n: u64) {
+    let k = shape.len - 1
+    index[k] += n
+    while k > 0 && index[k] == shape[k] {
+        index[k] = 0
+        k -= 1
+        index[k] += 1
+    }
+}
+
+/// Gathers `n` elements along the last axis starting at `index` into `block[..n]`.
+fn gather<T: std.Copy>(xs: [T], offset: u64, steps: [i64], index: [u64], n: u64, mut block: [T]) {
+    let from = offset.to_i64()
+    for k in 0..index.len { from += index[k].to_i64() * steps[k] }
+    let step = steps[steps.len - 1]
+    if step == 1 {
+        let at = from.to_u64()
+        let _ = std.slice.copy_from(mut block[..n], xs[at..at + n])
+    } else {
+        for i in 0..n { block[i] = xs[(from + i.to_i64() * step).to_u64()].clone() }
+    }
+}
+
+/// Broadcast execution plan for a numeric function. `shape` and `steps` are heap-allocated for the
+/// duration of the call.
+@repr(C)
+@derive(Copy)
+pub struct Spread {
+    ndim: u64
+    /// Address of `ndim` merged loop lengths.
+    shape: u64
+    /// Address of the stride table (`width` entries per argument).
+    steps: u64
+    /// Stride-table row width (broadcast rank before axis merging).
+    width: u64
+    /// Total number of elements in the broadcast result.
+    count: u64
+    /// Output NumPy array (`PyObject*`) and its element buffer address.
+    out: u64
+    into: u64
+}
+
+const NO_SPREAD: Spread = Spread { ndim: 0, shape: 0, steps: 0, width: 0, count: 0, out: 0, into: 0 }
+
+/// Broadcast result shape and per-argument element strides (`rows` arguments by `shape.len()`).
+struct Loops { shape: Vec<u64>, steps: Vec<i64>, rows: u64 }
+
+/// Reads a scalar or array operand for broadcasting (scalars become 0-D 1-element arrays).
+fn Array.read_operand(mut a: Array, tf: u64, wanted: Wanted, at: u64) needs { Py, std.Unsafe, Library } fails { Stop } {
+    let o = Py.arg(tf, wanted.arg.to_u64())
+    if o != 0 && is_array(o) {
+        a.take(tf, o, wanted.code, -1)?
+        a.locate(at)
+        return
+    }
+    a.length = 1
+    a.owned = alloc(16)?
+    a.data = a.owned
+    std.ffi.MutPtr.from_raw<Complex<f64>>(a.owned).write(Complex { re: 0.0, im: 0.0 })
+    if o == 0 { return }
+    let only = tuple1(Ref.to(o)).some()?
+    defer (move only).drop()
+    read_into(tf, only.at, wanted.code, a.owned)?
+}
+
+/// Computes the broadcast shape and per-argument strides using NumPy's broadcasting rules.
+fn broadcast(tf: u64, arrays: [Array]) -> Loops needs { Py, std.Unsafe } fails { Stop } {
+    let width: u64 = 1
+    for i in 0..arrays.len { width = std.num.max(width, arrays[i].ndim) }
+    let shape: Vec<u64> = Vec.filled(width, 1)
+    let steps: Vec<i64> = Vec.filled(width * arrays.len, 0)
+    for i in 0..arrays.len {
+        let n = arrays[i].ndim
+        let strides = std.ffi.Ptr.from_raw<i64>(arrays[i].strides)
+        for axis in 0..n {
+            let k = axis + width - n
+            let len = arrays[i].len_at(axis)
+            if len == 1 { continue }
+            if shape[k] != 1 && shape[k] != len {
+                let mine: Vec<u64> = [arrays[i].len_at(j) for j in 0..n]
+                let _ = Py.arg(tf, arrays[i].arg)
+                fail refuse(tf, VALUE_ERROR, "shape ${dims_text(mine)} doesn't broadcast with ${dims_text(shape)}")
+            }
+            shape[k] = len
+            steps[i * width + k] = strides.read_at(axis)
+        }
+    }
+    Loops { shape: move shape, steps: move steps, rows: arrays.len }
+}
+
+/// Formats `shape` as a Python tuple string (e.g. `"(2, 3)"`).
+fn dims_text(shape: [u64]) -> str needs { Py } {
+    let dims = put_dims(shape)
+    let text = shown(dims.at)
+    (move dims).drop()
+    text
+}
+
+/// Heuristic for column-major preference: true if total strides are smaller on the first axis.
+fn Loops.by_columns(s: Loops) -> bool {
+    let first: i64 = 0
+    let last: i64 = 0
+    let width = s.shape.len()
+    for i in 0..s.rows {
+        first += std.i64.abs(s.steps[i * width])
+        last += std.i64.abs(s.steps[i * width + width - 1])
+    }
+    first != 0 && first < last
+}
+
+fn Loops.reverse(mut s: Loops) {
+    let width = s.shape.len()
+    for i in 0..width / 2 {
+        let k = width - 1 - i
+        std.slice.swap(mut s.shape, i, k)
+        for row in 0..s.rows { std.slice.swap(mut s.steps, row * width + i, row * width + k) }
+    }
+}
+
+/// Coalesces adjacent axes that are contiguous across all arguments, returning the new rank.
+fn Loops.join(mut s: Loops) -> u64 {
+    let width = s.shape.len()
+    let kept: u64 = 0
+    for k in 0..width {
+        let len = s.shape[k]
+        if len == 1 { continue }
+        let joins = kept > 0
+        for row in 0..s.rows {
+            if joins && s.steps[row * width + kept - 1] != s.steps[row * width + k] * len.to_i64() { joins = false }
+        }
+        if joins {
+            s.shape[kept - 1] *= len
+        } else {
+            s.shape[kept] = len
+            kept += 1
+        }
+        for row in 0..s.rows { s.steps[row * width + kept - 1] = s.steps[row * width + k] }
+    }
+    std.num.max(kept, 1)
+}
+
+/// Prepares operands, claims arrays, broadcasts shapes, and allocates the output array for a
+/// spread call. `first` is the address of zeroed `arrays`, and `code` is the result element type.
+@export("tf_spread_over")
+pub fn spread_over(tf: u64, first: u64, mut arrays: [Array], wanted: [Wanted], code: u32, mut spread: [Spread]) -> bool {
+    provide { Py, std.Unsafe } {
+        provide { Library } {
+            for i in 0..wanted.len { arrays[i].arg = wanted[i].arg.to_u64() }
+            try {
+                for i in 0..wanted.len { arrays[i].read_operand(tf, wanted[i], first + i * std.mem.size_of<Array>())? }
+                claim_arrays(tf, mut arrays)?
+                let loops = broadcast(tf, arrays)?
+                let columns = loops.by_columns()
+                let (made, into) = new_array(loops.shape, code, columns)
+                spread[0].out = (move made).some()?.give()
+                spread[0].into = into
+                spread[0].count = count_of(loops.shape)
+                if columns { loops.reverse() } // iterate in column-major order for locality
+                spread[0].width = loops.shape.len()
+                spread[0].ndim = loops.join()
+                spread[0].shape = alloc((loops.shape.len() + loops.steps.len()) * 8)?
+                spread[0].steps = spread[0].shape + loops.shape.len() * 8
+                let shape = std.ffi.MutPtr.from_raw<u64>(spread[0].shape)
+                for i in 0..loops.shape.len() { shape.write_at(i, loops.shape[i]) }
+                let steps = std.ffi.MutPtr.from_raw<i64>(spread[0].steps)
+                for i in 0..loops.steps.len() { steps.write_at(i, loops.steps[i]) }
+                true
+            } catch { Stop { .. } => false }
+        }
+    }
+}
+
+/// Releases spread resources and returns the output array (or 0 on failure).
+@export("tf_end_spread")
+pub fn end_spread(mut arrays: [Array], mut spread: [Spread], ok: bool) -> u64 {
+    provide { Py, std.Unsafe } {
+        for a in mut arrays { a.release() }
+        Py.free(spread[0].shape)
+        finished(spread[0].out, ok).give()
+    }
+}
+
+/// Checks if a pending TypeError was caused by passing an array to a numeric parameter (indicated
+/// by the `numbers` bitmask). Clears the exception and returns true if so.
+@export("tf_has_arrays")
+pub fn has_arrays(tf: u64, count: u64, numbers: u64) -> bool {
+    provide { Py } {
+        if Py.matches(Py.known(TYPE_ERROR)) == 0 { return false }
+        let raised = set_aside()
+        let found = false
+        for i in 0..count {
+            if !found && numbers >> i & 1 != 0 {
+                let o = Py.arg(tf, i)
+                found = o != 0 && is_array(o)
+            }
+        }
+        if !found {
+            raised.put_back()
+            return false
+        }
+        raised.forget()
+        true
+    }
+}
+
+/// Selects the overload index for a generic function by inspecting parameter `at` (or keyword
+/// `name`, whose values follow `positional` in `args`). Matches the argument's exact dtype first,
+/// then falls back to a complex overload if needed, or index 0.
+@export("tf_pick")
+pub fn pick(args: [u64], positional: u64, keywords: u64, at: u64, name: std.ffi.CStr, codes: [u32]) -> u32 {
+    provide { Py, std.Unsafe } {
+        provide { Library } {
+            if at < positional { return version_for(args[at], codes) }
+            if keywords == 0 { return 0 }
+            let wanted = plain_text(name)
+            for k in 0..Py.tuple_len(keywords).to_u64() {
+                if text_of(Py.tuple_at(keywords, k.to_i64())) == wanted { return version_for(args[positional + k], codes) }
+            }
+            0
+        }
+    }
+}
+
+fn version_for(o: u64, codes: [u32]) -> u32 needs { Py, std.Unsafe, Library } {
+    let tensor = if Py.is_buffer(o) == 0 { open_tensor(o, codes[0], -1) } else { Ref { at: 0 } }
+    defer (move tensor).drop()
+    let source = if tensor.ok() { tensor.at } else { o }
+    let found: Option<u32> = .None
+    let view = NO_BUFFER
+    Py.clear()
+    if Py.is_buffer(source) != 0 && Py.get_buffer(source, mut view, WITH_STRIDES | WITH_FORMAT) == 0 {
+        for i in 0..codes.len { if found.is_none() && view.holds(codes[i]) { found = .Some(i.to_u32()) } }
+        Py.release_buffer(mut view)
+    }
+    if found.is_none() {
+        // For lists, scalars, or unmatched dtypes, pick a complex overload if values are complex.
+        let plain = asarray(source)
+        if kind_of(plain.at) == "c" {
+            for i in 0..codes.len { if found.is_none() && KINDS[codes[i].to_u64()] == "c" { found = .Some(i.to_u32()) } }
+        }
+        (move plain).drop()
+    }
+    Py.clear()
+    found ?? 0
+}

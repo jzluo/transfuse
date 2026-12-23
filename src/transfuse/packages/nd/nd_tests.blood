@@ -1,0 +1,35 @@
+namespace nd
+
+test "a strided view reads the elements it names" {
+    let data: Vec<i64> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    // Rows 2, 1, 0 and columns 0, 2 of a 3 x 4 array.
+    let v = View2.strided(data, Layout2 { offset: 8, rows: 3, cols: 2, row_stride: -4, col_stride: 2 })
+    assert v.to_vec() == [8, 10, 4, 6, 0, 2]
+    assert v.transpose().to_vec() == [8, 4, 0, 10, 6, 2]
+    assert v.row(1).to_vec() == [4, 6]
+    assert v.col(1).to_vec() == [10, 6, 2]
+    assert v.block(1, 0, 2, 1).to_vec() == [4, 0]
+    let c = v.to_column_major()
+    assert c.as_slice() == [8, 4, 0, 10, 6, 2]
+    assert c.at(1, 1) == 6
+}
+
+test "an array of three dimensions" {
+    let a = ArrayN.filled<i64>([2, 3, 4], 0)
+    for i in 0..2 { for j in 0..3 { for k in 0..4 { a.set([i, j, k], (i * 100 + j * 10 + k).to_i64()) } } }
+    let v = a.view()
+    assert v.at([1, 2, 3]) == 123
+    assert v.sub(1).sub(2).to_vec() == [120, 121, 122, 123]
+    assert v.sub(1).to_array().as_slice() == v.sub(1).to_vec()
+    assert v.sub(1).as_view2().is_some()
+}
+
+test "complex arithmetic" {
+    let a = Complex128 { re: 1.0, im: 2.0 }
+    let b = Complex128 { re: 3.0, im: -4.0 }
+    assert Scalar.mul(a, b) == Complex128 { re: 11.0, im: 2.0 }
+    assert Scalar.mul(Scalar.div(a, b), b) == a
+    assert Scalar.abs(b) == 5.0
+    assert Scalar.sqrt(Complex128 { re: -4.0 }) == Complex128 { re: 0.0, im: 2.0 }
+    assert Scalar.sqrt(Complex128 { re: 3.0, im: -4.0 }) == Complex128 { re: 2.0, im: -1.0 }
+}

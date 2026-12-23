@@ -1,0 +1,213 @@
+// Runtime aliasing tracker for lent arrays. Blood assumes memory it reads won't change and memory
+// it writes has no other readers or writers, so each call claims its arrays and rejects conflicts.
+// All transfuse-built extensions share one process-wide claims table.
+namespace transfuse_bridge
+
+/// One axis of an array: `most` is its length minus one, and `step` its stride in bytes.
+@repr(C)
+@derive(Copy)
+struct Axis { step: i64, most: i64 }
+
+/// Memory range claimed by an active call.
+@repr(C)
+@derive(Copy)
+struct Claim {
+    axes: [Axis; 8]
+    count: u64
+    /// Bounding byte range `[low, high)` covering every element.
+    low: u64
+    high: u64
+    /// Element size in bytes.
+    size: u64
+    /// Owning call ID (`tf_owner`); claims from the same call don't conflict.
+    owner: u64
+    id: u64
+    writable: bool
+}
+
+/// Global claims table stored in interpreter-shared memory (zero-initialized by runtime.c).
+@repr(C)
+@derive(Copy)
+struct Claims {
+    count: u64
+    room: u64
+    items: u64
+    /// Monotonic ID assigned to the most recent claim.
+    last: u64
+}
+
+/// Builds a claim for `a`, or returns `.None` if the memory is private or empty.
+fn Array.wants(a: Array, owner: u64) -> Option<Claim> needs { std.Unsafe } {
+    if !a.viewed || a.owned != 0 || a.length == 0 { return .None }
+    let high = a.data + a.length * a.size
+    let claim = Claim {
+        axes: [Axis { step: 0, most: 0 }; 8], count: a.ndim, low: a.data, high, size: a.size, owner, id: 0,
+        writable: a.writable,
+    }
+    if a.ndim <= 8 {
+        for i in 0..a.ndim { claim.axes[i] = Axis { step: a.step_at(i) * a.size.to_i64(), most: a.len_at(i).to_i64() - 1 } }
+    } else {
+        // Too many axes to compare exactly; fall back to claiming the whole bounding byte range.
+        claim.axes[0] = Axis { step: 1, most: (high - a.data).to_i64() - 1 }
+        claim.count = 1
+        claim.size = 1
+    }
+    .Some(claim)
+}
+
+fn Claim.meets(a: Claim, b: Claim) -> bool { a.low < b.high && b.low < a.high }
+
+/// Whether two claimed arrays overlap on any byte of any element.
+fn Claim.shares(a: Claim, b: Claim) -> bool {
+    if !a.meets(b) { return false }
+    // Combine and sort all axes from both claims by decreasing byte stride.
+    let axes: [Axis; 16] = [Axis { step: 0, most: 0 }; 16]
+    let count: u64 = 0
+    for i in 0..a.count + b.count {
+        let axis = if i < a.count { a.axes[i] } else { b.axes[i - a.count] }
+        let step = std.i64.abs(axis.step)
+        if axis.most == 0 || step == 0 { continue }
+        let at: u64 = 0
+        while at < count && axes[at].step > step { at += 1 }
+        if at < count && axes[at].step == step {
+            axes[at].most += axis.most
+            continue
+        }
+        let k = count
+        while k > at {
+            axes[k] = axes[k - 1]
+            k -= 1
+        }
+        axes[at] = Axis { step, most: axis.most }
+        count += 1
+    }
+    // An element of `a` starts `x` bytes after `a.low` and an element of `b` starts `y` bytes
+    // before `b.high - b.size`, so they overlap when `x + y` is near `(b.high - b.size) - a.low`.
+    let apart = b.high.to_i64() - b.size.to_i64() - a.low.to_i64()
+    let work: i64 = 10_000
+    reaches(axes[..count], apart - a.size.to_i64() + 1, apart + b.size.to_i64() - 1, mut work)
+}
+
+/// Whether a sum of multiples of `axes` (each coefficient in `0..=most`) can fall within
+/// `[low, high]`. Axes are sorted by decreasing step so branches prune quickly; returns true
+/// conservatively once `work` is exhausted.
+fn reaches(axes: [Axis], low: i64, high: i64, mut work: i64) -> bool {
+    if high < 0 { return false }
+    if axes.len == 0 { return low <= 0 }
+    let rest: i64 = 0
+    for axis in axes[1..] { rest = std.i64.saturating_add(rest, std.i64.saturating_mul(axis.step, axis.most)) }
+    let step = axes[0].step
+    let from = std.i64.saturating_sub(low, rest)
+    let k = if from <= 0 { 0 } else { (from - 1) / step + 1 }
+    let last = std.num.min(high / step, axes[0].most)
+    while k <= last {
+        work -= 1
+        if work < 0 || reaches(axes[1..], low - k * step, high - k * step, mut work) { return true }
+        k += 1
+    }
+    false
+}
+
+/// Checks `mine` against the first `count` claims, returning a conflict reason if one overlaps.
+fn Claims.conflict(all: Claims, count: u64, mine: Claim) -> Option<str> needs { std.Unsafe } {
+    let items = std.ffi.Ptr.from_raw<Claim>(all.items)
+    for i in 0..count {
+        let other = items.read_at(i)
+        if other.owner != mine.owner && (mine.writable || other.writable) && mine.shares(other) {
+            return .Some(if other.writable { "another call is changing this array" } else { "another call is reading this array" })
+        }
+    }
+    .None
+}
+
+/// Appends `claim` to the table, returning its ID or 0 on allocation failure.
+fn Claims.add(mut all: Claims, claim: Claim) -> u64 needs { Py, std.Unsafe } {
+    if all.count == all.room {
+        let room = if all.room == 0 { 16 } else { all.room * 2 }
+        let items = Py.resize(all.items, room * std.mem.size_of<Claim>())
+        if items == 0 { return 0 }
+        all.items = items
+        all.room = room
+    }
+    all.last += 1
+    let added = claim
+    added.id = all.last
+    std.ffi.MutPtr.from_raw<Claim>(all.items).write_at(all.count, added)
+    all.count += 1
+    all.last
+}
+
+/// Registers claims for all arrays in a call, failing if any conflicts with another active call.
+fn stake_all(tf: u64, mut arrays: [Array]) needs { Py, std.Unsafe } fails { Stop } {
+    let owner = Py.owner(tf)
+    let at = std.ffi.MutPtr.from_raw<Claims>(Py.lock_claims())
+    let all = at.read()
+    let before = all.count
+    let blocked: Option<(u64, str)> = .None
+    let full = false
+    for a in mut arrays {
+        let .Some(mine) = a.wants(owner) else { continue }
+        if all.conflict(before, mine) is .Some(why) {
+            blocked = .Some((a.arg, why))
+            break
+        }
+        a.claim = all.add(mine)
+        full = full || a.claim == 0
+    }
+    if full || blocked.is_some() {
+        for a in mut arrays { a.claim = 0 }
+        all.count = before
+    }
+    at.write(all)
+    Py.unlock_claims()
+    if blocked is .Some((arg, why)) {
+        let _ = Py.arg(tf, arg)
+        fail refuse(tf, RUNTIME_ERROR, why)
+    }
+    if full {
+        let _ = Py.no_memory()
+        fail Stop {}
+    }
+}
+
+fn unclaim(id: u64) needs { Py, std.Unsafe } {
+    let at = std.ffi.MutPtr.from_raw<Claims>(Py.lock_claims())
+    let all = at.read()
+    let items = std.ffi.MutPtr.from_raw<Claim>(all.items)
+    for i in 0..all.count {
+        if items.read_at(i).id == id {
+            all.count -= 1
+            items.write_at(i, items.read_at(all.count))
+            at.write(all)
+            break
+        }
+    }
+    Py.unlock_claims()
+}
+
+/// Checks for intra-call aliasing, registers global claims, and packs interleaved arrays.
+fn claim_arrays(tf: u64, mut arrays: [Array]) needs { Py, std.Unsafe } fails { Stop } {
+    for i in 1..arrays.len {
+        for k in 0..i {
+            if !(arrays[i].writable || arrays[k].writable) { continue }
+            let .Some(mine) = arrays[i].wants(0) else { continue }
+            let .Some(before) = arrays[k].wants(0) else { continue }
+            if !mine.meets(before) { continue }
+            if mine.shares(before) {
+                let (changed, other) = if arrays[i].writable { (arrays[i].arg, arrays[k].arg) } else { (arrays[k].arg, arrays[i].arg) }
+                raise(VALUE_ERROR, "${function_name(tf)}() changes '${param_name(tf, changed)}', which shares memory with '${param_name(tf, other)}'; pass a copy")
+                fail Stop {}
+            }
+            // Elements are disjoint but interleaved; Blood slices need non-overlapping ranges.
+            if arrays[k].writable { arrays[i].tangled = true } else { arrays[k].tangled = true }
+        }
+    }
+    stake_all(tf, mut arrays)?
+    for a in mut arrays { if a.tangled { a.pack()? } }
+}
+
+fn stake(tf: u64, mut a: Array) needs { Py, std.Unsafe } fails { Stop } {
+    let one: [Array; 1] = [a]
+    stake_all(tf, mut one)?
+    a.claim = one[0].claim
+}

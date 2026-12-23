@@ -1,0 +1,138 @@
+/// Items with `@python` lines.
+namespace looks
+
+/// Joins the parts.
+/// @python def join(sep, /, *parts)
+pub fn join_all(sep: str, parts: Vec<str>) -> str { std.text.join(parts, sep) }
+
+/// @python def area(width, /, height, *, scale)
+pub fn area(w: f64, h: f64 = 1.0, scale: f64 = 1.0) -> f64 { w * h * scale }
+
+/// @python def tally(first, *rest, times, **named)
+pub fn tally(first: i64, rest: Vec<i64>, named: Map<str, i64>, times: i64 = 1) -> i64 {
+    let sum = first
+    for x in rest { sum += x }
+    for x in named.values() { sum += x }
+    sum * times
+}
+
+/// @python skip
+pub fn hidden() -> i64 { 1 }
+
+/// @python async def slow_sum(xs)
+pub fn slow_sum(xs: Vec<i64>) -> i64 fails { Rejected } {
+    let sum: i64 = 0
+    for x in xs {
+        if x < 0 { fail Rejected { at: x } }
+        sum += x
+    }
+    sum
+}
+
+/// @python def pick(way: Literal["up", "down"]) -> Literal[1, -1]
+pub fn pick(way: str) -> i64 { if way == "up" { 1 } else { -1 } }
+
+// Errors with bases.
+
+/// The base class of this package's errors.
+/// @python class LooksError(ValueError)
+pub struct Failure { pub message: str }
+/// @python class Rejected(Failure)
+pub struct Rejected { pub at: i64 }
+
+pub fn fail_plainly() fails { Failure } { fail Failure { message: "no" } }
+
+// Traits.
+
+/// Something with a size.
+pub trait Sized2 {
+    /// How big it is.
+    fn size(s: Self) -> u64
+    fn grown(s: Self, by: u64 = 1) -> Self
+}
+
+/// A stack of numbers.
+/// @python class Stack(Sequence[int])
+pub struct Pile { priv items: Vec<i64> }
+/// @python def __init__(self, *items)
+pub fn Pile.new(items: Vec<i64>) -> Pile { Pile { items: items.clone() } }
+/// Counts up to `n`.
+/// @python @classmethod def upto(cls, n)
+pub fn Pile.count(n: i64) -> Pile { Pile { items: [i for i in 0..n] } }
+pub fn Pile.__len__(p: Pile) -> u64 { p.items.len() }
+pub fn Pile.__getitem__(p: Pile, i: u64) -> i64 fails { std.NotFound } { p.items.get(i)? }
+/// The last one in.
+/// @python @property def top(self)
+pub fn Pile.top(p: Pile) -> Option<i64> { if p.items.is_empty() { .None } else { .Some(p.items[p.items.len() - 1]) } }
+/// @python @top.setter def top(self, value)
+pub fn Pile.set_top(mut p: Pile, x: i64) {
+    let last = p.items.len() - 1
+    p.items[last] = x
+}
+/// @python async def total(self, *, scale)
+pub fn Pile.total(p: Pile, scale: i64 = 1) -> i64 {
+    let sum: i64 = 0
+    for x in p.items { sum += x }
+    sum * scale
+}
+/// @python @staticmethod async def largest(xs)
+pub fn Pile.largest(xs: Vec<i64>) -> i64 {
+    let most: i64 = 0
+    for x in xs { most = std.num.max(most, x) }
+    most
+}
+impl Sized2 for Pile {
+    fn size(p: Pile) -> u64 { p.items.len() }
+    fn grown(p: Pile, by: u64) -> Pile {
+        let items = p.items.clone()
+        for _ in 0..by { items.push(0) }
+        Pile { items: move items }
+    }
+}
+
+/// @python @dataclass(frozen=True) class Spot
+pub struct Place { pub x: i64, pub y: i64 = 0 }
+/// @python @classmethod def origin(cls)
+pub fn Place.zero() -> Place { Place { x: 0 } }
+impl Sized2 for Place {
+    fn size(p: Place) -> u64 { 2 }
+    fn grown(p: Place, by: u64) -> Place { Place { x: p.x + by.to_i64(), y: p.y + by.to_i64() } }
+}
+
+/// @python class Level(IntEnum)
+pub enum Level { Low, High }
+pub fn other(l: Level) -> Level { match l { .Low => .High, .High => .Low } }
+
+// Choices.
+
+/// @python type Key = int | str | None
+pub enum Key { Number(i64), Name(str), Nothing }
+pub fn describe(k: Key) -> str {
+    match k {
+        .Number(n) => "number $n",
+        .Name(s) => "name $s",
+        .Nothing => "nothing",
+    }
+}
+pub fn swapped(ks: Vec<Key>) -> Map<str, Key> {
+    let out: Map<str, Key> = Map.new()
+    for k in ks { out.insert(describe(k), k.clone()) }
+    out
+}
+/// @python type Data = float | list[float] | bytes | Spot
+pub enum Data { One(f64), Many(Vec<f64>), Raw(std.bytes.Bytes), At(Place) }
+pub fn sum(d: Data) -> f64 {
+    match d {
+        .One(x) => x,
+        .Many(xs) => {
+            let t = 0.0
+            for x in xs { t += x }
+            t
+        }
+        .Raw(b) => b.len().to_f64(),
+        .At(p) => (p.x + p.y).to_f64(),
+    }
+}
+/// @python type Metres = float
+pub struct Metres { pub value: f64 }
+pub fn twice(m: Metres) -> Metres { Metres { value: m.value * 2.0 } }

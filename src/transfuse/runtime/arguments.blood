@@ -1,0 +1,418 @@
+// Converting Python objects to Blood values. Functions fail with `Stop` after setting a Python
+// exception. Input `o` pointers are borrowed and remain alive for the duration of the conversion.
+namespace transfuse_bridge
+
+fn get_bool(tf: u64, o: u64) -> bool needs { Py } fails { Stop } {
+    if !is_bool(o) { fail wrong_type(tf, "a bool", o) }
+    o == Py.known(TRUE)
+}
+
+fn get_int(tf: u64, o: u64, low: i64, high: i64, name: str) -> i64 needs { Py } fails { Stop } {
+    let overflow: i32 = 0
+    let x = Py.int_of(o, mut overflow)
+    if x == -1 && overflow == 0 && Py.occurred() != 0 { fail mistaken(tf, "an int", o) }
+    if overflow != 0 || x < low || x > high { fail out_of_range(tf, o, name) }
+    x
+}
+
+fn get_u64(tf: u64, o: u64) -> u64 needs { Py } fails { Stop } {
+    let index = get_index(tf, o)?
+    let x = Py.unsigned_of(index.at)
+    let ok = x != 0xFFFF_FFFF_FFFF_FFFF || Py.occurred() == 0
+    (move index).drop()
+    if !ok {
+        Py.clear()
+        fail out_of_range(tf, o, "u64")
+    }
+    x
+}
+
+fn get_index(tf: u64, o: u64) -> Ref needs { Py } fails { Stop } {
+    let at = Py.index(o)
+    if at == 0 { fail mistaken(tf, "an int", o) }
+    Ref { at }
+}
+
+fn out_of_range(tf: u64, o: u64, name: str) -> Stop needs { Py } {
+    let number = Ref { at: Py.index(o) }
+    let text = shown(number.at)
+    (move number).drop()
+    refuse(tf, OVERFLOW_ERROR, "${text} is out of range for ${name}")
+}
+
+fn get_i8(tf: u64, o: u64) -> i8 needs { Py } fails { Stop } { get_int(tf, o, -128, 127, "i8")?.to_i8() }
+fn get_i16(tf: u64, o: u64) -> i16 needs { Py } fails { Stop } { get_int(tf, o, -32768, 32767, "i16")?.to_i16() }
+fn get_i32(tf: u64, o: u64) -> i32 needs { Py } fails { Stop } { get_int(tf, o, -2147483648, 2147483647, "i32")?.to_i32() }
+fn get_i64(tf: u64, o: u64) -> i64 needs { Py } fails { Stop } { get_int(tf, o, std.i64.MIN, std.i64.MAX, "i64")? }
+fn get_u8(tf: u64, o: u64) -> u8 needs { Py } fails { Stop } { get_int(tf, o, 0, 255, "u8")?.to_u8() }
+fn get_u16(tf: u64, o: u64) -> u16 needs { Py } fails { Stop } { get_int(tf, o, 0, 65535, "u16")?.to_u16() }
+fn get_u32(tf: u64, o: u64) -> u32 needs { Py } fails { Stop } { get_int(tf, o, 0, 4294967295, "u32")?.to_u32() }
+
+/// Whether `o` has an integer `ndim > 0` (blocks 1-element arrays from converting to scalars).
+fn has_axes(o: u64) -> bool needs { Py } {
+    if is_float(o) || is_kind(o, IS_INT) { return false }
+    let ndim = Ref { at: Py.get_named(o, c"ndim") }
+    let overflow: i32 = 0
+    let has = ndim.ok() && is_kind(ndim.at, IS_INT) && Py.int_of(ndim.at, mut overflow) > 0
+    (move ndim).drop()
+    Py.clear()
+    has
+}
+
+/// Whether `o` is a non-scalar array, including pyarrow and polars arrays that lack `ndim`.
+fn is_array(o: u64) -> bool needs { Py } {
+    if has_axes(o) { return true }
+    if is_float(o) || is_kind(o, IS_INT) || has(o, c"ndim") { return false }
+    has(o, c"__dlpack__") || has(o, c"__arrow_c_array__") || has(o, c"__arrow_c_stream__")
+}
+
+fn get_f64(tf: u64, o: u64) -> f64 needs { Py } fails { Stop } {
+    if Py.type_of(o) == Py.known(FLOAT) { return Py.float_of(o) }
+    if has_axes(o) { fail wrong_type(tf, "a float", o) }
+    let x = Py.float_of(o)
+    if x == -1.0 && Py.occurred() != 0 { fail mistaken(tf, "a float", o) }
+    x
+}
+
+fn get_f32(tf: u64, o: u64) -> f32 needs { Py } fails { Stop } { get_f64(tf, o)?.to_f32() }
+fn get_f16(tf: u64, o: u64) -> f16 needs { Py } fails { Stop } { get_f64(tf, o)?.to_f16() }
+
+fn get_complex(tf: u64, o: u64) -> (f64, f64) needs { Py } fails { Stop } {
+    let made = if is_kind(o, IS_STR) || has_axes(o) {
+        Ref { at: 0 }
+    } else if is_a(o, Py.known(COMPLEX)) {
+        Ref.to(o)
+    } else {
+        call(Py.known(COMPLEX), tuple1(Ref.to(o)))
+    }
+    if !made.ok() {
+        (move made).drop()
+        Py.clear()
+        fail wrong_type(tf, "a complex number", o)
+    }
+    let parts = (Py.real_of(made.at), Py.imag_of(made.at))
+    (move made).drop()
+    parts
+}
+
+fn get_str(tf: u64, o: u64) -> str needs { Py } fails { Stop } {
+    if !is_kind(o, IS_STR) { fail wrong_type(tf, "a str", o) }
+    let n: i64 = 0
+    let from = Py.text(o, mut n)
+    if from == 0 { fail Stop {} }
+    std.text.from_utf8_lossy(copied(from, n.to_u64()))
+}
+
+fn get_path(tf: u64, o: u64) -> Vec<u8> needs { Py } fails { Stop } {
+    let path = call(imported(SLOT_FSENCODE, c"os", c"fsencode"), tuple1(Ref.to(o)))
+    if !path.ok() {
+        (move path).drop()
+        fail mistaken(tf, "a path", o)
+    }
+    let out = copied(Py.bytes(path.at), Py.bytes_len(path.at).to_u64())
+    (move path).drop()
+    out
+}
+
+fn get_big(tf: u64, o: u64) -> std.bigint.BigInt needs { Py } fails { Stop } {
+    let index = get_index(tf, o)?
+    defer (move index).drop()
+    let overflow: i32 = 0
+    let small = Py.int_of(index.at, mut overflow)
+    if overflow == 0 { return std.bigint.BigInt.from_i64(small) }
+    let how = put_str("x")
+    let digits = Ref { at: Py.format(index.at, how.at) }
+    (move how).drop()
+    try { std.bigint.BigInt.parse_radix(read(move digits), 16)? } catch { std.Malformed { .. } => { fail Stop {} } }
+}
+
+/// Unpacks a standard-library Python object into integer `parts` via `convert.py`.
+fn get_parts(tf: u64, o: u64, what: u32, mut parts: [i64]) needs { Py } fails { Stop } {
+    let take = converter(c"GET", what)
+    let got = call(take.at, tuple1(Ref.to(o)))
+    (move take).drop()
+    let got = (move got).some()?
+    defer (move got).drop()
+    if is_kind(got.at, IS_STR) { fail wrong_type(tf, text_of(got.at), o) }
+    for i in 0..parts.len {
+        let part = got.item(i)
+        let overflow: i32 = 0
+        // 128-bit values (UUID, IPv6) come back as two unsigned 64-bit halves; others are signed.
+        parts[i] = if parts.len == 2 { Py.bits_of(part).to_i64() } else { Py.int_of(part, mut overflow) }
+        if overflow != 0 || Py.occurred() != 0 {
+            Py.clear()
+            fail refuse(tf, OVERFLOW_ERROR, "${shown(o)} is out of range")
+        }
+    }
+}
+
+/// Reads a NumPy `datetime64` or `timedelta64` as nanoseconds.
+fn get_moment(tf: u64, o: u64, date: bool) -> i64 needs { Py } fails { Stop } {
+    let expected = if date { "a datetime64" } else { "a timedelta64" }
+    if is_kind(o, IS_INT) || is_float(o) || has_axes(o) { fail wrong_type(tf, expected, o) }
+    let made = call2(moment_type(date), Ref.to(o), put_str("ns"))
+    let count = ask(made.at, c"astype", tuple1(put_str("int64")))
+    let overflow: i32 = 0
+    let ns = if count.ok() { Py.int_of(count.at, mut overflow) } else { 0 }
+    (move count).drop()
+    (move made).drop()
+    if Py.occurred() != 0 {
+        Py.clear()
+        fail wrong_type(tf, expected, o)
+    }
+    ns
+}
+
+/// Checks that `o` is an instance of text class `what` and returns `str(o)`.
+fn get_text(tf: u64, o: u64, what: u32) -> str needs { Py } fails { Stop } {
+    let kind = text_type(what)
+    let fits = if kind != 0 { Py.is_instance(o, kind) } else { -1 }
+    if fits < 0 { fail Stop {} }
+    if fits == 0 { fail wrong_type(tf, text_name(what), o) }
+    let text = Ref { at: Py.str_of(o) }.some()?
+    read(move text)
+}
+
+fn text_name(what: u32) -> str {
+    let (_, name) = text_class(what)
+    try { name.to_str()? } catch { std.Malformed { .. } => "?" }
+}
+
+fn unreadable(tf: u64, o: u64, what: u32) -> Stop needs { Py } {
+    refuse(tf, VALUE_ERROR, "Blood can't read the ${text_name(what)} ${quoted(o)}")
+}
+
+fn broken_rule(tf: u64, rule: str) -> Stop needs { Py } { refuse(tf, VALUE_ERROR, "must satisfy ${rule}") }
+
+fn check_length(tf: u64, got: u64, wanted: u64) needs { Py } fails { Stop } {
+    if got != wanted { fail refuse(tf, VALUE_ERROR, "expected ${wanted} items, got ${got}") }
+}
+
+/// A Python tuple registered on the call frame while Blood reads its items. If Blood traps and
+/// skips `defer`, call teardown still releases it.
+linear struct Held { tf: u64, at: u64 }
+
+fn Ref.hold(move r: Ref, tf: u64) -> Held needs { Py } fails { Stop } { Held { tf, at: some(Py.keep(tf, (move r).give()))? } }
+
+fn Held.len(items: Held) -> u64 needs { Py } { Py.tuple_len(items.at).to_u64() }
+
+/// Borrowed item `i` of the tuple.
+fn Held.item(items: Held, i: u64) -> u64 needs { Py } { Py.tuple_at(items.at, i.to_i64()) }
+
+fn Held.drop(move items: Held) needs { Py } {
+    let Held { tf, at } = move items
+    Py.unkeep(tf, at)
+}
+
+// Snapshot containers into a tuple before reading so they can't be mutated mid-conversion.
+
+fn get_items(tf: u64, o: u64) -> Held needs { Py } fails { Stop } {
+    let listed = is_kind(o, IS_LIST | IS_TUPLE) || Py.is_sequence(o) != 0 && !is_kind(o, IS_STR | IS_BYTES | IS_DICT)
+    if !listed { fail wrong_type(tf, "a list", o) }
+    Ref { at: Py.tuple_of(o) }.hold(tf)?
+}
+
+fn get_tuple(tf: u64, o: u64, len: u64) -> Held needs { Py } fails { Stop } {
+    if !is_kind(o, IS_LIST | IS_TUPLE) { fail wrong_type(tf, "a tuple", o) }
+    let items = Ref { at: Py.tuple_of(o) }.hold(tf)?
+    let got = items.len()
+    if got != len {
+        (move items).drop()
+        fail refuse(tf, VALUE_ERROR, "expected a tuple of ${len} items, got ${got}")
+    }
+    items
+}
+
+fn get_members(tf: u64, o: u64) -> Held needs { Py } fails { Stop } {
+    if !is_set(o) { fail wrong_type(tf, "a set", o) }
+    Ref { at: Py.tuple_of(o) }.hold(tf)?
+}
+
+/// A dict's items, as a tuple of pairs.
+fn get_pairs(tf: u64, o: u64) -> Held needs { Py } fails { Stop } {
+    if !is_kind(o, IS_DICT) { fail wrong_type(tf, "a dict", o) }
+    let items = Ref { at: Py.dict_items(o) }.some()?
+    let out = Ref { at: Py.tuple_of(items.at) }
+    (move items).drop()
+    (move out).hold(tf)?
+}
+
+/// Reads a record's fields into a held tuple in field order.
+fn get_fields(tf: u64, o: u64, cls: u32) -> Held needs { Py } fails { Stop } {
+    if !is_a(o, Py.class(cls)) { fail not_a(tf, cls, o) }
+    let names = Py.fields(cls)
+    let out = Items.tuple(Py.tuple_len(names).to_u64())
+    for i in 0..Py.tuple_len(names) { out.add(Ref { at: Py.get(o, Py.tuple_at(names, i)) }) }
+    (move out).done().hold(tf)?
+}
+
+/// Returns the index of enum member `o` in class `cls`.
+fn get_member(tf: u64, o: u64, cls: u32) -> i64 needs { Py } fails { Stop } {
+    let members = Py.fields(cls)
+    for i in 0..Py.tuple_len(members) { if Py.tuple_at(members, i) == o { return i } }
+    fail not_a(tf, cls, o)
+}
+
+/// Returns the variant index of `o` in union `cls` (variant classes follow `cls` immediately).
+fn get_variant(tf: u64, o: u64, cls: u32, count: u32) -> u32 needs { Py } fails { Stop } {
+    for i in 0..count { if is_a(o, Py.class(cls + 1 + i)) { return i } }
+    fail not_a(tf, cls, o)
+}
+
+fn not_a(tf: u64, cls: u32, got: u64) -> Stop needs { Py } {
+    let name = class_def(cls).name
+    let article = if "AEIOU".contains(std.text.from_scalar(name.byte(0).to_u32())) { "an" } else { "a" }
+    wrong_type(tf, "${article} ${name}", got)
+}
+
+/// Runtime tag distinguishing alternatives in an `either` union (such as `int | str`).
+@derive(Copy)
+enum Form { None, Bool, Int, Float, Complex, Str, Bytes, List, Dict, Set, Path, Array, Parts(u32), Text(u32), Class(u32) }
+
+/// Whether `o` matches this `Form`. When `loose` is true, convertible types also match.
+fn Form.fits(form: Form, o: u64, loose: bool) -> bool needs { Py } {
+    match form {
+        .None => o == Py.known(NONE),
+        .Bool => is_bool(o),
+        .Int => !is_bool(o) && if loose { Py.is_index(o) != 0 && !has_axes(o) } else { is_kind(o, IS_INT) },
+        .Float => !is_bool(o) && if loose { is_plain_number(o) && !is_a(o, Py.known(COMPLEX)) } else { is_float(o) },
+        .Complex => !is_bool(o) && if loose { is_plain_number(o) } else { is_a(o, Py.known(COMPLEX)) },
+        .Str => is_kind(o, IS_STR),
+        .Bytes => is_kind(o, IS_BYTES) || is_a(o, Py.known(BYTEARRAY)) || loose && Py.is_buffer(o) != 0,
+        .List => is_kind(o, IS_LIST | IS_TUPLE) || loose && Py.is_sequence(o) != 0 && !is_kind(o, IS_STR | IS_BYTES),
+        .Dict => is_kind(o, IS_DICT),
+        .Set => is_set(o),
+        .Path => has(o, c"__fspath__"),
+        .Array => is_array(o) || loose && is_kind(o, IS_LIST),
+        .Class(cls) => is_a(o, Py.class(cls)),
+        .Text(what) => {
+            let kind = text_type(what)
+            let fits = kind != 0 && Py.is_instance(o, kind) == 1
+            Py.clear()
+            fits
+        }
+        // Converters return a type-name str on mismatch and only raise on bad values of the right
+        // type.
+        .Parts(what) => {
+            let take = converter(c"GET", what)
+            let ready = take.ok()
+            let got = call(take.at, tuple1(Ref.to(o)))
+            let fits = ready && !(got.ok() && is_kind(got.at, IS_STR))
+            (move got).drop()
+            (move take).drop()
+            Py.clear()
+            fits
+        }
+    }
+}
+
+fn Form.name(form: Form) -> str {
+    match form {
+        .None => "None", .Bool => "bool", .Int => "int", .Float => "float", .Complex => "complex",
+        .Str => "str", .Bytes => "bytes", .List => "list", .Dict => "dict", .Set => "set",
+        .Path => "path", .Array => "array",
+        .Parts(what) => ["date", "time", "datetime", "datetime", "timedelta", "UUID", "IPv4Address", "IPv6Address", "slice"][what.to_u64()],
+        .Text(what) => text_name(what),
+        .Class(cls) => class_def(cls).name,
+    }
+}
+
+fn is_plain_number(o: u64) -> bool needs { Py } { Py.is_number(o) != 0 && !has_axes(o) }
+
+fn has(o: u64, name: std.ffi.CStr) -> bool needs { Py } {
+    let found = Ref { at: Py.get_named(o, name) }
+    let has = found.ok()
+    (move found).drop()
+    Py.clear()
+    has
+}
+
+/// Returns the index of the first matching `Form` (trying exact matches before loose ones).
+fn which(tf: u64, o: u64, forms: [Form]) -> u64 needs { Py } fails { Stop } {
+    for loose in [false, true] {
+        for i in 0..forms.len { if forms[i].fits(o, loose) { return i } }
+    }
+    let names = [f.name() for f in forms]
+    fail wrong_type(tf, std.text.join(names, " | "), o)
+}
+
+// Validation for arguments that Blood uses via Python (`i` is the argument index).
+
+fn take_callable(tf: u64, i: u64) -> bool needs { Py } {
+    let o = Py.arg(tf, i)
+    let ok = Py.is_callable(o) != 0
+    if !ok { let _ = wrong_type(tf, "a callable", o) }
+    ok
+}
+
+/// Checks that argument `i` supports in-place mutation (sets or types with subscript assignment).
+fn take_target(tf: u64, i: u64, expected: str) -> bool needs { Py } {
+    let o = Py.arg(tf, i)
+    let ok = o == 0 || is_a(o, Py.known(SET)) || Py.type_slot(Py.type_of(o), ASSIGNS) != 0
+    if !ok { let _ = wrong_type(tf, expected, o) }
+    ok
+}
+
+/// `Py_mp_ass_subscript` slot ID for checking subscript-assignable types.
+const ASSIGNS: i32 = 3
+
+/// Checks that argument `i` provides all required service `methods`. When `optional` is true,
+/// `None` is treated as omitted.
+fn take_stand_in(tf: u64, i: u64, optional: bool, methods: [std.ffi.CStr]) -> bool needs { Py } {
+    let o = Py.arg(tf, i)
+    if o == 0 { return true }
+    if optional && o == Py.known(NONE) {
+        Py.leave_out(tf, i)
+        return true
+    }
+    for method in methods {
+        if !has(o, method) {
+            let name = try { method.to_str()? } catch { std.Malformed { .. } => "?" }
+            let _ = wrong_type(tf, "an object with a method `${name}`", o)
+            return false
+        }
+    }
+    true
+}
+
+/// Converts tuple `items` into the buffer at `into`, using element type `code`.
+fn read_into(tf: u64, items: u64, code: u32, into: u64) needs { Py, std.Unsafe } fails { Stop } {
+    match code {
+        0 => fill(items, into, { o => get_i8(tf, o)? })?,
+        1 => fill(items, into, { o => get_i16(tf, o)? })?,
+        2 => fill(items, into, { o => get_i32(tf, o)? })?,
+        3 => fill(items, into, { o => get_i64(tf, o)? })?,
+        4 => fill(items, into, { o => get_u8(tf, o)? })?,
+        5 => fill(items, into, { o => get_u16(tf, o)? })?,
+        6 => fill(items, into, { o => get_u32(tf, o)? })?,
+        7 => fill(items, into, { o => get_u64(tf, o)? })?,
+        8 => fill(items, into, { o => get_f16(tf, o)? })?,
+        9 => fill(items, into, { o => get_f32(tf, o)? })?,
+        10 => fill(items, into, { o => get_f64(tf, o)? })?,
+        11 => fill(items, into, { o => get_bool(tf, o)? })?,
+        12 => fill(items, into, { o => get_complex64(tf, o)? })?,
+        13 => fill(items, into, { o => get_complex128(tf, o)? })?,
+        14 => fill(items, into, { o => get_moment(tf, o, true)? })?,
+        _ => fill(items, into, { o => get_moment(tf, o, false)? })?,
+    }
+}
+
+fn fill<T: std.Copy>(items: u64, into: u64, get: |u64| -> T fails E) needs { Py, std.Unsafe } fails E {
+    let to = std.ffi.MutPtr.from_raw<T>(into)
+    for i in 0..Py.tuple_len(items) { to.write_at(i.to_u64(), get(Py.tuple_at(items, i))?) }
+}
+
+/// The layout of `nd.Complex64` and `nd.Complex128`.
+@repr(C)
+@derive(Copy)
+struct Complex<T> { re: T, im: T }
+
+fn get_complex64(tf: u64, o: u64) -> Complex<f32> needs { Py } fails { Stop } {
+    let (re, im) = get_complex(tf, o)?
+    Complex { re: re.to_f32(), im: im.to_f32() }
+}
+
+fn get_complex128(tf: u64, o: u64) -> Complex<f64> needs { Py } fails { Stop } {
+    let (re, im) = get_complex(tf, o)?
+    Complex { re, im }
+}

@@ -1,0 +1,408 @@
+/// Arrays that cross to and from NumPy.
+///
+/// A `View` borrows another owner's array, with any strides, so a transposed or sliced NumPy array
+/// is read without a copy. An `Array` owns its elements, which are contiguous.
+namespace nd
+
+/// The layout of a one-dimensional array's elements in a slice.
+@derive(Copy, Eq, Show)
+pub struct Layout1 {
+    pub offset: u64
+    pub len: u64
+    pub stride: i64
+}
+
+/// The index in the slice of element `i`.
+@inline
+@overflow(wrap)
+pub fn Layout1.at(l: Layout1, i: u64) -> u64 requires i < l.len {
+    l.offset + i * l.stride.to_u64()
+}
+
+/// The layout of a two-dimensional array's elements in a slice.
+@derive(Copy, Eq, Show)
+pub struct Layout2 {
+    pub offset: u64
+    pub rows: u64
+    pub cols: u64
+    pub row_stride: i64
+    pub col_stride: i64
+}
+
+/// Row-major order, NumPy's default.
+pub fn Layout2.row_major(rows: u64, cols: u64) -> Layout2 {
+    Layout2 { offset: 0, rows, cols, row_stride: cols.to_i64(), col_stride: 1 }
+}
+
+/// Column-major order, as in Fortran.
+pub fn Layout2.column_major(rows: u64, cols: u64) -> Layout2 {
+    Layout2 { offset: 0, rows, cols, row_stride: 1, col_stride: rows.to_i64() }
+}
+
+/// The index in the slice of the element in row `i` and column `j`.
+@inline
+@overflow(wrap)
+pub fn Layout2.at(l: Layout2, i: u64, j: u64) -> u64 requires i < l.rows && j < l.cols {
+    l.offset + i * l.row_stride.to_u64() + j * l.col_stride.to_u64()
+}
+
+/// The layout with rows and columns swapped.
+pub fn Layout2.transpose(l: Layout2) -> Layout2 {
+    Layout2 { offset: l.offset, rows: l.cols, cols: l.rows, row_stride: l.col_stride, col_stride: l.row_stride }
+}
+
+@overflow(wrap)
+pub fn Layout2.row(l: Layout2, i: u64) -> Layout1 requires i < l.rows {
+    Layout1 { offset: l.offset + i * l.row_stride.to_u64(), len: l.cols, stride: l.col_stride }
+}
+
+@overflow(wrap)
+pub fn Layout2.col(l: Layout2, j: u64) -> Layout1 requires j < l.cols {
+    Layout1 { offset: l.offset + j * l.col_stride.to_u64(), len: l.rows, stride: l.row_stride }
+}
+
+/// The block of `rows` rows and `cols` columns that starts at row `i`, column `j`.
+@overflow(wrap)
+pub fn Layout2.block(l: Layout2, i: u64, j: u64, rows: u64, cols: u64) -> Layout2 requires i <= l.rows && rows <= l.rows - i && j <= l.cols && cols <= l.cols - j {
+    let offset = l.offset + i * l.row_stride.to_u64() + j * l.col_stride.to_u64()
+    Layout2 { offset, rows, cols, row_stride: l.row_stride, col_stride: l.col_stride }
+}
+
+/// A borrowed one-dimensional array.
+@derive(Copy)
+pub struct View1<T> {
+    priv data: [T]
+    priv layout: Layout1
+}
+
+pub fn View1.from_slice<T>(data: [T]) -> View1<T> {
+    View1 { data, layout: Layout1 { offset: 0, len: data.len(), stride: 1 } }
+}
+
+pub fn View1.strided<T>(data: [T], layout: Layout1) -> View1<T> { View1 { data, layout } }
+
+@inline
+pub fn View1.len<T>(v: View1<T>) -> u64 { v.layout.len }
+
+@inline
+pub fn View1.at<T: std.Copy>(v: View1<T>, i: u64) -> T { v.data[v.layout.at(i)] }
+
+/// The slice that `layout` indexes.
+pub fn View1.data<T>(v: View1<T>) -> [T] { v.data }
+
+pub fn View1.layout<T>(v: View1<T>) -> Layout1 { v.layout }
+
+/// The elements as a slice, if they are contiguous.
+pub fn View1.as_slice<T>(v: View1<T>) -> Option<[T]> {
+    let l = v.layout
+    if l.len == 0 { return .Some(v.data[0..0]) }
+    if l.stride == 1 { .Some(v.data[l.offset..l.offset + l.len]) } else { .None }
+}
+
+pub fn View1.to_vec<T: std.Copy>(v: View1<T>) -> Vec<T> {
+    let l = v.layout
+    if l.len == 0 { return [] }
+    if l.stride == 1 { return owned(v.data[l.offset..l.offset + l.len]) }
+    let out: Vec<T> = Vec.with_capacity(l.len)
+    for i in 0..v.len() { out.push(v.at(i)) }
+    out
+}
+
+pub fn View1.to_array<T: std.Copy>(v: View1<T>) -> Array1<T> { Array1 { data: v.to_vec() } }
+
+/// A borrowed two-dimensional array.
+@derive(Copy)
+pub struct View2<T> {
+    priv data: [T]
+    priv layout: Layout2
+}
+
+pub fn View2.strided<T>(data: [T], layout: Layout2) -> View2<T> { View2 { data, layout } }
+
+@inline
+pub fn View2.rows<T>(v: View2<T>) -> u64 { v.layout.rows }
+
+@inline
+pub fn View2.cols<T>(v: View2<T>) -> u64 { v.layout.cols }
+
+/// How many elements there are.
+pub fn View2.len<T>(v: View2<T>) -> u64 { v.layout.rows * v.layout.cols }
+
+pub fn View2.layout<T>(v: View2<T>) -> Layout2 { v.layout }
+
+/// The slice that `layout` indexes.
+pub fn View2.data<T>(v: View2<T>) -> [T] { v.data }
+
+@inline
+pub fn View2.at<T: std.Copy>(v: View2<T>, i: u64, j: u64) -> T { v.data[v.layout.at(i, j)] }
+
+pub fn View2.row<T>(v: View2<T>, i: u64) -> View1<T> { View1 { data: v.data, layout: v.layout.row(i) } }
+
+pub fn View2.col<T>(v: View2<T>, j: u64) -> View1<T> { View1 { data: v.data, layout: v.layout.col(j) } }
+
+pub fn View2.transpose<T>(v: View2<T>) -> View2<T> { View2 { data: v.data, layout: v.layout.transpose() } }
+
+pub fn View2.block<T>(v: View2<T>, i: u64, j: u64, rows: u64, cols: u64) -> View2<T> {
+    View2 { data: v.data, layout: v.layout.block(i, j, rows, cols) }
+}
+
+/// The elements, row by row.
+pub fn View2.to_vec<T: std.Copy>(v: View2<T>) -> Vec<T> { gather(v.data, v.layout) }
+
+/// A row-major copy.
+pub fn View2.to_array<T: std.Copy>(v: View2<T>) -> Array2<T> {
+    Array2 { data: gather(v.data, v.layout), layout: Layout2.row_major(v.rows(), v.cols()) }
+}
+
+/// A column-major copy.
+pub fn View2.to_column_major<T: std.Copy>(v: View2<T>) -> Array2<T> {
+    Array2 { data: gather(v.data, v.layout.transpose()), layout: Layout2.column_major(v.rows(), v.cols()) }
+}
+
+priv fn gather<T: std.Copy>(data: [T], l: Layout2) -> Vec<T> {
+    let n = l.rows * l.cols
+    if n == 0 { return [] }
+    if l.col_stride == 1 && l.row_stride == l.cols.to_i64() { return owned(data[l.offset..l.offset + n]) }
+    let out: Vec<T> = Vec.with_capacity(n)
+    for i in 0..l.rows { for j in 0..l.cols { out.push(data[l.at(i, j)].clone()) } }
+    out
+}
+
+/// A borrowed array of any number of dimensions.
+pub struct ViewN<T> {
+    priv data: [T]
+    priv offset: u64
+    priv shape: Vec<u64>
+    priv strides: Vec<i64>
+}
+
+pub fn ViewN.strided<T>(data: [T], offset: u64, move shape: Vec<u64>, move strides: Vec<i64>) -> ViewN<T> requires shape.len() == strides.len() {
+    ViewN { data, offset, shape: move shape, strides: move strides }
+}
+
+pub fn ViewN.ndim<T>(v: ViewN<T>) -> u64 { v.shape.len() }
+
+pub fn ViewN.shape<T>(v: ViewN<T>) -> [u64] { v.shape }
+
+/// The slice that contains the elements. The first one is at `offset`, and the next one along axis
+/// `k` is `strides[k]` further.
+pub fn ViewN.data<T>(v: ViewN<T>) -> [T] { v.data }
+
+pub fn ViewN.offset<T>(v: ViewN<T>) -> u64 { v.offset }
+
+pub fn ViewN.strides<T>(v: ViewN<T>) -> [i64] { v.strides }
+
+/// How many elements there are.
+pub fn ViewN.len<T>(v: ViewN<T>) -> u64 { product(v.shape) }
+
+@overflow(wrap)
+pub fn ViewN.at<T: std.Copy>(v: ViewN<T>, index: [u64]) -> T {
+    let at = v.offset
+    check_index(v.shape, index)
+    for k in 0..index.len() { at += index[k] * v.strides[k].to_u64() }
+    v.data[at]
+}
+
+/// Entry `i` along the first axis, as `a[i]` is in NumPy.
+@overflow(wrap)
+pub fn ViewN.sub<T>(v: ViewN<T>, i: u64) -> ViewN<T> {
+    check_index(v.shape[..1], [i])
+    ViewN {
+        data: v.data
+        offset: v.offset + i * v.strides[0].to_u64()
+        shape: v.shape[1..].to_vec()
+        strides: v.strides[1..].to_vec()
+    }
+}
+
+/// This array as a `View1`, if it is one-dimensional.
+pub fn ViewN.as_view1<T>(v: ViewN<T>) -> Option<View1<T>> {
+    if v.ndim() != 1 { return .None }
+    .Some(View1 { data: v.data, layout: Layout1 { offset: v.offset, len: v.shape[0], stride: v.strides[0] } })
+}
+
+/// This array as a `View2`, if it is two-dimensional.
+pub fn ViewN.as_view2<T>(v: ViewN<T>) -> Option<View2<T>> {
+    if v.ndim() != 2 { return .None }
+    let layout = Layout2 {
+        offset: v.offset
+        rows: v.shape[0]
+        cols: v.shape[1]
+        row_stride: v.strides[0]
+        col_stride: v.strides[1]
+    }
+    .Some(View2 { data: v.data, layout })
+}
+
+/// The elements with the last axis varying fastest.
+@overflow(wrap)
+pub fn ViewN.to_vec<T: std.Copy>(v: ViewN<T>) -> Vec<T> {
+    let n = v.len()
+    if n == 0 { return [] }
+    let out: Vec<T> = Vec.with_capacity(n)
+    let index: Vec<u64> = Vec.filled(v.ndim(), 0)
+    let at = v.offset
+    for _ in 0..n {
+        out.push(v.data[at].clone())
+        let k = v.ndim()
+        while k > 0 {
+            k -= 1
+            index[k] += 1
+            at += v.strides[k].to_u64()
+            if index[k] < v.shape[k] { break }
+            at -= v.shape[k] * v.strides[k].to_u64()
+            index[k] = 0
+        }
+    }
+    out
+}
+
+pub fn ViewN.to_array<T: std.Copy>(v: ViewN<T>) -> ArrayN<T> { ArrayN { data: v.to_vec(), shape: v.shape.clone() } }
+
+/// An owned one-dimensional array.
+pub struct Array1<T> {
+    priv data: Vec<T>
+}
+
+pub fn Array1.from_vec<T>(move data: Vec<T>) -> Array1<T> { Array1 { data: move data } }
+
+pub fn Array1.filled<T: std.Copy>(n: u64, x: T) -> Array1<T> { Array1 { data: Vec.filled(n, x.clone()) } }
+
+pub fn Array1.len<T>(a: Array1<T>) -> u64 { a.data.len() }
+
+@inline
+pub fn Array1.at<T: std.Copy>(a: Array1<T>, i: u64) -> T { a.data[i] }
+
+@inline
+pub fn Array1.set<T: std.Copy>(mut a: Array1<T>, i: u64, x: T) { a.data[i] = x.clone() }
+
+pub fn Array1.view<T>(a: Array1<T>) -> View1<T> { View1.from_slice(a.data) }
+
+pub fn Array1.as_slice<T>(a: Array1<T>) -> [T] { a.data }
+
+pub fn Array1.as_mut_slice<T>(mut a: Array1<T>) -> [T] { a.data.view_of_mut() }
+
+pub fn Array1.into_vec<T>(move a: Array1<T>) -> Vec<T> {
+    let Array1 { data } = move a
+    data
+}
+
+/// An owned two-dimensional array, row-major or column-major.
+pub struct Array2<T> {
+    priv data: Vec<T>
+    priv layout: Layout2
+}
+
+/// Takes the elements row by row.
+pub fn Array2.from_vec<T>(rows: u64, cols: u64, move data: Vec<T>) -> Array2<T> requires data.len() == rows * cols {
+    Array2 { data: move data, layout: Layout2.row_major(rows, cols) }
+}
+
+/// Takes the elements column by column.
+pub fn Array2.from_columns<T>(rows: u64, cols: u64, move data: Vec<T>) -> Array2<T> requires data.len() == rows * cols {
+    Array2 { data: move data, layout: Layout2.column_major(rows, cols) }
+}
+
+pub fn Array2.filled<T: std.Copy>(rows: u64, cols: u64, x: T) -> Array2<T> {
+    Array2 { data: Vec.filled(rows * cols, x.clone()), layout: Layout2.row_major(rows, cols) }
+}
+
+@inline
+pub fn Array2.rows<T>(a: Array2<T>) -> u64 { a.layout.rows }
+
+@inline
+pub fn Array2.cols<T>(a: Array2<T>) -> u64 { a.layout.cols }
+
+pub fn Array2.layout<T>(a: Array2<T>) -> Layout2 { a.layout }
+
+@inline
+pub fn Array2.at<T: std.Copy>(a: Array2<T>, i: u64, j: u64) -> T { a.data[a.layout.at(i, j)] }
+
+@inline
+pub fn Array2.set<T: std.Copy>(mut a: Array2<T>, i: u64, j: u64, x: T) { a.data[a.layout.at(i, j)] = x.clone() }
+
+pub fn Array2.view<T>(a: Array2<T>) -> View2<T> { View2 { data: a.data, layout: a.layout } }
+
+pub fn Array2.row<T>(a: Array2<T>, i: u64) -> View1<T> { a.view().row(i) }
+
+pub fn Array2.col<T>(a: Array2<T>, j: u64) -> View1<T> { a.view().col(j) }
+
+/// Every element, in the order of `layout`.
+pub fn Array2.as_slice<T>(a: Array2<T>) -> [T] { a.data }
+
+pub fn Array2.as_mut_slice<T>(mut a: Array2<T>) -> [T] { a.data.view_of_mut() }
+
+/// Swaps rows and columns, which turns a row-major array into a column-major one and vice versa.
+pub fn Array2.transpose<T>(move a: Array2<T>) -> Array2<T> {
+    let Array2 { data, layout } = move a
+    Array2 { data: move data, layout: layout.transpose() }
+}
+
+pub fn Array2.into_vec<T>(move a: Array2<T>) -> Vec<T> {
+    let Array2 { data, layout } = move a
+    data
+}
+
+/// An owned array of any number of dimensions, with the last axis varying fastest.
+pub struct ArrayN<T> {
+    priv data: Vec<T>
+    priv shape: Vec<u64>
+}
+
+pub fn ArrayN.from_vec<T>(move shape: Vec<u64>, move data: Vec<T>) -> ArrayN<T> requires data.len() == product(shape) {
+    ArrayN { data: move data, shape: move shape }
+}
+
+pub fn ArrayN.filled<T: std.Copy>(move shape: Vec<u64>, x: T) -> ArrayN<T> {
+    let n = product(shape)
+    ArrayN { data: Vec.filled(n, x.clone()), shape: move shape }
+}
+
+pub fn ArrayN.ndim<T>(a: ArrayN<T>) -> u64 { a.shape.len() }
+
+pub fn ArrayN.shape<T>(a: ArrayN<T>) -> [u64] { a.shape }
+
+pub fn ArrayN.at<T: std.Copy>(a: ArrayN<T>, index: [u64]) -> T { a.data[a.position(index)] }
+
+pub fn ArrayN.set<T: std.Copy>(mut a: ArrayN<T>, index: [u64], x: T) { a.data[a.position(index)] = x.clone() }
+
+priv fn ArrayN.position<T>(a: ArrayN<T>, index: [u64]) -> u64 {
+    let at: u64 = 0
+    check_index(a.shape, index)
+    for k in 0..index.len() { at = at * a.shape[k] + index[k] }
+    at
+}
+
+pub fn ArrayN.view<T>(a: ArrayN<T>) -> ViewN<T> {
+    let strides: Vec<i64> = Vec.filled(a.ndim(), 1)
+    for k in 1..a.ndim() {
+        let axis = a.ndim() - 1 - k
+        strides[axis] = strides[axis + 1] * a.shape[axis + 1].to_i64()
+    }
+    ViewN { data: a.data, offset: 0, shape: a.shape.clone(), strides: move strides }
+}
+
+pub fn ArrayN.as_slice<T>(a: ArrayN<T>) -> [T] { a.data }
+
+pub fn ArrayN.as_mut_slice<T>(mut a: ArrayN<T>) -> [T] { a.data.view_of_mut() }
+
+pub fn ArrayN.into_vec<T>(move a: ArrayN<T>) -> Vec<T> {
+    let ArrayN { data, shape } = move a
+    data
+}
+
+priv fn owned<T: std.Copy>(xs: [T]) -> Vec<T> {
+    let out: Vec<T> = Vec.filled(xs.len(), xs[0].clone())
+    let _ = std.slice.copy_from(mut out, xs)
+    out
+}
+
+pub fn product(shape: [u64]) -> u64 {
+    let n: u64 = 1
+    for k in shape { n *= k }
+    n
+}
+
+priv fn check_index(shape: [u64], index: [u64]) requires index.len() == shape.len() {
+    for k in 0..index.len() { assert index[k] < shape[k] }
+}

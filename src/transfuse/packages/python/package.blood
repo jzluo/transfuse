@@ -1,0 +1,1 @@
+Package { name: "python", ffi: Ffi { symbols: ["tfpy_*", "Py*", "memcpy"] } }

@@ -1,0 +1,27 @@
+/// Conway's Game of Life on a grid that wraps around, one byte per cell.
+namespace life
+
+/// The grid's length isn't a multiple of `width`.
+pub struct NotAGrid { cells: u64, width: u64 }
+
+/// Advance `cells` by one generation, reading `cells` and writing `next`.
+pub fn step(cells: [u8], mut next: [u8], width: u64) fails { NotAGrid } {
+    if width == 0 || cells.len % width != 0 || next.len != cells.len {
+        fail NotAGrid { cells: cells.len, width }
+    }
+    let height = cells.len / width
+    for row in 0..height {
+        let up = (row + height - 1) % height * width
+        let here = row * width
+        let down = (row + 1) % height * width
+        for col in 0..width {
+            let left = (col + width - 1) % width
+            let right = (col + 1) % width
+            let neighbors = cells[up + left] + cells[up + col] + cells[up + right]
+                + cells[here + left] + cells[here + right]
+                + cells[down + left] + cells[down + col] + cells[down + right]
+            let alive = neighbors == 3 || (neighbors == 2 && cells[here + col] == 1)
+            next[here + col] = if alive { 1 } else { 0 }
+        }
+    }
+}

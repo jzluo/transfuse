@@ -1,0 +1,1747 @@
+"""Generate the code that joins a Blood package to Python.
+
+`Bridge` reads a package's public items and turns each usable function, method, and property into
+a `Binding`, and each constant into a `Constant`. In the generated code, Python calls a binding's
+`entry_` (or `getter_`/`setter_`) function, which delegates to `enter_` to match arguments and
+call the `@export` `call_` function that converts them and invokes the package function. `lane`
+produces the `enter_` and `call_` code for one parameter; `runtime/` holds the shared runtime.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from functools import cached_property
+from pathlib import Path
+from types import MappingProxyType
+
+from .catalog import INTS, Catalog
+from .crossing import (
+    ARRAYS,
+    ELEMENTS,
+    HOST_ERRORS,
+    NEEDS,
+    VIEWS,
+    Class,
+    Crossing,
+    Unsupported,
+    blood_string,
+    element_of,
+    error_field,
+    field_name,
+    indent,
+    plain,
+    python_name,
+    raw,
+)
+from .look import Look, LookError
+from .services import (
+    HOST_SERVICES,
+    IO_KINDS,
+    LOG,
+    PROVIDED,
+    PYTHON,
+    SERVICE,
+    TASKS,
+    Services,
+    default_layers,
+    service_of,
+)
+from .signature import UNIT, Case, Field, Function, Param, Type, parse_constant, parse_function
+
+GENERIC_OVER = {
+    "nd.Real": ("f64", "f32"),
+    "nd.Scalar": ("f64", "f32", "nd.Complex128", "nd.Complex64"),
+}
+"""The bounds that turn a generic function into one Python function for several dtypes."""
+
+_ARITHMETIC = "add and divmod floordiv lshift matmul mod mul or pow rshift sub truediv xor"
+OPERATORS = {f"__{prefix}{name}__" for prefix in ("", "r", "i") for name in _ARITHMETIC.split()} | {
+    f"__{name}__" for name in ("eq", "ne", "lt", "le", "gt", "ge")
+}
+MAX_PARAMETERS = 64
+
+
+@dataclass(frozen=True)
+class Binding:
+    """Something Python can call, and the Blood function that it runs."""
+
+    function: Function
+    """The Blood function, with the full name of every type."""
+    index: int
+    namespace: str
+    doc: str = ""
+    kind: str = "function"
+    """`function`, `method`, `static`, `class`, `init`, `getter` or `setter`."""
+    owner: str = ""
+    """The path of the class this belongs to."""
+    expression: str = ""
+    """A Blood expression to use instead of a call, with `{0}` for the first argument."""
+    trait: str = ""
+    """The path of the trait that the function is part of, if any."""
+    versions: tuple[Binding, ...] = ()
+    """For a generic function, one binding for each element type, the default first."""
+    look: Look | None = None
+    """The `@python` line in its doc comment, if there is one."""
+    order: tuple[int, ...] = ()
+    """The index in Blood of each parameter that `look` names. Keyword-only parameters can have a
+    different order there."""
+
+    @property
+    def name(self) -> str:
+        """The attribute's name in Python."""
+        if self.look and self.kind != "init":
+            return self.look.name
+        name = self.function.name.rpartition(".")[2] if self.owner else self.function.name
+        return "__init__" if self.kind == "init" else name
+
+    @property
+    def path(self) -> str:
+        """Its name in Blood."""
+        if self.trait:
+            return f"{self.trait}.{raw(self.name)}"
+        return f"{self.namespace}.{raw_path(self.function.name)}"
+
+    @property
+    def bound(self) -> bool:
+        """Whether Python passes `self`."""
+        return self.kind in ("method", "init", "getter", "setter")
+
+    @property
+    def python_params(self) -> list[tuple[int, Param]]:
+        """Parameters after `self` as seen from Python, each paired with its argument index."""
+        params = self.function.params
+        shown = [(self.place(k), p) for k, p in enumerate(params) if not _is_layout(params, k)]
+        if self.look:
+            names = dict(zip(self.order, self.look.params, strict=True))
+            shown = [(i, replace(p, name=names[at])) for at, (i, p) in enumerate(shown)]
+        return [(i, p) for i, p in shown if i > 0 or not self.bound]
+
+    def arrange(self, params: list[str], first: str = "self") -> list[str]:
+        """The parameters of a `def`, given the text of each one after `self`."""
+        look = self.look
+        whole = ([first] if self.bound else []) + params
+        if look is None:
+            return whole
+        # A constructor's look doesn't include `self`, but `whole` does.
+        ahead = int(self.kind == "init")
+        out = whole[:ahead]
+        for k, i in enumerate(self.order):
+            if k == look.named and look.rest < 0 and k != look.extra:
+                out.append("*")
+            stars = "*" if k == look.rest else "**" if k == look.extra else ""
+            out.append(stars + whole[ahead + i])
+            if k == look.positional - 1:
+                out.append("/")
+        return out
+
+    def place(self, k: int) -> int:
+        """The index of the Python argument for parameter `k`. A layout shares its slice's index."""
+        params = self.function.params
+        hidden = sum(_is_layout(params, i) for i in range(k + 1))
+        return k - hidden + (self.kind == "init")
+
+
+@dataclass(frozen=True)
+class Constant:
+    path: str
+    type: Type
+    value: int
+    owner: Class | None = None
+    """The class it belongs to, or None if it belongs to the module."""
+
+
+_TARGETS = {"list": "a list", "map": "a dict", "set": "a set"}
+"""The mutable Python types that a `mut` argument is written back to, by kind."""
+
+
+@dataclass
+class Lane:
+    """Code fragments for passing one parameter from Python to a Blood function."""
+
+    argument: str
+    """The Blood expression that is passed to the function."""
+    wanted: str = ""
+    """A `Wanted` entry, if the parameter lends memory directly to Blood."""
+    passed: list[str] = field(default_factory=list)
+    """Arguments passed to the `@export` matching `params` (slices split into ptr and len)."""
+    params: list[str] = field(default_factory=list)
+    before: list[str] = field(default_factory=list)
+    """Blood statements run before the call, while the GIL is held."""
+    within: str = ""
+    """The start of a call that takes the rest of the wrapper as a closure."""
+    after: list[str] = field(default_factory=list)
+    """Blood statements run after the call (with the GIL held); fallible ones update `ok`."""
+    undo: str = ""
+    """A Blood statement that returns `{}` to its owner if the function isn't called."""
+    provides: list[str] = field(default_factory=list)
+    """The layers that a service parameter provides. It isn't passed to the function itself."""
+
+
+class Bridge:
+    def __init__(
+        self,
+        package: str,
+        module: str,
+        docs: dict[str, str],
+        catalog: Catalog,
+        excluded: Mapping[str, str] = MappingProxyType({}),
+        simple: Collection[str] = (),
+        numpy: bool = False,
+    ):
+        self.package = package
+        self.module = module
+        self.docs = docs
+        """The doc comment of each namespace."""
+        self.catalog = catalog
+        self.crossing = Crossing(catalog, package)
+        self.services = Services(catalog, self.crossing)
+        self.simple = simple
+        """Functions that are bridged without checking `requires` first and without broadcasting,
+        because the compiler rejected the code for that."""
+        self.numpy = numpy
+        """Whether type stubs can mention NumPy."""
+        self.skipped: dict[str, str] = dict(excluded)
+        """What isn't available in Python, by its name inside the package, and why."""
+        self.bindings: list[Binding] = []
+        self.constants: list[Constant] = []
+        self.values: list[tuple[Type, str]] = []
+        """Blood expressions that Python evaluates by index, with their types."""
+        self.traits: dict[str, list[Class]] = {}
+        """The classes that implement each trait."""
+        self._callbacks: dict[str, tuple[str, str]] = {}
+        self._read()
+
+    # Choosing what Python can use.
+
+    def _read(self) -> None:
+        self.catalog.load_all()
+        for path, item in self.catalog.items.items():
+            name = path.removeprefix(f"{self.package}.")
+            own = path.startswith(f"{self.package}.")
+            if not own or item["visibility"] != "pub" or name in self.skipped:
+                continue
+            look = self.catalog.look(path)
+            if look and look.kind == "skip":
+                continue
+            try:
+                if item["kind"] == "fn":
+                    self._read_function(path, item)
+                elif item["kind"] == "const":
+                    self._read_constant(path, item)
+            except Unsupported as reason:
+                self.skipped[name] = str(reason)
+        self._read_other_types()
+        self._read_traits()
+        done: set[str] = set()
+        while left := [c for path, c in self.crossing.classes.items() if path not in done]:
+            for cls in left:  # the fields can add more classes
+                self._read_class(cls)
+                done.add(cls.path)
+
+    def _read_other_types(self) -> None:
+        """Adds public data types that aren't used here, since another package's functions might."""
+        for path, item in self.catalog.items.items():
+            definition = (
+                self.catalog.definition(path) if item["kind"] in ("struct", "enum") else None
+            )
+            if (
+                definition is None
+                or definition.generics
+                or item["visibility"] != "pub"
+                or not path.startswith(f"{self.package}.")
+                or path in self.crossing.errors
+                or self.crossing.kind(Type(path)) not in ("record", "enum", "union")
+            ):
+                continue
+            self.crossing.python = False
+            try:
+                self.crossing.check_out(Type(path))
+            except Unsupported:
+                continue
+
+    def _read_traits(self) -> None:
+        """Adds trait functions to the classes that implement the traits."""
+        for trait, owner in self.catalog.implementations(self.package):
+            namespace = trait.rpartition(".")[0]
+            try:
+                cls = self.crossing.register(owner)
+            except Unsupported:
+                continue
+            self.traits.setdefault(trait, []).append(cls)
+            has = {b.name for b in self.bindings if b.owner == owner}
+            for function, doc in self.catalog.traits[trait]:
+
+                def full(ty: Type, namespace=namespace, owner=owner) -> Type:
+                    ty = self.catalog.resolve(ty, namespace, ["Self"])
+                    return ty.substitute({"Self": Type(owner)})
+
+                name = f"{owner.removeprefix(f'{cls.definition.namespace}.')}.{function.name}"
+                if function.name in has or name in self.skipped or function.generics:
+                    continue
+                params = tuple(replace(p, type=full(p.type)) for p in function.params)
+                function = replace(
+                    function,
+                    name=name,
+                    params=params,
+                    returns=full(function.returns),
+                    fails=tuple(self.catalog.find(e, namespace) for e in function.fails),
+                )
+                bound = bool(params) and plain(params[0].type).name == owner
+                kind = "method" if bound else "static"
+                try:
+                    self._bind(Binding(function, 0, cls.namespace, doc, kind, owner, trait=trait))
+                except Unsupported as reason:
+                    self.skipped[name] = str(reason)
+
+    def _read_function(self, path: str, item: dict) -> None:
+        function = parse_function(item["sig"])
+        namespace = path.removesuffix(f".{function.name}")
+        owner_name, _, short = function.name.rpartition(".")
+        generics = [name for name, _ in function.generics]
+
+        def full(ty: Type) -> Type:
+            return self.catalog.resolve(ty, namespace, generics)
+
+        function = replace(
+            function,
+            params=tuple(replace(p, type=full(p.type)) for p in function.params),
+            returns=full(function.returns),
+            fails=tuple(self.catalog.find(name, namespace) for name in function.fails),
+            needs=tuple(
+                name if name in PROVIDED else self.catalog.service(name, namespace)
+                for name in function.needs
+            ),
+        )
+        needs = [
+            need
+            for service in function.needs
+            if service in self.catalog.services
+            for need in default_layers(self.catalog, service)[1]
+        ]
+        function = replace(
+            function,
+            params=(*function.params, *self.services.params(function)),
+            needs=tuple(dict.fromkeys((*function.needs, *needs))),
+        )
+        kind, owner = "function", ""
+        if owner_name:
+            owner = f"{namespace}.{owner_name}"
+            cls = self.crossing.register(owner)
+            is_method = bool(function.params) and plain(function.params[0].type).name == owner
+            kind = "method" if is_method else "static"
+            look = self.catalog.look(path)
+            if short == "new" and cls.kind == "object" and _makes(look):
+                if plain(function.returns).name != owner or is_method:
+                    raise Unsupported("a constructor has to return its own type")
+                kind = "init"
+        binding = Binding(function, 0, namespace, self.catalog.doc(path), kind, owner)
+        self._bind(self._dress(binding, path))
+
+    def _dress(self, binding: Binding, path: str) -> Binding:
+        """Applies the `@python` line in a function's doc comment to its binding."""
+        look, function = self.catalog.look(path), binding.function
+        if look is None:
+            return self._look_with_services(binding)
+        kind = binding.kind
+
+        source = look.source
+
+        def wrong(why: str) -> LookError:
+            return LookError(f"{path}: `@python {source}`: {why}")
+
+        if look.kind != "def":
+            raise wrong("a function needs a `def`")
+        if look.role in ("classmethod", "staticmethod"):
+            if kind != "static":
+                raise wrong(f"`@{look.role}` is for a `T.name` that doesn't take a `T` first")
+            if look.role == "classmethod":
+                kind, look = "class", look.without_first()
+        elif look.role:
+            if kind != "method":
+                raise wrong("a property takes its object first")
+            kind = "getter" if look.role == "property" else "setter"
+        elif kind == "init" and look.name == "__init__":
+            look = look.without_first()
+        shown = [p for k, p in enumerate(function.params) if not _is_layout(function.params, k)]
+        if len(look.params) != len(shown):
+            s = "" if len(shown) == 1 else "s"
+            raise wrong(f"the function has {len(shown)} parameter{s}, not {len(look.params)}")
+        order = tuple(range(len(shown)))
+        if sorted(look.params) == sorted(names := [p.name for p in shown]):
+            order = tuple(map(names.index, look.params))
+            if order[: look.named] != tuple(range(look.named)):
+                raise wrong("positional parameters must have the same order as in Blood")
+        if kind in ("getter", "setter") and len(shown) != (1 if kind == "getter" else 2):
+            raise wrong(f"a {look.role} can't have {len(shown)} parameters")
+        for at, wanted, name in ((look.rest, "list", "Vec"), (look.extra, "map", "Map")):
+            if at >= 0 and self.crossing.kind(plain(shown[order[at]].type)) != wanted:
+                raise wrong(f"`{look.params[at]}` must have the type `{name}`")
+        return replace(binding, kind=kind, look=look, order=order)
+
+    def _look_with_services(self, binding: Binding) -> Binding:
+        """Makes the parameters for services keyword-only."""
+        params = binding.function.params
+        names = [p.name for k, p in enumerate(params) if not _is_layout(params, k)]
+        extra = sum(p.type.name == SERVICE for p in params)
+        if not extra:
+            return binding
+        look = Look("", "def", binding.name, tuple(names), 0, len(names) - extra)
+        return replace(binding, look=look, order=tuple(range(len(names))))
+
+    def _bind(self, binding: Binding) -> None:
+        function = binding.function
+        if not function.generics:
+            self._check(binding)
+            self.bindings.append(replace(binding, index=self._next_index()))
+            return
+        (name, bounds), *others = function.generics
+        elements = next((GENERIC_OVER[b] for b in GENERIC_OVER if b in bounds), None)
+        if others or elements is None:
+            raise Unsupported("it is generic, without the bound `nd.Real` or `nd.Scalar`")
+        versions = []
+        for element in elements:
+            values = {name: Type(element)}
+            version = replace(
+                function,
+                params=tuple(replace(p, type=p.type.substitute(values)) for p in function.params),
+                returns=function.returns.substitute(values),
+                generics=(),
+            )
+            versions.append(replace(binding, function=version))
+            self._check(versions[-1])
+        self._pick(binding)
+        versions = tuple(replace(v, index=self._next_index() + i) for i, v in enumerate(versions))
+        self.bindings += versions
+        self.bindings.append(replace(binding, index=self._next_index(), versions=versions))
+
+    def key(self, binding: Binding) -> str:
+        """The name of a binding in `skipped`."""
+        below = binding.namespace.removeprefix(self.package).removeprefix(".")
+        name = ".".join(filter(None, [below, binding.function.name]))
+        return f"{name} (set)" if binding.kind == "setter" and binding.expression else name
+
+    def using(self, block: str, blocks: list[str], seen: tuple[str, ...] = ()) -> list[Binding]:
+        """The bindings that use a block of the generated code, directly or through other blocks."""
+        found = re.search(r"\bfn (\w+)", block)
+        name = found[1] if found else ""
+        if m := re.fullmatch(r"(?:enter|entry|getter|setter|spread|call|loop|each)_(\d+)", name):
+            return [b for b in self.bindings if b.index == int(m[1])]
+        if m := re.fullmatch(r"drop_(\d+)", name):
+            path = self.crossing.rooms[int(m[1])]
+            return [
+                b for b in self.bindings
+                if b.owner == path or path in str(b.function.returns)
+                or any(path in str(p.type) for p in b.function.params)
+            ]  # fmt: skip
+        seen = (*seen, block)
+        users = [b for b in blocks if b not in seen and name and re.search(rf"\b{name}\(", b)]
+        return [binding for user in users for binding in self.using(user, blocks, seen)]
+
+    def _next_index(self) -> int:
+        return self.bindings[-1].index + 1 if self.bindings else 0
+
+    def _pick(self, binding: Binding) -> tuple[int, str]:
+        """The parameter whose dtype selects the version of a generic function."""
+        name = binding.function.generics[0][0]
+        found = [
+            (i, p)
+            for i, p in binding.python_params
+            if Type(name) in (plain(p.type), *map(plain, plain(p.type).args))
+        ]
+        if not found:
+            raise Unsupported("its type parameter can't be inferred from its parameters")
+        i, param = max(found, key=lambda ip: bool(plain(ip[1].type).args))
+        return i - binding.bound, python_name(param.name)
+
+    def _check(self, binding: Binding) -> None:
+        function = binding.function
+        self.crossing.python = PYTHON in function.needs
+        if len(function.params) >= MAX_PARAMETERS:
+            raise Unsupported(f"it has more than {MAX_PARAMETERS - 1} parameters")
+        for i, param in enumerate(function.params):
+            try:
+                self._param_kind(function.params, i)
+            except Unsupported as reason:
+                mode = f"{param.mode} " if param.mode else ""
+                raise Unsupported(
+                    f"parameter `{mode}{param.name}: {param.type}`: {reason}"
+                ) from None
+        try:
+            self.crossing.check_out(function.returns)
+        except Unsupported as reason:
+            raise Unsupported(f"result `{function.returns}`: {reason}") from None
+        for service in function.needs:
+            if service in self.catalog.services:
+                self.services.check(service)
+            elif service not in PROVIDED and service not in self.catalog.externs:
+                raise Unsupported(f"it needs `{service}`, which only Blood code can provide")
+        sealed = []
+        for path in function.fails:
+            sealed += [path] if self._is_sealed(path) else []
+            if path != "python.Error":
+                self.crossing.register_error(path)
+            elif not self.crossing.python:
+                raise Unsupported("a function that fails with `python.Error` needs `python.Python`")
+        if len(sealed) > 1:
+            raise Unsupported(
+                f"`{sealed[0]}` and `{sealed[1]}` both have private fields, "
+                "so Blood can't distinguish them here"
+            )
+
+    def _param_kind(self, params: tuple[Param, ...], i: int) -> str:
+        """The kind of a parameter, for `lane`."""
+        param, ty = params[i], plain(params[i].type)
+        if ty.name == SERVICE:
+            return "service"
+        crossing = self.crossing
+        kind = crossing.kind(ty)
+        if ty.name in ("nd.Layout1", "nd.Layout2"):
+            if not _is_layout(params, i):
+                raise Unsupported("a layout must come right after the slice that it describes")
+            return "layout"
+        if param.mode == "mut":
+            if ty.name == "[]" and element_of(ty):
+                return "slice"
+            if kind == "object":
+                return kind
+            if kind not in ("list", "map", "set", "record", "array") or ty.name == "[]":
+                raise Unsupported("Python can't see a change to it; return the new value instead")
+            crossing.check_in(ty)
+            crossing.check_out(ty)
+            return "value"
+        if kind == "object":
+            crossing.register(ty.name)
+            return kind
+        if kind in ("scalar", "str"):
+            return kind
+        if kind == "bytes" or (kind == "list" and element_of(ty)):
+            return "slice"
+        if kind in ("view", "array"):
+            crossing.check_out(ty)
+            return "view"
+        if kind == "closure":
+            *takes, gives = ty.args
+            for arg in takes:
+                crossing.check_out(arg, borrowed=arg.name != "move")
+            crossing.check_in(gives)
+            return kind
+        # A `Vec<T>` can be passed as a `[T]` that is only read.
+        crossing.check_in(_owned(ty))
+        return "value"
+
+    def _is_sealed(self, path: str) -> bool:
+        """Whether other packages can't match on this type because it has private fields."""
+        definition = self.catalog.definition(path)
+        return path == "python.Error" or (
+            definition is not None
+            and definition.kind == "struct"
+            and any(f.private for f in definition.cases[0].fields)
+        )
+
+    def _read_constant(self, path: str, item: dict) -> None:
+        namespace = path.rpartition(".")[0]
+        owner = self.crossing.register(namespace) if self.catalog.definition(namespace) else None
+        if owner:
+            namespace = namespace.rpartition(".")[0]
+        ty = self.catalog.resolve(parse_constant(item["sig"]), namespace)
+        self.crossing.python = False
+        self.crossing.check_out(ty, borrowed=True)
+        self.constants.append(Constant(path, ty, self.value(ty, path), owner))
+
+    def value(self, ty: Type, expression: str) -> int:
+        """The index in `values` of a Blood expression, which is added if needed."""
+        self.values.append((ty, expression))
+        return len(self.values) - 1
+
+    def _read_class(self, cls: Class) -> None:
+        """Adds the methods and properties that a class gets from its fields and its traits."""
+        has = {b.name for b in self.bindings if b.owner == cls.path}
+        ty = Type(cls.path)
+        this = Param("self", ty)
+
+        def add(name: str, others: list[Param], returns: Type, expression: str, kind="method"):
+            if name in has and kind == "method":
+                return
+            params = (replace(this, mode="mut") if kind == "setter" else this, *others)
+            owner = cls.path.removeprefix(f"{cls.definition.namespace}.")
+            function = Function(f"{owner}.{name}", params, returns)
+            binding = Binding(function, 0, cls.namespace, "", kind, cls.path, expression)
+            if self.key(binding) in self.skipped:
+                return
+            try:
+                self._bind(binding)
+            except Unsupported:
+                pass
+
+        implements = {
+            t for t in ("Eq", "Ord", "Hash", "Show") if self.catalog.implements(cls.path, t)
+        }
+        if cls.definition.generics:
+            return
+        if cls.kind == "object":
+            for f in cls.definition.cases[0].fields:
+                if not f.private and field_name(f.name) in (f.name, python_name(f.name)):
+                    add(f.name, [], Type("view", (f.type,)), f"{{0}}.{raw(f.name)}", "getter")
+                    add(f.name, [Param("value", f.type, "move")], UNIT,
+                        f"{{0}}.{raw(f.name)} = {{1}}", "setter")  # fmt: skip
+            other = [Param("other", ty)]
+            if "Eq" in implements:
+                add("__eq__", other, Type("bool"), "{0} == {1}")
+            if "Hash" in implements:
+                add("__hash__", [], Type("i64"), "std.Hash.hash({0}).to_i64()")
+        if cls.kind != "record" and "Ord" in implements:
+            for name, sign in (("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">=")):
+                add(f"__{name}__", [Param("other", ty)], Type("bool"), f"{{0}} {sign} {{1}}")
+        if "Show" in implements and cls.kind != "enum":
+            add("__str__", [], Type("str"), '"${{{0}}}"')
+            if cls.kind == "object":
+                add("__repr__", [], Type("str"), '"${{{0}}}"')
+
+    # Writing Blood code.
+
+    def qualify(self, text: str, namespace: str, values: dict[str, str] | None = None) -> str:
+        """An expression with full names, or with names replaced by `values`."""
+
+        def full(match: re.Match) -> str:
+            name = match[0]
+            first, dot, others = name.partition(".")
+            if re.match(r"\s*:", text[match.end() :]):
+                return name  # a field name in a struct literal
+            if values and first in values:
+                return f"{values[first]}{dot}{others}"
+            if (
+                name[0] == '"'
+                or name in ("true", "false")
+                or match.start()
+                and text[match.start() - 1] == "."
+            ):
+                return name
+            head, _, rest = name.partition(".")
+            found = self.catalog.find(name, namespace)
+            if found != name or not rest:
+                return found
+            owner = self.catalog.find(name.rpartition(".")[0], namespace)
+            return f"{owner}.{name.rpartition('.')[2]}"
+
+        return re.sub(r'"(?:\\.|[^"\\])*"|(?<![\w.])[A-Za-z_][\w.]*', full, text)
+
+    def lane(self, binding: Binding, k: int, arrays: int) -> Lane:
+        """Build the `Lane` for parameter `k`, given how many `Wanted` array slots precede it."""
+        params = binding.function.params
+        param, ty = params[k], plain(params[k].type)
+        i = binding.place(k)
+        name, given = f"a{i}", f"given[{i}]"
+        kind = self._param_kind(params, k)
+        moving = "move " if param.mode == "move" else ""
+        default = self.qualify(param.default, binding.namespace) if param.default else ""
+        lane = Lane(f"{moving}v{i}")
+
+        def choose(value: str, of: Type = ty) -> None:
+            """Binds the parameter to the argument, or to its default if it was left out."""
+            if default:
+                lane.passed.append(f"{given} != 0")
+                lane.params.append(f"{name}_given: bool")
+                value = f"if {name}_given {{ {value} }} else {{ {default} }}"
+            lane.before.append(f"let v{i}: {of} = {value}")
+
+        match kind:
+            case "str":
+                lane.wanted = _wanted(i, "TEXT", 0)
+                lane.passed, lane.params = _range(arrays), [f"{name}: [u8]"]
+                choose(f"std.text.from_utf8_lossy({name})")
+            case "slice":
+                self._slice_lane(lane, params, k, i, arrays, choose)
+            case "layout":
+                self._layout_lane(lane, params, k, i, arrays - 1)
+            case "view":
+                self._view_lane(lane, ty, i, arrays, choose)
+            case "object":
+                self._object_lane(lane, ty, param.mode, i)
+            case "closure":
+                lane.before = [f"if !take_callable(tf, {i}) {{ return 0 }}"]
+                lane.argument = self._closure(ty, i)
+            case "scalar" | "value":
+                self._value_lane(lane, ty, param.mode, i, default)
+            case "service":
+                self._service_lane(lane, service_of(ty), i)
+        return lane
+
+    def _slice_lane(self, lane: Lane, params, k: int, i: int, slot: int, choose) -> None:
+        param, ty, name = params[k], plain(params[k].type), f"a{i}"
+        blood_element = Type("u8") if ty.name == "std.bytes.Bytes" else plain(ty.args[0])
+        ndim = {"nd.Layout1": 1, "nd.Layout2": 2}.get(_layout_after(params, k), 1)
+        strided = k + 1 < len(params) and _is_layout(params, k + 1)
+        mut = param.mode == "mut"
+        lane.wanted = _wanted(i, _code(blood_element), ndim, mut, not strided)
+        lane.passed = _range(slot)
+        lane.params = [f"{'mut ' if mut else ''}{name}: [{blood_element}]"]
+        if mut:
+            lane.argument = f"mut {name}"
+        elif ty.name == "[]":
+            if param.default:
+                choose(name)
+            else:
+                lane.argument = name
+        elif ty.name == "std.bytes.Bytes":
+            choose(f"std.bytes.Bytes.from_vec({name}.to_vec())")
+        else:
+            choose(f"{name}.to_vec()")
+
+    def _layout_lane(self, lane: Lane, params, k: int, i: int, slot: int) -> None:
+        name = f"a{i}"
+        lane.passed, lane.params = _grid(name, slot)
+        fields = _layout_fields(plain(params[k].type).name, name)
+        lane.argument = fields
+
+    def _view_lane(self, lane: Lane, ty: Type, i: int, slot: int, choose) -> None:
+        name = f"a{i}"
+        ndim = VIEWS.get(ty.name, ARRAYS.get(ty.name))
+        lane.wanted = _wanted(i, _code(ty.args[0]), ndim or -1)
+        passed, params = _grid(name, slot)
+        lane.passed = [*_range(slot), *passed]
+        lane.params = [f"{name}: [{ty.args[0]}]", *params]
+        if ndim:
+            layout = _layout_fields(f"nd.Layout{ndim}", name)
+            view = f"nd.View{ndim}.strided({name}, {layout})"
+        else:
+            view = (
+                f"nd.ViewN.strided({name}, {name}_offset, {name}_shape.to_vec(), "
+                f"{name}_strides.to_vec())"
+            )
+        choose(view if ty.name in VIEWS else f"{view}.to_array()")
+
+    def _object_lane(self, lane: Lane, ty: Type, mode: str, i: int) -> None:
+        name = f"a{i}"
+        index = self.crossing.register(ty.name).index
+        how = {"": "READ", "mut": "CHANGE", "move": "CONSUME"}[mode]
+        lane.before = [
+            f"let {name}: u64 = 0",
+            f"let {name}_at: u64 = 0",
+            f"if !take_object(tf, {i}, {index}, {how}, mut {name}, mut {name}_at) {{ return 0 }}",
+        ]
+        if mode == "move":
+            lane.before.append(f"let v{i} = take<{ty}>({name}, {name}_at)")
+            lane.undo = f"put_back({name}, {name}_at, {{}})"
+        elif mode == "mut":
+            lane.within = f"with_mut({name}, {name}_at, {{ mut v{i}: {ty} => "
+            lane.argument = f"mut v{i}"
+            if self.crossing.keeps(ty):
+                scan = indent(self.crossing.scan(ty, f"v{i}"))
+                lane.after = [
+                    f"if Py.has_to_scan(tf, {i}) {{", *scan, f"    Py.end_scan(tf, {i})", "}",
+                ]  # fmt: skip
+        else:
+            lane.within = f"with_ref({name}, {name}_at, {{ v{i}: {ty} => "
+
+    def _service_lane(self, lane: Lane, path: str, i: int) -> None:
+        service = self.catalog.services[path]
+        methods = ", ".join(f'c"{python_name(f.name)}"' for f, _ in service.functions)
+        optional = "true" if service.default else "false"
+        lane.before = [f"if !take_stand_in(tf, {i}, {optional}, [{methods}]) {{ return 0 }}"]
+        layer = f"{self.services.layer(path)}(tf, {i}"
+        if service.default:
+            lane.provides = default_layers(self.catalog, path)[0]
+            lane.before.append(f"let a{i}_given = Py.arg(tf, {i}) != 0")
+            layer += f", a{i}_given"
+        lane.provides.append(f"{layer})")
+
+    def _value_lane(self, lane: Lane, ty: Type, mode: str, i: int, default: str) -> None:
+        crossing = self.crossing
+        owned = _owned(ty)
+        read = (
+            crossing.get_exact if mode == "mut" and crossing.kind(ty) == "array" else crossing.get
+        )
+        value = f"try {{ {read(owned, f'Py.arg(tf, {i})')} }} catch {{ Stop {{ .. }} => return 0 }}"
+        if default:
+            value = f"if Py.arg(tf, {i}) == 0 {{ {default} }} else {{ {value} }}"
+        lane.before = [f"let v{i}: {owned} = {value}"]
+        if mode == "mut":
+            if what := _TARGETS.get(crossing.kind(ty)):
+                lane.before.insert(
+                    0, f"if !take_target(tf, {i}, {blood_string(what)}) {{ return 0 }}"
+                )
+            lane.argument = f"mut v{i}"
+            given = f"Py.arg(tf, {i})"
+            put = f"ok = write_back({given}, {crossing.put(owned, f'v{i}')}) && ok"
+            lane.after = [f"if {given} != 0 {{ {put} }}" if default else put]
+
+    def _closure(self, ty: Type, i: int) -> str:
+        """A closure that calls argument `i` in Python."""
+        *takes, gives = ty.args
+        key = str(ty)
+        if key not in self._callbacks:
+            name = f"back_{len(self._callbacks)}"
+            self._callbacks[key] = name, self._callback(name, takes, gives, ty.fails)
+        name, _ = self._callbacks[key]
+        binders = ", ".join(
+            f"{'move ' if t.name == 'move' else ''}x{k}" for k, t in enumerate(takes)
+        )
+        passed = "".join(
+            f", {'move ' if t.name == 'move' else ''}x{k}" for k, t in enumerate(takes)
+        )
+        return f"{{ {binders} => {name}(tf, {i}{passed}){'?' if ty.fails else ''} }}"
+
+    def _callback(self, name: str, takes: list[Type], gives: Type, fails: bool) -> str:
+        crossing = self.crossing
+        params = "".join(
+            f", {'move ' if t.name == 'move' else ''}x{k}: {t.args[0] if t.name == 'move' else t}"
+            for k, t in enumerate(takes)
+        )
+        given = [Param("", t.args[0], "move") if t.name == "move" else Param("", t) for t in takes]
+        body = ["let tf = Py.callback(caller, i)", *self.services.answer(given)]
+        if gives == UNIT:
+            body += ["let ok = o.ok()", "(move o).drop()", "Py.end_callback(tf, ok)"]
+            body += ["if !ok { " + ("fail Stop {}" if fails else "never()") + " }"]
+        else:
+            read = crossing.get(gives, "some(o.at)?")
+            body += [
+                f"let r: Option<{gives}> = "
+                f"try {{ .Some({read}) }} catch {{ Stop {{ .. }} => .None }}",
+                "(move o).drop()",
+                "Py.end_callback(tf, r.is_some())",
+                "let .Some(value) = r else { "
+                + ("fail Stop {}" if fails else "return never()")
+                + " }",
+                "value",
+            ]
+        returns = "" if gives == UNIT else f" -> {gives}"
+        failing = " fails { Stop }" if fails else ""
+        head = (
+            f"priv fn {name}(caller: u64, i: u64{params}){returns} needs {{ {NEEDS} }}{failing} {{"
+        )
+        return "\n".join([head, *indent(body), "}"])
+
+    def lanes(self, binding: Binding) -> list[Lane]:
+        self.crossing.python = PYTHON in binding.function.needs
+        lanes: list[Lane] = []
+        for k in range(len(binding.function.params)):
+            lanes.append(self.lane(binding, k, sum(bool(lane.wanted) for lane in lanes)))
+        return lanes
+
+    def _wrapper(self, binding: Binding) -> str:
+        function, lanes = binding.function, self.lanes(binding)
+        within = any(lane.within for lane in lanes)
+        arguments = [lane.argument for lane in lanes if not lane.provides]
+        for i, argument in enumerate(arguments):
+            if within and argument.startswith("move "):
+                # A closure can't move a captured value, but it can take one out of an Option.
+                value = argument.removeprefix("move ")
+                ty = _owned(function.params[i].type)
+                lanes[i].before.append(f"let o{i}: Option<{ty}> = .Some(move {value})")
+                arguments[i] = f"move taken(mut o{i})"
+        if binding.expression:
+            call = binding.expression.format(*(a.removeprefix("mut ") for a in arguments))
+        else:
+            call = f"{binding.path}({', '.join(arguments)})"
+        after = [line for lane in lanes for line in lane.after]
+        if binding.kind == "getter" and binding.expression:
+            # The type is a `view` because the field is borrowed, but the field itself isn't a view.
+            result = self._result(binding, plain(function.returns), call)
+            body = ["Py.lock(tf)"]
+        else:
+            result = self._result(binding, function.returns, "r")
+            body = [
+                *self._contract(binding, arguments, lanes),
+                *self._call(binding, call),
+                "Py.lock(tf)",
+            ]
+        if after:
+            body += [
+                f"let out = {result}",
+                "let ok = true",
+                *after,
+                "finished((move out).give(), ok).give()",
+            ]
+        else:
+            body.append(f"{result}.give()")
+        for lane in reversed(lanes):
+            if lane.within:
+                body = [lane.within, *indent(body), "})"]
+        before = [line for lane in lanes for line in lane.before]
+        # A service's default layer comes with the default layers of the services that it needs.
+        # Shorter lists go first, so a Python object for one of those takes precedence.
+        provides = sorted((lane.provides for lane in lanes), key=len)
+        layers = [
+            *(["std.sys.Host"] if HOST_SERVICES & set(function.needs) else []),
+            *(["std.tasks.PoolTasks"] if TASKS in function.needs else []),
+            *([PYTHON] if PYTHON in function.needs else []),
+            *(need for need in function.needs if need in self.catalog.externs),
+            *(["Crew"] if any("Crew." in line for line in body) else []),
+            *(["Logged(tf)"] if LOG in function.needs else []),
+            *(layer for some in provides for layer in some),
+        ]
+        body = ["Py.start(tf)", *body]
+        if layers:
+            body = [f"provide {{ {', '.join(dict.fromkeys(layers))} }} {{", *indent(body), "}"]
+        params = ["tf: u64", *(p for lane in lanes for p in lane.params)]
+        return "\n".join([
+            f'@export("tf_call_{binding.index}")',
+            f"priv fn call_{binding.index}({', '.join(params)}) -> u64 {{",
+            f"    provide {{ {NEEDS} }} {{",
+            *indent([*before, *body], 2),
+            "    }",
+            "}",
+        ])  # fmt: skip
+
+    def _result(self, binding: Binding, ty: Type, value: str) -> str:
+        """Blood expression producing a `Ref` for the call's return value."""
+        if ty == UNIT:
+            return "Ref.none()"
+        if binding.kind == "init":
+            return self.crossing.init(ty, value)
+        owned = ty.name != "view"
+        return self.crossing.put(ty, value, owned, lender=self._lender(binding))
+
+    def _lender(self, binding: Binding) -> int:
+        """The argument whose memory a returned array can share, or -1 if the array must be copied.
+
+        Python can use the array after the call, so no function may change or consume the argument's
+        type."""
+        function = binding.function
+        kinds = [self._param_kind(function.params, k) for k in range(len(function.params))]
+        returned = self.crossing.kind(plain(function.returns))
+        lent = returned == "view" or returned == "array" and function.returns.name == "view"
+        if not lent or kinds.count("object") != 1 or not {*kinds} <= {"object", "scalar"}:
+            return -1
+        k = kinds.index("object")
+        path = plain(function.params[k].type).name
+        return binding.place(k) if path not in self._changing else -1
+
+    @cached_property
+    def _changing(self) -> set[str]:
+        """The types that a function takes as `mut` or `move`."""
+        return {
+            plain(p.type).name for b in self.bindings for p in b.function.params if p.mode
+        }  # fmt: skip
+
+    def _contract(
+        self,
+        binding: Binding,
+        arguments: list[str],
+        lanes: Sequence[Lane] = (),
+        result: str = " 0",
+    ) -> list[str]:
+        """Checks the function's `requires` before the call. The function checks it too, but it
+        traps, which loses the objects and leaks the memory of the call."""
+        function = binding.function
+        if not function.requires or self.key(binding) in self.simple:
+            return []
+        values = {
+            p.name: re.sub(r"^move taken\(mut (o\d+)\)$", r"held(\1)", a)
+            .removeprefix("mut ")
+            .removeprefix("move ")
+            for p, a in zip(function.params, arguments, strict=False)
+        }
+        rule = self.qualify(function.requires, binding.namespace, values)
+        undo = [lane.undo.format(a) for lane, a in zip(lanes, arguments, strict=False) if lane.undo]
+        broken = ["Crew.broken_contract(tf)", *undo, f"return{result}"]
+        return [f"if !({rule}) {{", *indent(broken), "}"]
+
+    def can_be_simple(self, key: str) -> bool:
+        """Whether adding this key to `simple` would change its binding."""
+        return key not in self.simple and any(
+            self.spreads(b) or b.function.requires
+            for b in self.bindings
+            if self.key(b) == key and not b.versions
+        )
+
+    def spreads(self, binding: Binding) -> bool:
+        """Whether the function broadcasts over arrays. It then runs on all cores, so the only
+        services that it can need are C functions marked `shareable`."""
+        function = binding.function
+        kinds = {self._number_or_object(p) for p in function.params}
+        return (
+            binding.kind in ("function", "method", "static", "class")
+            and not binding.name.startswith("__")
+            and not binding.expression
+            and all(self.catalog.externs.get(need) for need in function.needs)
+            and plain(function.returns).name in ELEMENTS
+            and "number" in kinds
+            and "" not in kinds
+            and self.key(binding) not in self.simple
+        )
+
+    def _number_or_object(self, param: Param) -> str:
+        if plain(param.type).name in ELEMENTS and param.mode != "mut":
+            return "number"
+        return "object" if self.crossing.kind(param.type) == "object" and not param.mode else ""
+
+    def _spread(self, binding: Binding) -> list[str]:
+        """The Blood code that broadcasts a function: `loop_N` handles a range of elements, and
+        `each_N` splits all of them between threads."""
+        function, index = binding.function, binding.index
+        element = plain(function.returns).name
+        takes, gives, read, gather = [], [], [], []
+        arguments, passed, withins = [], ["tf"], []
+        for k, param in enumerate(function.params):
+            i, ty = binding.place(k), plain(param.type)
+            if self._number_or_object(param) == "object":
+                takes += [f"a{i}: u64", f"a{i}_at: u64"]
+                withins.append(f"with_ref(a{i}, a{i}_at, {{ v{i}: {ty} => ")
+                gives.append(f"v{i}: {ty}")
+                arguments.append(f"v{i}")
+                passed.append(f"v{i}")
+                continue
+            params = [f"a{i}: [{ty}]", f"a{i}_at: u64", f"a{i}_steps: [i64]"]
+            zero = f"a{i}[0]"
+            fill = f"gather(a{i}, a{i}_at, a{i}_steps, index, n, mut x{i})"
+            if param.default:
+                params.append(f"a{i}_given: bool")
+                default = self.qualify(param.default, binding.namespace)
+                zero = f"if a{i}_given {{ {zero} }} else {{ {default} }}"
+                fill = f"if a{i}_given {{ {fill} }}"
+            takes += params
+            gives += params
+            passed += [p.partition(":")[0] for p in params]
+            read.append(f"let x{i}: Vec<{ty}> = Vec.filled(room, {zero})")
+            gather.append(fill)
+            arguments.append(f"x{i}[i]")
+        failing = f" fails {{ {', '.join(function.fails)} }}" if function.fails else ""
+        call = f"{binding.path}({', '.join(arguments)})"
+        check = self._contract(binding, arguments, result="")
+        services = [*(["Crew"] if check else []), *function.needs]
+        needs = f" needs {{ {', '.join(services)} }}" if services else ""
+        loop = [
+            f"priv fn loop_{index}(tf: u64, {', '.join(gives)}, shape: [u64], from: u64, "
+            f"mut out: [{element}]){needs}{failing} {{",
+            "    let room = std.num.min(out.len, BLOCK)",
+            *indent(read),
+            "    let index = index_of(from, shape)",
+            "    let done: u64 = 0",
+            "    while done < out.len {",
+            "        let n = stretch(index, shape, out.len - done)",
+            *indent(gather, 2),
+            "        for i in 0..n {",
+            *indent(check, 3),
+            f"            out[done + i] = {call}{'?' if function.fails else ''}",
+            "        }",
+            "        advance(mut index, shape, n)",
+            "        done += n",
+            "    }",
+            "}",
+        ]
+        given = f"{', '.join(passed)}, shape"
+        if function.fails:  # the exception must come from the first element that fails
+            whole = replace(binding, function=replace(function, returns=UNIT))
+            body = self._call(whole, f"loop_{index}({given}, 0, mut out)")
+        else:
+            rest = f"loop_{index}({given}, from + piece * grain, mut part)"
+            body = [
+                "let pace = Pace.new(tf)",
+                "while pace.step(tf, out.len) {",
+                f"    loop_{index}({given}, pace.done, mut out[pace.done..pace.done + pace.next])",
+                "}",
+                "let from = pace.done",
+                "let grain = pace.grain",
+                "if from < out.len {",
+                "    std.tasks.par_for_chunks_mut(mut out[from..], grain, "
+                f"{{ piece, mut part => {rest} }})",
+                "}",
+            ]
+        body.append("1")
+        for within in reversed(withins):
+            body = [within, *indent(body), "})"]
+        layers = [NEEDS, "Crew", *function.needs]
+        if not function.fails:
+            layers.insert(0, "std.tasks.PoolTasks")
+        each = [
+            f'@export("tf_each_{index}")',
+            f"priv fn each_{index}(tf: u64, {', '.join(takes)}, shape: [u64], mut out: [{element}])"
+            " -> u64 {",
+            f"    provide {{ {', '.join(layers)} }} {{",
+            "        Py.start(tf)",
+            *indent(body, 2),
+            "    }",
+            "}",
+        ]
+        return ["\n".join(loop), "\n".join(each)]
+
+    def _start_spread(self, binding: Binding) -> str:
+        """Generate the `spread_N` helper that broadcasts over arrays via `each_N`."""
+        function, index = binding.function, binding.index
+        objects, checks, passed, wanted = [], [], ["tf"], []
+        for k, param in enumerate(function.params):
+            i = binding.place(k)
+            if self._number_or_object(param) == "object":
+                cls = self.crossing.register(plain(param.type).name).index
+                objects += [f"let a{i}: u64 = 0", f"let a{i}_at: u64 = 0"]
+                checks.append(f" && use_object(tf, {i}, {cls}, mut a{i}, mut a{i}_at)")
+                passed += [f"a{i}", f"a{i}_at"]
+                continue
+            slot = len(wanted)
+            steps = f"spread[0].steps + {slot} * 8 * spread[0].width"
+            passed += [*_range(slot), f"arrays[{slot}].offset", steps, "spread[0].ndim"]
+            passed += [f"given[{i}] != 0"] if param.default else []
+            wanted.append(_wanted(i, _code(param.type), -1))
+        passed += ["spread[0].shape", "spread[0].ndim", "spread[0].into", "spread[0].count"]
+        code = _code(function.returns)
+        return "\n".join([
+            _constant(f"SPREAD_{index}", "Wanted", wanted),
+            f"priv fn spread_{index}(tf: u64, given: [u64]) -> u64 needs {{ {_ENTERS} }} {{",
+            f"    let arrays: [Array; {len(wanted)}] = [NO_ARRAY; {len(wanted)}]",
+            "    let spread: [Spread; 1] = [NO_SPREAD]",
+            *indent(objects),
+            f"    let ok = spread_out(tf, mut arrays, SPREAD_{index}, {code}, mut spread)"
+            f"{''.join(checks)}",
+            "    if ok && spread[0].count > 0 {",
+            f"        ok = Inner.each_{index}({', '.join(passed)}) != 0",
+            "        while Frame.spread_again(tf) {",
+            f"            ok = Inner.each_{index}({', '.join(passed)}) != 0",
+            "        }",
+            "        ok = left(tf, ok)",
+            "    }",
+            "    Slow.end_spread(mut arrays, mut spread, ok)",
+            "}",
+        ])  # fmt: skip
+
+    def _enter(self, binding: Binding) -> str:
+        """Generate `enter_N`, which matches Python arguments and dispatches the binding."""
+        function, index = binding.function, binding.index
+        head = (
+            f"priv fn enter_{index}(o: u64, args: [u64], keywords: u64) -> u64 "
+            f"needs {{ {_ENTERS} }} {{"
+        )
+        if binding.versions:
+            at, name = self._pick(binding)
+            elements = GENERIC_OVER[next(b for b in GENERIC_OVER if b in function.generics[0][1])]
+            codes = ", ".join(_code(Type(e)) for e in elements)
+            first, *others = binding.versions
+            arms = [f"{i} => enter_{v.index}(o, args, keywords)," for i, v in enumerate(others, 1)]
+            body = [
+                f"match picked(args, keywords, {at}, c{blood_string(name)}, [{codes}]) {{",
+                *indent([*arms, f"_ => enter_{first.index}(o, args, keywords),"]),
+                "}",
+            ]
+            return "\n".join([head, *indent(body), "}"])
+        lanes = self.lanes(binding)
+        shown = binding.python_params
+        count = len(shown) + binding.bound
+        wanted = [lane.wanted for lane in lanes if lane.wanted]
+        kinds = [self._param_kind(function.params, k) for k in range(len(function.params))]
+        loans = kinds.count("object")
+        passed = ", ".join(["tf", *(p for lane in lanes for p in lane.passed)])
+        run = f"out = result(tf, Inner.call_{index}({passed}))"
+        inside = [
+            *(["Frame.use_loans(tf, mut loans)"] if loans else []),
+            *(["Frame.use_python(tf)"] if PYTHON in function.needs else []),
+            f"if lend(tf, given, mut arrays, WANTED_{index}) {{ {run} }}" if wanted else run,
+        ]
+        spread = []
+        if self.spreads(binding):
+            numbers = sum(1 << i for i, p in shown if self._number_or_object(p) == "number")
+            spread = [
+                f"if out == 0 && !Py.has_entered(tf) && Slow.has_arrays(tf, {count}, {numbers}) {{",
+                f"    out = spread_{index}(tf, given)",
+                "}",
+            ]
+        size = max(count, 1)
+        body = [
+            "let call = NEW_CALL",
+            f"let given: [u64; {size}] = [0; {size}]",
+            *([f"let arrays: [Array; {len(wanted)}] = [NO_ARRAY; {len(wanted)}]"] * bool(wanted)),
+            *([f"let loans: [Loan; {loans}] = [NO_LOAN; {loans}]"] * bool(loans)),
+            f"let tf = open(mut call, {index}, mut given)",
+            "let out: u64 = 0",
+            f"if matched(tf, {index}, mut given, o, args, keywords) {{",
+            *indent(inside),
+            "}",
+            *spread,
+            "Frame.end(tf, out)",
+        ]
+        constants = [_constant(f"WANTED_{index}", "Wanted", wanted)] if wanted else []
+        return "\n".join([*constants, head, *indent(body), "}"])
+
+    def _entry(self, binding: Binding) -> str:
+        """Generate the `@c_fn` entry point registered directly with Python."""
+        kind, takes, gives = _ENTRIES.get(binding.kind, _ENTRIES[""])
+        enter = f"enter_{binding.index}"
+        body = {
+            "entry": f"{enter}(o, args, keywords)",
+            "getter": f"{enter}(o, [], 0)",
+            "setter": "if value == 0 { cannot_delete() } "
+            f"else {{ set_property({enter}(o, [value], 0)) }}",
+        }[kind]
+        return "\n".join([
+            f'@c_fn("tf_{kind}_{binding.index}", signal_safe: true)',
+            f"pub fn {kind}_{binding.index}({takes}) -> {gives} needs {{ {_ENTERS} }} {{",
+            f"    {body}",
+            "}",
+        ])  # fmt: skip
+
+    def _call(self, binding: Binding, call: str) -> list[str]:
+        """Blood statements that bind `r` to the result, or report the error and return."""
+        function = binding.function
+        arms = [arm for path in self._sealed_last(function.fails) for arm in self._arms(path)]
+        if any(plain(p.type).name == "->" and plain(p.type).fails for p in function.params):
+            arms.append("Stop { .. } => { return 0 }")
+        if not arms:
+            return [call if function.returns == UNIT else f"let r = {call}"]
+        start = "" if function.returns == UNIT else "let r = "
+        return [f"{start}try {{ {call}? }} catch {{", *indent(arms), "}"]
+
+    def _sealed_last(self, fails: tuple[str, ...]) -> list[str]:
+        return sorted(fails, key=self._is_sealed)
+
+    @cached_property
+    def error_cases(self) -> list[tuple[str, Case]]:
+        """All error variants that bindings can fail with, in `error_case` index order."""
+        paths = {p for b in self.bindings for p in b.function.fails if p != "python.Error"}
+        paths |= self.services.fails
+        return [(p, case) for p in sorted(paths) for case in self.catalog.known(p).cases]
+
+    def visible_fields(self, case: Case) -> list[Field]:
+        """The public fields that can cross to Python, which become attributes of the exception."""
+        out = []
+        self.crossing.python = False
+        for f in case.fields:
+            try:
+                self.crossing.check_out(f.type, borrowed=True)
+            except Unsupported:
+                continue
+            out += [] if f.private else [f]
+        return out
+
+    def _arms(self, path: str) -> Iterator[str]:
+        """Match arms that report each variant of an error type."""
+        if path == "python.Error":
+            yield "e => { Py.lock(tf); Py.reraise(tf, e.id()); return 0 }"
+            return
+        for case in self.catalog.known(path).cases:
+            index = self.error_cases.index((path, case))
+            if path == "std.sys.IoError":
+                kinds = " ".join(f".{kind} => {i}," for i, kind in enumerate(IO_KINDS))
+                yield "\n".join([
+                    f"{path} {{ kind, path }} => {{",
+                    f"    let known: i64 = match kind {{ {kinds} .Other {{ .. }} => -1 }}",
+                    "    let code: i32 = if kind is .Other { code } { code } else { 0 }",
+                    "    Py.lock(tf)",
+                    "    raise_os(known, code, path)",
+                    "    return 0",
+                    "}",
+                ])  # fmt: skip
+                continue
+            visible = self.visible_fields(case)
+            if self._is_sealed(path):
+                pattern, values = "e", [f"e.{raw(f.name)}" for f in visible]
+            else:
+                values = [f"v{k}" for k, f in enumerate(case.fields) if f in visible]
+                pattern = path + (f".{raw(case.name)}" if case.name else "")
+                if case.positional:
+                    names = [f"v{k}" if f in visible else "_" for k, f in enumerate(case.fields)]
+                    pattern += f"({', '.join(names)})"
+                elif case.fields or not case.name:
+                    names = [
+                        f"{raw(f.name)}: v{k}" for k, f in enumerate(case.fields) if f in visible
+                    ]
+                    rest = [] if len(visible) == len(case.fields) and visible else [".."]
+                    pattern += f" {{ {', '.join([*names, *rest])} }}"
+            adds = [
+                f"values.add({self.crossing.put(f.type, value)})"
+                for f, value in zip(visible, values, strict=True)
+            ]
+            yield "\n".join([
+                f"{pattern} => {{",
+                "    Py.lock(tf)",
+                f"    let values = Items.tuple({len(visible)})",
+                *indent(adds),
+                f"    raise_error(tf, {index}, (move values).done())",
+                "    return 0",
+                "}",
+            ])  # fmt: skip
+
+    def blood_source(self, namespace: str, prelude: str, epilogue: str) -> str:
+        """Generate the package-specific Blood source for the bridge (excluding `runtime/`)."""
+        wrappers = []
+        for b in self.bindings:
+            if not b.versions:
+                wrappers.append(self._wrapper(b))
+                wrappers += [*self._spread(b), self._start_spread(b)] if self.spreads(b) else []
+            wrappers.append(self._enter(b))
+            wrappers += [self._entry(b)] if b.index not in self.versions else []
+        body = ["match i {"]
+        for i, (ty, text) in enumerate(self.values):
+            body += [f"    {i} => {{", f"        let r: {_owned(ty)} = {text}"]
+            body += [f"        {self.crossing.put(ty, 'r')}.give()", "    }"]
+        body = [f"provide {{ {NEEDS} }} {{", *indent([*body, "    _ => 0", "}"]), "}"]
+        head = "pub fn values(tf: u64, i: u64) -> u64 {"
+        drops = ["\n".join(['@export("tf_values")', head, *indent(body), "}"])]
+        served = self.services.source(self.error_cases)
+        helpers = self.crossing.helpers()
+        drops += [
+            f'@export("tf_drop_{i}")\n'
+            f"pub fn drop_{i}(page: u64, at: u64) {{ drop_place<{ty}>(page, at) }}"
+            for i, ty in enumerate(self.crossing.rooms)
+        ]
+        code = [
+            *served,
+            *helpers,
+            *(source for _, source in self._callbacks.values()),
+            *wrappers,
+            *drops,
+        ]
+        text = "\n".join(code)
+        # The complex element types are in the `nd` package, which might not be a dependency.
+        elements = [e for e in ELEMENTS if not e.startswith("nd.") or f"_{ELEMENTS[e]}(" in text]
+        parts = [f"namespace {namespace}", _grid_service(elements)]
+        parts += [*self._tables(prelude, epilogue), *self._services(wrappers), *code]
+        return "\n\n".join("\n".join(line.rstrip() for line in p.split("\n")) for p in parts) + "\n"
+
+    def _tables(self, prelude: str, epilogue: str) -> list[str]:
+        """Generate the package metadata constants and lookup tables used by the runtime."""
+        namespaces = self.namespaces()
+        texts = [name.rpartition(".") for name in self.crossing.texts]
+        modules, constants = [], []
+        for namespace in namespaces:
+            above, _, _ = namespace.rpartition(".")
+            below = blood_string(namespace.removeprefix(self.package).removeprefix("."))
+            parent = namespaces.index(above) if above else -1
+            doc = blood_string(self.docs.get(namespace) or "")
+            modules.append(f"ModuleDef {{ name: {below}, parent: {parent}, doc: {doc} }}")
+        for constant in self.constants:
+            namespace, _, name = constant.path.rpartition(".")
+            cls = constant.owner.index if constant.owner else -1
+            module = -1 if constant.owner else namespaces.index(namespace)
+            place = f"module: {module}, cls: {cls}, name: {blood_string(name)}"
+            constants.append(f"ConstantDef {{ {place}, value: {constant.value} }}")
+        classes = [self._class_def(cls, case, namespaces) for cls, case in self.class_rows()]
+        skipped = {blood_string(k): blood_string(v) for k, v in self.skipped.items()}
+        sources = {
+            "PRELUDE": prelude,
+            "EPILOGUE": epilogue,
+            "CONVERTERS": (_HERE / "convert.py").read_text(encoding="utf-8"),
+            "FRAMER": (_HERE / "frame.py").read_text(encoding="utf-8"),
+        }
+        counts = {
+            "MODULES": len(modules),
+            "CLASSES": len(classes),
+            "CONSTANTS": len(constants),
+            "ROOMS": len(self.crossing.rooms),
+            "TEXTS": len(texts),
+            "IMPORT": len(self.bindings),
+            "VALUE": len(self.bindings) + 1,
+        }
+        names = {"NAME": self.module, "DOC": self.docs.get(self.package) or ""}
+        return [
+            *(f"priv const {k}: u32 = {v}" for k, v in counts.items()),
+            *(
+                f"priv const {k}: std.ffi.CStr = c{blood_string(v)}"
+                for k, v in {**names, **sources}.items()
+            ),
+            *self._functions(),
+            *self._members(namespaces),
+            _lookup("module_def(i: u32) -> ModuleDef", modules),
+            _lookup("class_def(i: u32) -> ClassDef", classes),
+            _lookup("constant_def(i: u32) -> ConstantDef", constants),
+            _lookup("error_case(i: u64) -> Case", self._cases()),
+            _lookup(
+                "text_class(i: u32) -> (std.ffi.CStr, std.ffi.CStr)",
+                (f'(c"{module}", c"{name}")' for module, _, name in texts),
+            ),
+            _lookup("skipped(i: str) -> str", skipped.values(), skipped, '""'),
+        ]
+
+    def _class_def(self, cls: Class, case: Case | None, namespaces: list[str]) -> str:
+        shape = case or (cls.definition.cases[0] if cls.kind == "record" else None)
+        fields = ", ".join(blood_string(field_name(f.name)) for f in shape.fields) if shape else ""
+        members = {b.name for b in self.members(cls.path)} if not case else set()
+        stays = cls.kind == "object"
+        parts = {
+            "kind": f".{'Variant' if case else cls.kind.capitalize()}",
+            "module": namespaces.index(cls.namespace),
+            "name": blood_string(f"{cls.name}.{case.name}" if case else cls.name),
+            "fields": f"[{fields}]",
+            "key": blood_string(self._shared_as(cls, case)),
+            "own": _bool(cls.path.startswith(f"{self.package}.")),
+            "hashable": _bool("__hash__" in members or "__eq__" not in members),
+            "doc": f"c{blood_string(cls.doc if stays else '')}",
+            "room": self.crossing.room(cls.path) if stays else -1,
+            "constructible": _bool("__init__" in members),
+            "keeps": _bool(stays and self.crossing.keeps(Type(cls.path))),
+        }
+        return f"ClassDef {{ {', '.join(f'{k}: {v}' for k, v in parts.items())} }}"
+
+    def _cases(self) -> Iterator[str]:
+        """Yield runtime `Case` descriptors for every error variant bindings can fail with."""
+        for path, case in self.error_cases:
+            shown = self.visible_fields(case) if path not in HOST_ERRORS else ()
+            names = ", ".join(blood_string(error_field(f.name, case)) for f in shown)
+            error = self.crossing.errors.get(path)
+            kind = f".Class({error.index})" if error else HOST_ERRORS[path]
+            yield f"Case {{ kind: {kind}, variant: {blood_string(case.name)}, fields: [{names}] }}"
+
+    def _functions(self) -> Iterator[str]:
+        """Generate the `FUNCTIONS` table (indexed by binding) and the flat `PARAMS` table."""
+        rows, params = [], []
+        for binding in self.bindings:
+            function, shown = binding.function, binding.python_params
+            names = ["self"] * binding.bound + [python_name(p.name) for _, p in shown]
+            # A trap message names a function by its package, then its full path.
+            where = f"requires_violation in {self.package}:{binding.namespace}.{function.name} at"
+            parts = {
+                "name": self._label(binding),
+                "flags": " | ".join(self._flags(binding)) or "0",
+                "first": len(params),
+                "count": len(names),
+                "method": _bool(binding.bound),
+                "optional": sum(1 << i for i, p in shown if p.default),
+                "contract": where if function.requires else "",
+                "rule": function.requires or "",
+                **self._shape(binding),
+            }
+            rows.append(_function(parts))
+            params += [f"c{blood_string(name)}" for name in names]
+        rows += [_function({"name": "import"}), _function({"name": "value", "flags": "HOLDS_GIL"})]
+        yield _constant("FUNCTIONS", "Function", rows)
+        yield _constant("PARAMS", "std.ffi.CStr", params or ['c""'])
+
+    def _members(self, namespaces: list[str]) -> Iterator[str]:
+        """Generate module and class member tables plus address lookups (`method_of`, `getter_of`,
+        `setter_of`, `drop_of`). Classes with `__next__` or `__exit__` automatically receive a
+        self-returning `__iter__` or `__enter__` unless they already define one."""
+        methods, properties, entries, getters, setters = [], [], [], [], []
+
+        def add(module: int, cls: int, name: str, entry: str, how: str, doc: str = "") -> None:
+            place = f"module: {module}, cls: {cls}, name: c{blood_string(name)}"
+            methods.append(f"MethodDef {{ {place}, how: {how}, doc: c{blood_string(doc)} }}")
+            entries.append(_address(entry))
+
+        def add_all(module: int, cls: int, bindings: list[Binding]) -> None:
+            for b in bindings:
+                how = f"ARGUMENTS{_METHODS.get(b.kind, '')}"
+                add(module, cls, python_name(b.name), f"entry_{b.index}", how, self._docstring(b))
+
+        add(0, -1, "__getattr__", "no_attribute", "ONE_ARGUMENT")
+        for i, namespace in enumerate(namespaces):
+            add_all(i, -1, self.exports(namespace))
+        for i, (cls, case) in enumerate(self.class_rows()):
+            members = [] if case or cls.kind == "error" else self.members(cls.path)
+            names = {b.name for b in members if b.kind not in ("getter", "setter")}
+            for cause, name in (("__next__", "__iter__"), ("__exit__", "__enter__")):
+                if cause in names and name not in names:
+                    add(-1, i, name, "itself", "NO_ARGUMENTS")
+            add_all(-1, i, [b for b in members if b.kind not in ("getter", "setter")])
+            sets = {b.name: b.index for b in members if b.kind == "setter"}
+            for b in members:
+                if b.kind == "getter":
+                    name, doc = blood_string(python_name(b.name)), blood_string(b.doc)
+                    properties.append(f"PropertyDef {{ cls: {i}, name: c{name}, doc: c{doc} }}")
+                    getters.append(_address(f"getter_{b.index}"))
+                    setters.append(_address(f"setter_{sets[b.name]}") if b.name in sets else "0")
+        drops = [_address(f"drop_{i}") for i in range(len(self.crossing.rooms))]
+        yield _constant("METHODS", "MethodDef", methods)
+        yield _constant("PROPERTIES", "PropertyDef", properties)
+        yield _lookup("method_of(i: u64) -> u64 needs { Entries }", entries)
+        yield _lookup("getter_of(i: u64) -> u64 needs { Entries }", getters)
+        yield _lookup("setter_of(i: u64) -> u64 needs { Entries }", setters)
+        yield _lookup("drop_of(i: u32) -> u64 needs { Entries }", drops)
+
+    def _services(self, wrappers: list[str]) -> Iterator[str]:
+        """Generate `extern service` declarations for the bridge's own symbols: `Entries` for the
+        C-ABI entry points registered with Python, and `Inner` for the `@export` functions they
+        call."""
+        types = {kind: _signature(takes, gives) for kind, takes, gives in _ENTRIES.values()}
+        entries = {
+            "itself": _signature("o: u64, ignored: u64", "u64"),
+            "value": _signature("ignored: u64, i: u64", "u64"),
+            "no_attribute": _signature("module: u64, name: u64", "u64"),
+            "exec": _signature("root: u64", "i32"),
+        }
+        entries |= {f"drop_{i}": "fn(u64, u64) -> ()" for i in range(len(self.crossing.rooms))}
+        inner = []
+        for text in wrappers:
+            if m := re.search(r"\bpub fn ((entry|getter|setter)_\d+)\(", text):
+                entries[m[1]] = types[m[2]]
+            elif m := re.search(r"\bpriv fn ((?:call|each)_\d+)\((.*)\) -> u64 {", text):
+                inner.append(f'{m[1]}({_flat(m[2])}) -> u64 = "tf_{m[1]}"')
+        lines = [
+            f'@c_symbol("tf_{name}") fn {name}() -> std.ffi.CFn<{ty}>'
+            for name, ty in entries.items()
+        ]
+        yield "\n".join(["extern service Entries {", *indent(lines), "}"])
+        yield "\n".join(["extern service Inner {", *(f"    fn {line}" for line in inner), "}"])
+
+    def _shape(self, binding: Binding) -> dict[str, int]:
+        """Return the `SHAPED` parameter-layout fields of `Function` (positional-only,
+        keyword-only, `*args`, and `**kwargs`)."""
+        look = binding.look
+        if look is None:
+            return {}
+        ahead = int(binding.kind == "init")
+        places = [binding.order[k] + ahead if k >= 0 else k for k in (look.rest, look.extra)]
+        names = ("positional", "named", "rest", "extra")
+        values = (look.positional + ahead, look.named + ahead, *places)
+        return dict(zip(names, values, strict=True))
+
+    def _label(self, binding: Binding) -> str:
+        """The function's name in error messages."""
+        if not binding.owner:
+            return binding.name
+        cls = self.crossing.classes[binding.owner].name
+        return cls if binding.kind == "init" else f"{cls}.{binding.name}"
+
+    def _flags(self, binding: Binding) -> Iterator[str]:
+        name, function = binding.name, binding.function
+        if binding.kind == "method":
+            if name in OPERATORS:
+                yield "OPERATOR"
+            if name == "__next__" and function.returns.name == "Option":
+                yield "NEXT"
+            if name == "__exit__" and len(function.params) == 1:
+                yield "NO_ARGS"
+            if name in ("__getitem__", "__setitem__", "__delitem__") and len(function.params) > 1:
+                key = plain(function.params[1].type)
+                kinds = [key]
+                if self.crossing.kind(key) == "either":
+                    kinds = [f.type for case in self.crossing.cases(key) for f in case.fields]
+                by_index = any(plain(ty).name in INTS for ty in kinds)
+                yield "BY_INDEX" if by_index else "BY_KEY"
+            if name in ("__getattr__", "__delattr__"):
+                yield "BY_NAME"
+        if binding.kind == "class":
+            yield "OF_CLASS"
+        if binding.look:
+            yield "SHAPED"
+        if PYTHON in function.needs:
+            yield "HOLDS_GIL"
+        if any(need in self.catalog.externs for need in function.needs):
+            yield "CALLS_C"
+
+    def _docstring(self, binding: Binding) -> str:
+        shown = binding.arrange(
+            [
+                python_name(p.name) + (f"={self._python_default(binding, p)}" if p.default else "")
+                for _, p in binding.python_params
+            ],
+            "$self",
+        )
+        signature = f"{binding.name}({', '.join(shown)})\n--\n\n"
+        return signature + "\n\n".join(filter(None, [binding.doc, binding.function.text]))
+
+    def _python_default(self, binding: Binding, param: Param) -> str:
+        """A default value in Python syntax, or `...`."""
+        return literal(param.default) or "..."
+
+    def aliases(self) -> list[tuple[str, Look]]:
+        """The enums that cross as a union of Python types."""
+        own = [path for path in self.catalog.items if path.startswith(f"{self.package}.")]
+        looks = [(path, self.catalog.look(path)) for path in own]
+        return [(path, look) for path, look in looks if look and look.kind == "type"]
+
+    def protocols(self) -> list[str]:
+        """The traits and services that become a `Protocol` in Python."""
+        return [*self.traits, *self.services.used]
+
+    def home(self, path: str) -> str:
+        """The namespace of an item, or the root namespace if it's from another package."""
+        namespace = path.rpartition(".")[0]
+        return namespace if namespace.split(".")[0] == self.package else self.package
+
+    def namespaces(self) -> list[str]:
+        """The namespaces of the Python modules, parents first, starting with the package's own."""
+        used = {b.namespace for b in self.bindings if not b.owner}
+        used |= {c.path.rpartition(".")[0] for c in self.constants if not c.owner}
+        used |= {
+            c.namespace for c in (*self.crossing.classes.values(), *self.crossing.errors.values())
+        }
+        used |= {self.home(path) for path in self.protocols()}
+        parts = {".".join(n.split(".")[:i]) for n in used for i in range(1, n.count(".") + 2)}
+        return sorted(parts | {self.package})
+
+    @property
+    def versions(self) -> set[int]:
+        """The indexes of the versions of generic functions, which aren't visible in Python."""
+        return {v.index for b in self.bindings for v in b.versions}
+
+    def exports(self, namespace: str) -> list[Binding]:
+        """The functions of one module, without the versions of generic ones."""
+        hidden = self.versions
+        return [
+            b for b in self.bindings
+            if b.namespace == namespace and not b.owner and b.index not in hidden
+        ]  # fmt: skip
+
+    def members(self, path: str) -> list[Binding]:
+        """The bindings of one class."""
+        hidden = self.versions
+        return [b for b in self.bindings if b.owner == path and b.index not in hidden]
+
+    def class_rows(self) -> list[tuple[Class, Case | None]]:
+        """All classes in index order, with each union followed by a row per variant."""
+        rows = []
+        everything = [*self.crossing.classes.values(), *self.crossing.errors.values()]
+        for cls in sorted(everything, key=lambda c: c.index):
+            rows.append((cls, None))
+            if cls.kind == "union":
+                rows += [(cls, case) for case in cls.definition.cases]
+        return rows
+
+    def _shared_as(self, cls: Class, case: Case | None) -> str:
+        """The key that extensions use to share this class with each other. Objects that stay in
+        Blood can't be shared, since other extensions can't read them."""
+        if cls.kind == "object":
+            return ""
+        definition = cls.definition
+        shape = repr(
+            (cls.kind, definition.cases, definition.generics, definition.derives, cls.look)
+        )
+        digest = hashlib.sha256(shape.encode()).hexdigest()[:16]
+        return f"{cls.path}{f'.{case.name}' if case else ''} {digest}"
+
+
+def _constant(name: str, of: str, values: list[str]) -> str:
+    """Emit a `priv const` array table in Blood."""
+    rows = [f"    {value}," for value in values]
+    return "\n".join([f"priv const {name}: [{of}; {len(values)}] = [", *rows, "]"])
+
+
+def _lookup(
+    head: str, values: Iterable[str], keys: Iterable[object] | None = None, other: str = "never()"
+) -> str:
+    """Emit a `priv fn` lookup matching `i` against `keys` (or sequential indexes by default)."""
+    rows = enumerate(values) if keys is None else zip(keys, values, strict=True)
+    arms = [f"        {key} => {value}," for key, value in rows]
+    return "\n".join([f"priv fn {head} {{", "    match i {", *arms,
+                      f"        _ => {other},", "    }", "}"])  # fmt: skip
+
+
+def _bool(value: bool) -> str:
+    return "true" if value else "false"
+
+
+_METHODS = {"static": " | STATIC", "class": " | OF_ITS_CLASS"}
+_ENTERS = "Py, Frame, Slow, Inner"
+"""Services needed by the entry-point functions Python calls."""
+_ENTRIES = {
+    "": ("entry", "o: u64, args: [u64], keywords: u64", "u64"),
+    "getter": ("getter", "o: u64, closure: u64", "u64"),
+    "setter": ("setter", "o: u64, value: u64, closure: u64", "i32"),
+}
+"""Entry-point metadata by binding kind: `(prefix, params, return_type)`."""
+
+
+def _signature(takes: str, gives: str) -> str:
+    """Format a Blood `fn(...) -> ...` signature from parameter declarations and a return type."""
+    return f"fn({', '.join(p.partition(': ')[2] for p in takes.split(', '))}) -> {gives}"
+
+
+def _flat(params: str) -> str:
+    """Expand slice parameters into raw `(ptr, len)` `u64` pairs for `@export` callers."""
+    out = []
+    for param in params.split(", "):
+        name, _, ty = param.removeprefix("mut ").partition(": ")
+        out += [f"{name}: u64", f"{name}_len: u64"] if ty.startswith("[") else [param]
+    return ", ".join(out)
+
+
+def _address(name: str) -> str:
+    return f"Entries.{name}().raw()"
+
+
+def _function(parts: Mapping[str, object]) -> str:
+    """Format a `Function` struct literal, overriding defaults with `parts`."""
+    fields = {
+        "name": "", "flags": 0, "first": 0, "count": 0, "method": "false", "optional": 0,
+        "contract": "", "rule": "", "positional": 0, "named": 0, "rest": -1, "extra": -1, **parts,
+    }  # fmt: skip
+    fields |= {k: f"c{blood_string(str(fields[k]))}" for k in ("name", "contract", "rule")}
+    return f"Function {{ {', '.join(f'{k}: {v}' for k, v in fields.items())} }}"
+
+
+def _code(element: Type) -> str:
+    """Runtime element-type index for `element`."""
+    return str([*ELEMENTS].index(plain(element).name))
+
+
+def _wanted(arg: int, code: str, ndim: int, writable: bool = False, dense: bool = False) -> str:
+    return (
+        f"Wanted {{ arg: {arg}, code: {code}, ndim: {ndim}, writable: {_bool(writable)}, "
+        f"dense: {_bool(dense)} }}"
+    )
+
+
+def _grid_service(elements: list[str]) -> str:
+    """Generate the `Grid` extern service binding typed wrappers to the runtime's array exports."""
+    ops = []
+    for ty in elements:
+        name = ELEMENTS[ty]
+        ops += [
+            f"put_{name}(tf: u64, lender: i64, code: u32, xs: [{ty}], offset: u64, shape: [u64], "
+            'strides: [i64]) -> u64 = "tf_put_grid"',
+            f'address_{name}(xs: [{ty}]) -> u64 = "tf_address"',
+            f'copy_{name}(from: u64, mut into: [{ty}]) -> bool = "tf_copy_array"',
+        ]
+    # A layer for a `shareable` service must be usable from any thread.
+    return "\n".join(["shareable extern service Grid {", *(f"    fn {op}" for op in ops), "}"])
+
+
+def _makes(look: Look | None) -> bool:
+    """Whether `new` is the constructor, and not renamed by an `@python` line."""
+    return look is None or look.name in ("new", "__init__")
+
+
+def _is_layout(params: tuple[Param, ...], i: int) -> bool:
+    """Whether this parameter is the layout of the slice before it."""
+    return (
+        i > 0
+        and plain(params[i].type).name in ("nd.Layout1", "nd.Layout2")
+        and plain(params[i - 1].type).name == "[]"
+        and element_of(plain(params[i - 1].type)) is not None
+    )
+
+
+def _layout_after(params: tuple[Param, ...], i: int) -> str:
+    return (
+        plain(params[i + 1].type).name if i + 1 < len(params) and _is_layout(params, i + 1) else ""
+    )
+
+
+def _range(slot: int) -> list[str]:
+    """Address and length expressions for an array slot's elements."""
+    return [f"arrays[{slot}].data", f"arrays[{slot}].length"]
+
+
+def _grid(name: str, slot: int) -> tuple[list[str], list[str]]:
+    """Call arguments and `@export` parameters for an array slot's offset, shape, and strides."""
+    at = f"arrays[{slot}]"
+    dims = f"{at}.ndim"
+    passed = [f"{at}.offset", f"{at}.shape", dims, f"{at}.strides", dims]
+    return passed, [f"{name}_offset: u64", f"{name}_shape: [u64]", f"{name}_strides: [i64]"]
+
+
+def _layout_fields(layout: str, name: str) -> str:
+    if layout == "nd.Layout1":
+        return (
+            f"{layout} {{ offset: {name}_offset, len: {name}_shape[0], stride: {name}_strides[0] }}"
+        )
+    return (
+        f"{layout} {{ offset: {name}_offset, rows: {name}_shape[0], cols: {name}_shape[1], "
+        f"row_stride: {name}_strides[0], col_stride: {name}_strides[1] }}"
+    )
+
+
+def _owned(ty: Type) -> Type:
+    """The owned type that can be borrowed as a `ty`."""
+    ty = plain(ty)
+    return replace(ty, name="Vec") if ty.name == "[]" else ty
+
+
+def raw_path(name: str) -> str:
+    return ".".join(map(raw, name.split(".")))
+
+
+def literal(default: str) -> str:
+    """A Blood literal in Python syntax, or an empty string for any other expression."""
+    fixed = {"true": "True", "false": "False", ".None": "None", "[]": "[]"}
+    if default in fixed:
+        return fixed[default]
+    if m := re.fullmatch(r"(-?)\s*(\d[\d_]*(?:\.\d+)?(?:[eE][-+]?\d+)?)(?:[iuf]\d+)?", default):
+        return m[1] + m[2]
+    if re.fullmatch(r'"[^"\\$]*"', default):
+        return default
+    return ""
+
+
+_HERE = Path(__file__).parent

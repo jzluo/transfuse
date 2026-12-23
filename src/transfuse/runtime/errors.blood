@@ -1,0 +1,242 @@
+// Translating between Blood errors/traps and Python exceptions (in both directions).
+namespace transfuse_bridge
+
+/// Mapping metadata for one Blood error variant.
+struct Case { kind: CaseKind, variant: str, fields: Vec<str> }
+
+@derive(Copy)
+enum CaseKind {
+    /// Extension-defined exception class, by class-table index.
+    Class(u32)
+    Os
+    Malformed
+    NotFound
+    Overflow
+}
+
+fn CaseKind.type_of(kind: CaseKind) -> u64 needs { Py } {
+    match kind {
+        .Class(cls) => Py.class(cls),
+        .Os => Py.known(OS_ERROR),
+        .Malformed => Py.known(VALUE_ERROR),
+        .NotFound => Py.known(LOOKUP_ERROR),
+        .Overflow => Py.known(OVERFLOW_ERROR),
+    }
+}
+
+/// Sets `raised` as the active Python exception and drops it.
+fn throw(move raised: Ref) needs { Py } {
+    if raised.ok() { Py.raise(Py.type_of(raised.at), raised.at) }
+    (move raised).drop()
+}
+
+/// Raises the Python exception for error case `i`, given its field values tuple.
+fn raise_error(tf: u64, i: u64, move values: Ref) needs { Py } {
+    let case = error_case(i)
+    if values.ok() {
+        match case.kind {
+            .Class(cls) => throw(case.made(cls, values.at)),
+            .Malformed => raise(VALUE_ERROR, "malformed input at byte ${shown(values.item(0))}"),
+            .NotFound => raise_not_found(tf),
+            .Overflow => raise(OVERFLOW_ERROR, "the result doesn't fit in its type"),
+            .Os => {}, // raise_os does this
+        }
+    }
+    (move values).drop()
+}
+
+/// Instantiates exception class `cls` and attaches variant and field attributes.
+fn Case.made(case: Case, cls: u32, values: u64) -> Ref needs { Py } {
+    let made = call1(Py.class(cls), case.message(values))
+    let ok = made.ok()
+    if ok && !case.variant.is_empty() { ok = set_attribute(made.at, "variant", put_str(case.variant)) }
+    for i in 0..case.fields.len() {
+        ok = ok && set_attribute(made.at, case.fields[i], Ref.to(Py.tuple_at(values, i.to_i64())))
+    }
+    finished((move made).give(), ok)
+}
+
+fn set_attribute(o: u64, name: str, move value: Ref) -> bool needs { Py } {
+    let key = put_str(name)
+    let ok = key.ok() && value.ok() && Py.set(o, key.at, value.at) == 0
+    (move key).drop()
+    (move value).drop()
+    ok
+}
+
+/// Formats the exception message: uses a `str` field named `message`, or lists all fields.
+fn Case.message(case: Case, values: u64) -> Ref needs { Py } {
+    let parts: Vec<str> = []
+    for i in 0..case.fields.len() {
+        let value = Py.tuple_at(values, i.to_i64())
+        if case.fields[i] == "message" && is_kind(value, IS_STR) { return Ref.to(value) }
+        parts.push("${case.fields[i]}=${quoted(value)}")
+    }
+    let fields = std.text.join(parts, ", ")
+    if case.variant.is_empty() { return put_str(fields) }
+    put_str(if parts.is_empty() { case.variant } else { "${case.variant}(${fields})" })
+}
+
+/// Raises KeyError, IndexError, AttributeError, or LookupError for `std.NotFound` according to
+/// the method's flags.
+fn raise_not_found(tf: u64) needs { Py } {
+    let flags = Py.flags(tf)
+    if flags & BY_KEY != 0 {
+        let args = tuple1(Ref.to(Py.arg(tf, 1))) // wrap so tuple keys aren't unpacked
+        if args.ok() { Py.raise(Py.known(KEY_ERROR), args.at) }
+        (move args).drop()
+    } else if flags & BY_INDEX != 0 {
+        raise(INDEX_ERROR, "index ${shown(Py.arg(tf, 1))} is out of range")
+    } else if flags & BY_NAME != 0 {
+        raise(ATTRIBUTE_ERROR, "'${type_name(Py.arg(tf, 0))}' object has no attribute '${shown(Py.arg(tf, 1))}'")
+    } else {
+        raise(LOOKUP_ERROR, "not found")
+    }
+}
+
+/// Raises OSError from a `std.sys.IoKind` index (`kind >= 0`) or raw errno (`kind < 0`).
+fn raise_os(kind: i64, code: i32, path: str) needs { Py } {
+    let number = if kind >= 0 { Py.errno(kind) } else { code }
+    let why = try { Py.error_text(number).to_str()? } catch { std.Malformed { .. } => "?" }
+    throw(call(Py.known(OS_ERROR), tuple3(put_int(number.to_i64()), put_str(why), put_str(path))))
+}
+
+// Callbacks.
+
+/// Matches the active callback exception against `cases`, returning `(index, kept_exc)` on a hit.
+/// Returns `(-1, 0)` with the exception still set if none match.
+fn raised_as(tf: u64, cases: [u64]) -> (i64, u64) needs { Py } {
+    let raised = Ref { at: Py.fetch_object() }
+    for k in 0..cases.len {
+        let case = error_case(cases[k])
+        if raised.ok() && is_a(raised.at, case.kind.type_of()) && case.is_variant(raised.at) {
+            let at = Py.keep(tf, (move raised).give())
+            return (if at == 0 { -1 } else { k.to_i64() }, at)
+        }
+    }
+    throw(move raised)
+    (-1, 0)
+}
+
+fn Case.is_variant(case: Case, raised: u64) -> bool needs { Py } {
+    if case.variant.is_empty() { return true }
+    let variant = Ref { at: Py.get_named(raised, c"variant") }
+    let same = variant.ok() && is_kind(variant.at, IS_STR) && text_of(variant.at) == case.variant
+    (move variant).drop()
+    Py.clear()
+    same
+}
+
+/// Extracts the fields for error case `i` from exception `raised` as a tuple.
+fn raised_fields(i: u64, raised: u64) -> Ref needs { Py } {
+    let case = error_case(i)
+    let out = Items.tuple(case.fields.len())
+    for name in case.fields {
+        let name = put_str(name)
+        out.add(Ref { at: if name.ok() { Py.get(raised, name.at) } else { 0 } })
+        (move name).drop()
+    }
+    (move out).done()
+}
+
+/// Extracts `(io_kind_index, errno, filename)` from an OSError (`KINDS_OF_IO` if unmapped).
+fn raised_os(tf: u64, raised: u64) -> (i64, i32, str) needs { Py } fails { Stop } {
+    let code = Ref { at: Py.get_named(raised, c"errno") }.some()?
+    defer (move code).drop()
+    let number = if is_kind(code.at, IS_INT) { get_i32(tf, code.at)? } else { Py.errno(EIO) }
+    let path = Ref { at: Py.get_named(raised, c"filename") }.some()?
+    let text = if path.at == Py.known(NONE) { "" } else { shown(path.at) }
+    (move path).drop()
+    let kind: i64 = 0
+    while kind < KINDS_OF_IO && Py.errno(kind) != number { kind += 1 }
+    (kind, number, text)
+}
+
+// Number of IoKind entries in Py.errno, and the index of EIO.
+const KINDS_OF_IO: i64 = 11
+const EIO: i64 = 9
+
+// Traps: runtime failures caught by Blood (such as bounds checks and failed contracts).
+
+/// Parsed fields of a trap message like "bounds_check in shapes:shapes.Bag.at at
+/// shapes/shapes.blood:12: index 3 out of bounds for len 2".
+struct Trap { kind: str, function: str, file: str, line: i64, details: str }
+
+fn part(s: str, from: u64, to: u64) -> str { if s.get_view(from, to) is .Some(found) { "${found}" } else { "" } }
+
+fn Trap.parse(text: str) -> Trap {
+    let trap = Trap { kind: "", function: "", file: "", line: 0, details: "" }
+    let place = try { text.find(" in ")? } catch { std.NotFound { .. } => return trap }
+    trap.kind = part(text, 0, place)
+    let at = try { text.find_from(" at ", place)? } catch { std.NotFound { .. } => return trap }
+    let colon = try { text.find_from(":", at)? } catch { std.NotFound { .. } => return trap }
+    let end = colon + 1
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' {
+        trap.line = trap.line * 10 + (text.byte(end) - '0').to_i64()
+        end += 1
+    }
+    trap.file = part(text, at + 4, colon)
+    let package = try { text.find_from(":", place)? } catch { std.NotFound { .. } => return trap }
+    if package < at { trap.function = part(text, package + 1, at) }
+    if text.matches_at(end, ": ") { trap.details = part(text, end + 2, text.len()) }
+    trap
+}
+
+/// Converts a Blood trap message from `function` into a Python exception.
+@export("tf_raise_trap")
+pub fn raise_trap(message: [u8], function: u32) {
+    provide { Py } {
+        let f = FUNCTIONS[function.to_u64()]
+        let text = std.text.from_utf8_lossy(message)
+        if text.starts_with("trap: ") { text = part(text, 6, text.len()) }
+        let contract = plain_text(f.contract)
+        if !contract.is_empty() && text.starts_with(contract) {
+            raise(VALUE_ERROR, "${plain_text(f.name)}() requires ${plain_text(f.rule)}")
+            return
+        }
+        let trap = Trap.parse(text)
+        let (kind, meaning) = match trap.kind {
+            "bounds_check" => (INDEX_ERROR, "index out of bounds"),
+            "integer_overflow" => (OVERFLOW_ERROR, "integer overflow"),
+            "division_by_zero" => (ZERO_DIVISION_ERROR, "division by zero"),
+            "assertion_failed" => (ASSERTION_ERROR, "assertion failed"),
+            "requires_violation" => (RUNTIME_ERROR, "a call violated a requires precondition"),
+            "ensures_violation" => (RUNTIME_ERROR, "the function violated its ensures postcondition"),
+            "arena_out_of_memory" => (MEMORY_ERROR, "out of memory"),
+            _ => (RUNTIME_ERROR, ""),
+        }
+        if meaning.is_empty() || trap.line == 0 {
+            raise(kind, if text.contains("<std.rt>") { "a parallel task trapped" } else { text })
+            return
+        }
+        let error = call1(Py.known(kind), put_str(if trap.details.is_empty() { meaning } else { trap.details }))
+        if error.ok() && !trap.function.is_empty() && !trap.file.starts_with("transfuse_bridge/") { raise_from(trap, error.at) }
+        if error.ok() && Py.matches(Py.known(kind)) == 0 { Py.raise(Py.known(kind), error.at) }
+        (move error).drop()
+    }
+}
+
+/// Raises `error` using a synthetic frame pointing at the Blood source line that trapped.
+fn raise_from(trap: Trap, error: u64) needs { Py } {
+    let globals = run_code(FRAMER, Ref { at: Py.new_dict() })
+    let framer = if globals.ok() { Py.dict_get(globals.at, c"frame") } else { 0 }
+    let frame = call(framer, tuple3(put_str(source_path(trap.file)), put_int(trap.line), put_str(trap.function)))
+    if frame.ok() && Py.dict_put_named(globals.at, c"error", error) == 0 {
+        let never = Ref { at: Py.evaluate(frame.at, globals.at, globals.at) }
+        (move never).drop()
+    }
+    (move frame).drop()
+    (move globals).drop()
+}
+
+/// Maps a staged Blood path back to its real source path via `__blood_source__`.
+fn source_path(file: str) -> str needs { Py } {
+    let items = Ref { at: Py.dict_items(Py.slot(SLOT_PLACES)) }
+    defer (move items).drop()
+    for i in 0..if items.ok() { Py.list_len(items.at) } else { 0 } {
+        let pair = Py.list_at(items.at, i)
+        let start = text_of(Py.tuple_at(pair, 0))
+        if file.starts_with(start) { return "${text_of(Py.tuple_at(pair, 1))}${part(file, start.len(), file.len())}" }
+    }
+    file.clone()
+}

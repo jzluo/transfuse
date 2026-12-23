@@ -1,0 +1,51 @@
+/// Types that cross as text to a Python class.
+namespace exactly
+
+pub fn ratios(a: exact.Fraction, b: exact.Fraction) -> Vec<exact.Fraction> {
+    [a.add(b), a.sub(b), a.mul(b), a.div(b), a.neg(), a.abs()]
+}
+pub fn floor(x: exact.Fraction) -> std.bigint.BigInt { x.floor() }
+pub fn largest(xs: Vec<exact.Fraction>) -> Option<exact.Fraction> {
+    let best: Option<exact.Fraction> = .None
+    for x in xs {
+        let more = if best is .Some(b) { x > b } else { true }
+        if more { best = .Some(x.clone()) }
+    }
+    best
+}
+
+pub fn decimals(a: exact.Decimal, b: exact.Decimal) -> Vec<exact.Decimal> { [a.add(b), a.sub(b), a.mul(b), a.neg(), a.abs()] }
+pub fn quotient(a: exact.Decimal, b: exact.Decimal, places: i64) -> exact.Decimal requires !b.is_zero() { a.div(b, places) }
+pub fn rounded(x: exact.Decimal, places: i64) -> exact.Decimal { x.round(places) }
+pub fn compare(a: exact.Decimal, b: exact.Decimal) -> i64 { if a < b { -1 } else if a == b { 0 } else { 1 } }
+pub fn totals(sales: Vec<(str, exact.Decimal)>) -> Map<str, exact.Decimal> {
+    let out: Map<str, exact.Decimal> = Map.new()
+    for sale in sales {
+        let sum = out.get(sale.0) ?? exact.Decimal.from_i64(0)
+        out.insert(sale.0.clone(), sum.add(sale.1))
+    }
+    out
+}
+
+/// A number of eighths, as a Python fraction.
+/// @python text fractions.Fraction
+@derive(Copy)
+pub struct Eighths { priv n: i64 }
+
+pub fn Eighths.parse(text: str) -> Eighths fails { std.Malformed, std.Overflow } {
+    let parts = std.text.split(text, "/")
+    let den = if parts.len() == 2 { std.text.parse_i64(parts[1])? } else { 1 }
+    if 8 % den != 0 { fail std.Malformed { at: 0 } }
+    Eighths { n: std.text.parse_i64(parts[0])? * (8 / den) }
+}
+impl std.Show for Eighths {
+    fn show(x: Eighths, mut s: str) { s.push("${x.n}/8") }
+}
+
+pub fn half(x: Eighths) -> Eighths { Eighths { n: x.n / 2 } }
+
+/// @python type Exact = int | decimal.Decimal | fractions.Fraction
+pub enum Exact { Whole(i64), Decimal(exact.Decimal), Fraction(exact.Fraction) }
+pub fn which(x: Exact) -> (str, Exact) {
+    (match x { .Whole(_) => "int", .Decimal(_) => "decimal", .Fraction(_) => "fraction" }, x.clone())
+}

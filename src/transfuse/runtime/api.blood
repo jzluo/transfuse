@@ -1,0 +1,564 @@
+// Runtime compiled into every extension alongside the generated bridge.
+//
+// calls.blood enters and exits each Python call, while the other files convert arguments, invoke
+// callbacks, and build results. runtime.c manages per-call state and GC integration. Throughout
+// the runtime, `o` is a `PyObject*` cast to u64 and `tf` is the address of the active `tf_call`.
+namespace transfuse_bridge
+
+/// Python's C API plus helpers from runtime.c. Pointers are passed as u64, with 0 for NULL.
+shareable extern service Py {
+    fn incref(o: u64) = "Py_IncRef"
+    fn decref(o: u64) = "Py_DecRef"
+    fn type_of(o: u64) -> u64 = "tf_type_of"
+    fn flags_of(o: u64) -> u64 = "tf_flags_of"
+    fn is_subtype(kind: u64, of: u64) -> i32 = "PyType_IsSubtype"
+    fn is_instance(o: u64, kind: u64) -> i32 = "PyObject_IsInstance"
+    fn type_name(kind: u64) -> u64 = "PyType_GetName"
+    fn type_slot(kind: u64, slot: i32) -> u64 = "PyType_GetSlot"
+    fn new_instance(kind: u64, items: i64) -> u64 = "PyType_GenericAlloc"
+
+    fn known(which: u32) -> u64 = "tf_known"
+    fn slot(which: u32) -> u64 = "tf_slot"
+    fn settle(which: u32, o: u64) -> u64 = "tf_settle"
+    fn import(name: std.ffi.CStr) -> u64 = "PyImport_ImportModule"
+    fn builtins() -> u64 = "PyEval_GetBuiltins"
+    fn modules() -> u64 = "PyImport_GetModuleDict"
+    fn new_module(name: u64) -> u64 = "PyModule_NewObject"
+    fn module_name(o: u64) -> u64 = "PyModule_GetNameObject"
+    fn interpreter() -> u64 = "PyInterpreterState_Get"
+    fn interpreter_dict(o: u64) -> u64 = "PyInterpreterState_GetDict"
+    fn compile(source: std.ffi.CStr, file: std.ffi.CStr, start: i32) -> u64 = "Py_CompileString"
+    fn evaluate(code: u64, globals: u64, locals: u64) -> u64 = "PyEval_EvalCode"
+
+    fn occurred() -> u64 = "PyErr_Occurred"
+    fn matches(kind: u64) -> i32 = "PyErr_ExceptionMatches"
+    fn clear() = "PyErr_Clear"
+    fn raise(kind: u64, value: u64) = "PyErr_SetObject"
+    fn raise_text(kind: u64, message: std.ffi.CStr) = "PyErr_SetString"
+    fn no_memory() -> u64 = "PyErr_NoMemory"
+    fn unraisable(o: u64) = "PyErr_WriteUnraisable"
+    fn fetch(mut kind: u64, mut value: u64, mut traceback: u64) = "PyErr_Fetch"
+    fn normalize(mut kind: u64, mut value: u64, mut traceback: u64) = "PyErr_NormalizeException"
+    fn restore(kind: u64, value: u64, traceback: u64) = "PyErr_Restore"
+
+    fn ensure() -> i32 = "PyGILState_Ensure"
+    fn release(gil: i32) = "PyGILState_Release"
+    fn would_hang(tf: u64) -> bool = "tf_would_hang"
+
+    fn get(o: u64, name: u64) -> u64 = "PyObject_GetAttr"
+    fn get_named(o: u64, name: std.ffi.CStr) -> u64 = "PyObject_GetAttrString"
+    fn set(o: u64, name: u64, value: u64) -> i32 = "PyObject_SetAttr"
+    fn set_named(o: u64, name: std.ffi.CStr, value: u64) -> i32 = "PyObject_SetAttrString"
+    fn set_field(o: u64, name: u64, value: u64) -> i32 = "PyObject_GenericSetAttr"
+    fn call(f: u64, args: u64) -> u64 = "PyObject_CallObject"
+    fn call_with(f: u64, args: u64, options: u64) -> u64 = "PyObject_Call"
+    fn is_callable(o: u64) -> i32 = "PyCallable_Check"
+    fn is_true(o: u64) -> i32 = "PyObject_IsTrue"
+    fn compare(a: u64, b: u64, how: i32) -> i32 = "PyObject_RichCompareBool"
+    fn str_of(o: u64) -> u64 = "PyObject_Str"
+    fn repr_of(o: u64) -> u64 = "PyObject_Repr"
+    fn format(o: u64, how: u64) -> u64 = "PyObject_Format"
+    fn put_item(o: u64, key: u64, value: u64) -> i32 = "PyObject_SetItem"
+    fn is_number(o: u64) -> i32 = "PyNumber_Check"
+    fn is_index(o: u64) -> i32 = "PyIndex_Check"
+    fn is_sequence(o: u64) -> i32 = "PySequence_Check"
+    fn sequence_at(o: u64, i: i64) -> u64 = "PySequence_GetItem"
+    fn is_buffer(o: u64) -> i32 = "PyObject_CheckBuffer"
+    fn size(o: u64) -> i64 = "PyObject_Size"
+
+    fn new_int(x: i64) -> u64 = "PyLong_FromLongLong"
+    fn new_unsigned(x: u64) -> u64 = "PyLong_FromUnsignedLongLong"
+    fn new_float(x: f64) -> u64 = "PyFloat_FromDouble"
+    fn new_complex(re: f64, im: f64) -> u64 = "PyComplex_FromDoubles"
+    fn new_bytes(@ptr x: [u8], len: i64) -> u64 = "PyBytes_FromStringAndSize"
+    fn new_text(@ptr x: [u8], len: i64, errors: std.ffi.CStr) -> u64 = "PyUnicode_DecodeUTF8"
+    fn new_path_text(@ptr x: [u8], len: i64) -> u64 = "PyUnicode_DecodeFSDefaultAndSize"
+    fn index(o: u64) -> u64 = "PyNumber_Index"
+    fn int_of(o: u64, mut overflow: i32) -> i64 = "PyLong_AsLongLongAndOverflow"
+    fn unsigned_of(o: u64) -> u64 = "PyLong_AsUnsignedLongLong"
+    fn bits_of(o: u64) -> u64 = "PyLong_AsUnsignedLongLongMask"
+    fn float_of(o: u64) -> f64 = "PyFloat_AsDouble"
+    fn real_of(o: u64) -> f64 = "PyComplex_RealAsDouble"
+    fn imag_of(o: u64) -> f64 = "PyComplex_ImagAsDouble"
+
+    fn intern(mut o: u64) = "PyUnicode_InternInPlace"
+    fn text(o: u64, mut len: i64) -> u64 = "PyUnicode_AsUTF8AndSize"
+    fn compare_text(o: u64, with: std.ffi.CStr) -> i32 = "PyUnicode_CompareWithASCIIString"
+    fn encode(o: u64, encoding: std.ffi.CStr, errors: std.ffi.CStr) -> u64 = "PyUnicode_AsEncodedString"
+    fn bytes(o: u64) -> u64 = "PyBytes_AsString"
+    fn bytes_len(o: u64) -> i64 = "PyBytes_Size"
+    fn copy(from: u64, mut into: [u8]) = "tf_copy"
+
+    fn new_list(len: i64) -> u64 = "PyList_New"
+    fn list_len(o: u64) -> i64 = "PyList_Size"
+    fn list_at(o: u64, i: i64) -> u64 = "PyList_GetItem"
+    fn fill_list(o: u64, i: i64, value: u64) -> i32 = "PyList_SetItem"
+    fn set_slice(o: u64, from: i64, to: i64, value: u64) -> i32 = "PyList_SetSlice"
+    fn new_tuple(len: i64) -> u64 = "PyTuple_New"
+    fn tuple_of(o: u64) -> u64 = "PySequence_Tuple"
+    fn tuple_len(o: u64) -> i64 = "PyTuple_Size"
+    fn tuple_at(o: u64, i: i64) -> u64 = "PyTuple_GetItem"
+    fn fill_tuple(o: u64, i: i64, value: u64) -> i32 = "PyTuple_SetItem"
+    fn new_dict() -> u64 = "PyDict_New"
+    fn dict_items(o: u64) -> u64 = "PyDict_Items"
+    fn dict_get(o: u64, key: std.ffi.CStr) -> u64 = "PyDict_GetItemString"
+    fn dict_put(o: u64, key: u64, value: u64) -> i32 = "PyDict_SetItem"
+    fn dict_put_named(o: u64, key: std.ffi.CStr, value: u64) -> i32 = "PyDict_SetItemString"
+    fn dict_clear(o: u64) = "PyDict_Clear"
+    fn dict_update(o: u64, with: u64) -> i32 = "PyDict_Update"
+    fn new_set(from: u64) -> u64 = "PySet_New"
+    fn set_add(o: u64, value: u64) -> i32 = "PySet_Add"
+    fn set_clear(o: u64) -> i32 = "PySet_Clear"
+
+    fn start(tf: u64) = "tf_start"
+    fn lock(tf: u64) = "tf_lock"
+    fn arg(tf: u64, i: u64) -> u64 = "tf_arg"
+    fn arg_now(tf: u64) -> u64 = "tf_arg_now"
+    fn function(tf: u64) -> u32 = "tf_function"
+    fn owner(tf: u64) -> u64 = "tf_owner"
+    fn leave_out(tf: u64, i: u64) = "tf_leave_out"
+    fn flags(tf: u64) -> i32 = "tf_flags"
+    fn method_name(tf: u64) -> u64 = "tf_method_name"
+    fn is_callback(tf: u64) -> bool = "tf_is_callback"
+    fn has_entered(tf: u64) -> bool = "tf_has_entered_blood"
+    fn keep(tf: u64, o: u64) -> u64 = "tf_keep"
+    fn unkeep(tf: u64, o: u64) = "tf_unkeep"
+    fn errno(kind: i64) -> i32 = "tf_errno"
+    fn fetch_object() -> u64 = "tf_fetch"
+    fn deeper(tf: u64) -> i32 = "tf_deeper"
+    fn shallower(tf: u64) = "tf_shallower"
+    fn class(cls: u32) -> u64 = "tf_class"
+    fn fields(cls: u32) -> u64 = "tf_fields"
+    fn maker(tf: u64, cls: u32) -> u64 = "tf_maker"
+    fn new_type(name: u64, doc: std.ffi.CStr, constructible: bool, keeps: bool) -> u64 = "tf_new_type"
+    fn set_class(cls: u32, o: u64, names: u64, room: i32, keeps: bool) = "tf_set_class"
+    fn set_room(room: u32, drop: u64) = "tf_set_room"
+    fn reserve(classes: u32, rooms: u32, slots: u32) = "tf_reserve"
+    fn new_function(def: u64, owner: u64, module: u64) -> u64 = "PyCFunction_NewEx"
+    fn new_method(kind: u64, def: u64) -> u64 = "PyDescr_NewMethod"
+    fn new_class_method(kind: u64, def: u64) -> u64 = "PyDescr_NewClassMethod"
+    fn new_property(kind: u64, def: u64) -> u64 = "PyDescr_NewGetSet"
+    fn add_functions(o: u64, defs: u64) -> i32 = "PyModule_AddFunctions"
+    fn enter_thread() = "tf_enter_thread"
+
+    fn alloc(size: u64) -> u64 = "PyMem_Malloc"
+    fn free(at: u64) = "PyMem_Free"
+    fn resize(at: u64, size: u64) -> u64 = "realloc"
+    fn get_buffer(o: u64, mut view: Buffer, how: i32) -> i32 = "PyObject_GetBuffer"
+    fn release_buffer(mut view: Buffer) = "PyBuffer_Release"
+    fn lock_claims() -> u64 = "tf_lock_claims"
+    fn unlock_claims() = "tf_unlock_claims"
+    fn keep_array(tf: u64) -> u64 = "tf_keep_array"
+    fn new_memory(data: u64, size: u64, room: u32, page: u64, at: u64) -> u64 = "tf_new_memory"
+    fn lend_memory(tf: u64, i: u64, data: u64, size: u64) -> u64 = "tf_lend_memory"
+    fn lend(tf: u64, o: u64, code: u32, exact: bool, mut shape: [u64]) -> u64 = "tf_lend_array"
+    fn axes(at: u64) -> u64 = "tf_axes"
+    fn axis(at: u64, axis: u64) -> u64 = "tf_axis"
+
+    fn capsule_is(o: u64, name: std.ffi.CStr) -> i32 = "PyCapsule_IsValid"
+    fn capsule_at(o: u64, name: std.ffi.CStr) -> u64 = "PyCapsule_GetPointer"
+    fn rename_capsule(o: u64, name: std.ffi.CStr) -> i32 = "PyCapsule_SetName"
+    fn loaded(name: u64) -> u64 = "PyImport_GetModule"
+    fn new_tensor() -> u64 = "tf_new_tensor"
+    fn tensor_at(o: u64) -> u64 = "tf_tensor_at"
+    fn error_text(error: i32) -> std.ffi.CStr = "strerror"
+
+    fn find_place(room: u32, mut page: u64, mut at: u64) -> bool = "tf_find_place"
+    fn add_page(room: u32, page: u64) -> bool = "tf_add_page"
+    fn wrap(tf: u64, cls: u32, page: u64, at: u64) -> u64 = "tf_wrap"
+    fn wrap_self(tf: u64, cls: u32, page: u64, at: u64) -> i32 = "tf_wrap_self"
+    fn take_object(tf: u64, i: u64, cls: u32, mode: u32, mut page: u64, mut at: u64) -> i32 = "tf_take_object"
+    fn borrow_object(tf: u64, o: u64, cls: u32, mut page: u64, mut at: u64) -> i32 = "tf_borrow_object"
+    fn return_object(tf: u64, o: u64) = "tf_return_object"
+    fn assignable(o: u64) -> u64 = "tf_assignable"
+    fn begin_scan(tf: u64) = "tf_begin_scan"
+    fn walked(tf: u64, elements: u64) = "tf_walked"
+    fn has_to_scan(tf: u64, i: u64) -> bool = "tf_has_to_scan"
+    fn found(tf: u64, id: u64) = "tf_found"
+    fn end_scan(tf: u64, i: u64) = "tf_end_scan"
+    fn hold(o: u64) -> u64 = "tf_hold"
+    fn held(id: u64) -> u64 = "tf_held"
+    fn keep_object(tf: u64, o: u64) -> u64 = "tf_keep_object"
+    fn kept_object(id: u64) -> u64 = "tf_kept_object"
+    fn reraise(tf: u64, id: u64) = "tf_reraise"
+
+    fn callback(tf: u64, i: u64) -> u64 = "tf_callback"
+    fn method(tf: u64, i: u64, name: [u8]) -> u64 = "tf_method"
+    fn callee(tf: u64) -> u64 = "tf_callee"
+    fn end_callback(tf: u64, ok: bool) = "tf_end_callback"
+}
+
+/// Thread-safe helpers in runtime.c that can be called with or without the GIL.
+shareable extern service Crew {
+    fn clock(tf: u64) -> u64 = "tf_clock"
+    fn broken_contract(tf: u64) = "tf_broken_contract"
+}
+
+// Indexes for Py.known, matching tf_find_known in runtime.c.
+const NONE: u32 = 0
+const TRUE: u32 = 1
+const FALSE: u32 = 2
+const ELLIPSIS: u32 = 3
+const COMPLEX: u32 = 4
+const FLOAT: u32 = 5
+const SET: u32 = 6
+const FROZENSET: u32 = 7
+const BYTEARRAY: u32 = 8
+const INT: u32 = 9
+const TYPE_ERROR: u32 = 10
+const VALUE_ERROR: u32 = 11
+const OVERFLOW_ERROR: u32 = 12
+const RECURSION_ERROR: u32 = 13
+const RUNTIME_ERROR: u32 = 14
+const INDEX_ERROR: u32 = 15
+const BUFFER_ERROR: u32 = 16
+const OS_ERROR: u32 = 17
+const KEY_ERROR: u32 = 18
+const LOOKUP_ERROR: u32 = 19
+const ATTRIBUTE_ERROR: u32 = 20
+const ZERO_DIVISION_ERROR: u32 = 21
+const ASSERTION_ERROR: u32 = 22
+const MEMORY_ERROR: u32 = 23
+const SYSTEM_ERROR: u32 = 24
+
+// `Py_TPFLAGS_*` subclass flags for built-in types.
+const IS_INT: u64 = 1 << 24
+const IS_LIST: u64 = 1 << 25
+const IS_TUPLE: u64 = 1 << 26
+const IS_BYTES: u64 = 1 << 27
+const IS_STR: u64 = 1 << 28
+const IS_DICT: u64 = 1 << 29
+
+fn is_kind(o: u64, flags: u64) -> bool needs { Py } { Py.flags_of(o) & flags != 0 }
+
+fn is_a(o: u64, kind: u64) -> bool needs { Py } { Py.is_subtype(Py.type_of(o), kind) != 0 }
+
+fn is_set(o: u64) -> bool needs { Py } { is_a(o, Py.known(SET)) || is_a(o, Py.known(FROZENSET)) }
+
+fn is_float(o: u64) -> bool needs { Py } { is_a(o, Py.known(FLOAT)) }
+
+fn is_bool(o: u64) -> bool needs { Py } { o == Py.known(TRUE) || o == Py.known(FALSE) }
+
+// Access modes for a Blood-backed Python object (matching runtime.c).
+const READ: u32 = 0
+const CHANGE: u32 = 1
+const CONSUME: u32 = 2
+
+/// Marker error indicating that a Python exception is already set.
+@derive(Copy)
+struct Stop {}
+
+/// An owned reference to a Python object, or 0 if a Python exception is set. Must be consumed
+/// exactly once: transferred to C/Python, placed in a container, or dropped.
+linear struct Ref { at: u64 }
+
+/// Increments `o`'s reference count and returns an owned `Ref`.
+fn Ref.to(o: u64) -> Ref needs { Py } {
+    Py.incref(o)
+    Ref { at: o }
+}
+
+fn Ref.none() -> Ref needs { Py } { Ref.to(Py.known(NONE)) }
+
+fn Ref.ok(r: Ref) -> bool { r.at != 0 }
+
+fn Ref.drop(move r: Ref) needs { Py } {
+    let Ref { at } = move r
+    if at != 0 { Py.decref(at) }
+}
+
+/// Unwraps the raw pointer, transferring ownership to the caller.
+fn Ref.give(move r: Ref) -> u64 {
+    let Ref { at } = move r
+    at
+}
+
+/// Unwraps the reference, failing with `Stop` if it is 0.
+fn Ref.some(move r: Ref) -> Ref fails { Stop } {
+    let at = (move r).give()
+    if at == 0 { fail Stop {} }
+    Ref { at }
+}
+
+/// Tuple length (assumes `r` is a tuple).
+fn Ref.len(r: Ref) -> u64 needs { Py } { Py.tuple_len(r.at).to_u64() }
+
+/// Borrowed item `i` of a tuple.
+fn Ref.item(r: Ref, i: u64) -> u64 needs { Py } { Py.tuple_at(r.at, i.to_i64()) }
+
+/// A Python list or tuple under construction. If any item is 0, `done()` drops it and returns 0.
+linear struct Items { at: u64, next: i64, ok: bool, list: bool }
+
+fn Items.list(len: u64) -> Items needs { Py } {
+    let at = Py.new_list(len.to_i64())
+    Items { at, next: 0, ok: at != 0, list: true }
+}
+
+fn Items.tuple(len: u64) -> Items needs { Py } {
+    let at = Py.new_tuple(len.to_i64())
+    Items { at, next: 0, ok: at != 0, list: false }
+}
+
+fn Items.add(mut s: Items, move x: Ref) needs { Py } {
+    let value = (move x).give()
+    if value == 0 {
+        s.ok = false
+    } else if !s.ok {
+        Py.decref(value)
+    } else {
+        let status = if s.list { Py.fill_list(s.at, s.next, value) } else { Py.fill_tuple(s.at, s.next, value) }
+        s.ok = status == 0
+        s.next += 1
+    }
+}
+
+fn Items.done(move s: Items) -> Ref needs { Py } {
+    let Items { at, ok, .. } = move s
+    finished(at, ok)
+}
+
+fn finished(at: u64, ok: bool) -> Ref needs { Py } {
+    if ok || at == 0 { return Ref { at } }
+    Py.decref(at)
+    Ref { at: 0 }
+}
+
+/// A Python dict under construction.
+linear struct Pairs { at: u64, ok: bool }
+
+fn Pairs.new() -> Pairs needs { Py } {
+    let at = Py.new_dict()
+    Pairs { at, ok: at != 0 }
+}
+
+fn Pairs.add(mut d: Pairs, move key: Ref, move value: Ref) needs { Py } {
+    d.ok = d.ok && key.ok() && value.ok() && Py.dict_put(d.at, key.at, value.at) == 0
+    (move key).drop()
+    (move value).drop()
+}
+
+fn Pairs.done(move d: Pairs) -> Ref needs { Py } {
+    let Pairs { at, ok } = move d
+    finished(at, ok)
+}
+
+/// A Python set under construction.
+linear struct Members { at: u64, ok: bool }
+
+fn Members.new() -> Members needs { Py } {
+    let at = Py.new_set(0)
+    Members { at, ok: at != 0 }
+}
+
+fn Members.add(mut s: Members, move x: Ref) needs { Py } {
+    s.ok = s.ok && x.ok() && Py.set_add(s.at, x.at) == 0
+    (move x).drop()
+}
+
+fn Members.done(move s: Members) -> Ref needs { Py } {
+    let Members { at, ok } = move s
+    finished(at, ok)
+}
+
+/// A dataclass instance whose fields are being populated in order.
+linear struct Record { at: u64, names: u64, next: i64, ok: bool }
+
+fn Record.new(tf: u64, cls: u32) -> Record needs { Py } {
+    let at = Py.new_instance(Py.maker(tf, cls), 0)
+    Record { at, names: Py.fields(cls), next: 0, ok: at != 0 }
+}
+
+// Use PyObject_GenericSetAttr directly because frozen dataclasses block normal setattr.
+fn Record.add(mut r: Record, move x: Ref) needs { Py } {
+    r.ok = r.ok && x.ok() && Py.set_field(r.at, Py.tuple_at(r.names, r.next), x.at) == 0
+    r.next += 1
+    (move x).drop()
+}
+
+fn Record.done(move r: Record) -> Ref needs { Py } {
+    let Record { at, ok, .. } = move r
+    finished(at, ok)
+}
+
+/// Calls `f` with tuple `args`, returning 0 without calling if `f` or `args` is null.
+fn call(f: u64, move args: Ref) -> Ref needs { Py } {
+    let at = if f != 0 && args.ok() { Py.call(f, args.at) } else { 0 }
+    (move args).drop()
+    Ref { at }
+}
+
+fn call1(f: u64, move a: Ref) -> Ref needs { Py } { call(f, tuple1(move a)) }
+
+fn call2(f: u64, move a: Ref, move b: Ref) -> Ref needs { Py } { call(f, tuple2(move a, move b)) }
+
+fn tuple1(move a: Ref) -> Ref needs { Py } {
+    let out = Items.tuple(1)
+    out.add(move a)
+    (move out).done()
+}
+
+fn tuple2(move a: Ref, move b: Ref) -> Ref needs { Py } {
+    let out = Items.tuple(2)
+    out.add(move a)
+    out.add(move b)
+    (move out).done()
+}
+
+fn tuple3(move a: Ref, move b: Ref, move c: Ref) -> Ref needs { Py } {
+    let out = Items.tuple(3)
+    out.add(move a)
+    out.add(move b)
+    out.add(move c)
+    (move out).done()
+}
+
+/// Calls method `name` on `o` with tuple `args`. Returns 0 if `o` is null or the call fails.
+fn ask(o: u64, name: std.ffi.CStr, move args: Ref) -> Ref needs { Py } {
+    let method = Ref { at: if o != 0 { Py.get_named(o, name) } else { 0 } }
+    let out = call(method.at, move args)
+    (move method).drop()
+    out
+}
+
+// Lazily cached Python objects stored in runtime.c's slot table.
+const SLOT_CONVERTERS: u32 = 0
+const SLOT_PATH: u32 = 1
+const SLOT_FSENCODE: u32 = 2
+const SLOT_DATETIME64: u32 = 3
+const SLOT_TIMEDELTA64: u32 = 4
+const SLOT_LOGGER: u32 = 5
+const SLOT_HOME: u32 = 6 // extension module name
+const SLOT_PLACES: u32 = 7 // module's `__blood_source__` mapping
+const SLOT_TEXTS: u32 = 64
+
+/// Stores `made` in `slot` once, returning the winning object if another thread raced ahead.
+fn settled(slot: u32, move made: Ref) -> u64 needs { Py } {
+    let at = (move made).give()
+    if at == 0 { 0 } else { Py.settle(slot, at) }
+}
+
+/// Imports `module.name` once and caches it in `slot`, returning 0 on failure.
+fn imported(slot: u32, module: std.ffi.CStr, name: std.ffi.CStr) -> u64 needs { Py } {
+    let known = Py.slot(slot)
+    if known != 0 { return known }
+    let from = Ref { at: Py.import(module) }
+    let made = Ref { at: if from.ok() { Py.get_named(from.at, name) } else { 0 } }
+    (move from).drop()
+    settled(slot, move made)
+}
+
+/// Compiles and executes `source` in `globals`, returning `globals` on success or 0 on error.
+fn run_code(source: std.ffi.CStr, move globals: Ref) -> Ref needs { Py } {
+    let code = Ref { at: Py.compile(source, c"<transfuse>", 257) }
+    let ready = globals.ok() && code.ok() && Py.dict_put_named(globals.at, c"__builtins__", Py.builtins()) == 0
+    let done = Ref { at: if ready { Py.evaluate(code.at, globals.at, globals.at) } else { 0 } }
+    let ok = done.ok()
+    (move done).drop()
+    (move code).drop()
+    finished((move globals).give(), ok)
+}
+
+/// Copies a Python str to UTF-8, escaping lone surrogates (such as `\udc80`) with backslashes.
+fn text_of(o: u64) -> str needs { Py } {
+    let n: i64 = 0
+    let from = Py.text(o, mut n)
+    if from != 0 { return std.text.from_utf8_lossy(copied(from, n.to_u64())) }
+    Py.clear()
+    let encoded = Ref { at: Py.encode(o, c"utf-8", c"backslashreplace") }
+    let out = if encoded.ok() { bytes_text(encoded.at) } else { "?" }
+    (move encoded).drop()
+    out
+}
+
+fn bytes_text(o: u64) -> str needs { Py } { std.text.from_utf8_lossy(copied(Py.bytes(o), Py.bytes_len(o).to_u64())) }
+
+fn copied(from: u64, n: u64) -> Vec<u8> needs { Py } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    Py.copy(from, mut out)
+    out
+}
+
+/// Extracts text from `o` for an error message (falling back to `"?"`) and drops `o`.
+fn read(move o: Ref) -> str needs { Py } {
+    if !o.ok() { Py.clear() }
+    let out = if o.ok() { text_of(o.at) } else { "?" }
+    (move o).drop()
+    out
+}
+
+fn shown(o: u64) -> str needs { Py } { read(Ref { at: Py.str_of(o) }) }
+
+fn quoted(o: u64) -> str needs { Py } { read(Ref { at: Py.repr_of(o) }) }
+
+/// Sets a Python exception.
+fn raise(kind: u32, message: str) needs { Py } {
+    let text = put_str(message)
+    if text.ok() { Py.raise(Py.known(kind), text.at) }
+    (move text).drop()
+}
+
+/// Prefix identifying the argument or callback return value in an error message.
+fn subject(tf: u64) -> str needs { Py } {
+    let (name, param) = (function_name(tf), param_name(tf, Py.arg_now(tf)))
+    let method = Py.method_name(tf)
+    if method != 0 {
+        "${name}() callback '${param}.${text_of(method)}' returned"
+    } else if Py.is_callback(tf) {
+        "${name}() callback '${param}' returned"
+    } else {
+        "${name}() argument '${param}'"
+    }
+}
+
+/// Increments recursion depth when converting nested values, failing past 1000 levels to guard
+/// against cyclic Python objects and stack overflow. Pair with `Py.shallower`.
+fn deeper(tf: u64) -> bool needs { Py } {
+    if Py.deeper(tf) <= 1000 { return true }
+    if !Py.has_entered(tf) {
+        let _ = refuse(tf, RECURSION_ERROR, "the value nests too deeply")
+    } else if Py.occurred() == 0 {
+        raise(RECURSION_ERROR, "${function_name(tf)}() returned a value that nests too deeply")
+    }
+    false
+}
+
+/// Raises an exception prefixed with the current argument or callback name.
+fn refuse(tf: u64, kind: u32, why: str) -> Stop needs { Py } {
+    raise(kind, "${subject(tf)}: ${why}")
+    Stop {}
+}
+
+/// Re-raises the active exception with the current argument or callback prepended to its message.
+fn retold(tf: u64) -> Stop needs { Py } {
+    let raised = set_aside()
+    Py.normalize(mut raised.kind, mut raised.value, mut raised.traceback)
+    let text = put_str("${subject(tf)}: ${shown(raised.value)}")
+    if text.ok() { Py.raise(raised.kind, text.at) }
+    (move text).drop()
+    raised.forget()
+    Stop {}
+}
+
+fn function_name(tf: u64) -> str needs { Py } { plain_text(FUNCTIONS[Py.function(tf).to_u64()].name) }
+
+fn param_name(tf: u64, i: u64) -> str needs { Py } {
+    plain_text(PARAMS[FUNCTIONS[Py.function(tf).to_u64()].first.to_u64() + i])
+}
+
+fn plain_text(text: std.ffi.CStr) -> str { try { text.to_str()? } catch { std.Malformed { .. } => "?" } }
+
+fn wrong_type(tf: u64, expected: str, got: u64) -> Stop needs { Py } {
+    refuse(tf, TYPE_ERROR, "expected ${expected}, got ${type_name(got)}")
+}
+
+fn type_name(o: u64) -> str needs { Py } { read(Ref { at: Py.type_name(Py.type_of(o)) }) }
+
+/// Replaces a pending TypeError with a message expecting `expected`; leaves other errors intact.
+fn mistaken(tf: u64, expected: str, got: u64) -> Stop needs { Py } {
+    if Py.matches(Py.known(TYPE_ERROR)) == 0 { return Stop {} }
+    Py.clear()
+    wrong_type(tf, expected, got)
+}
+
+/// Fails with `Stop` if `o` is 0 (assuming an exception is already set).
+fn some(o: u64) -> u64 fails { Stop } { if o == 0 { fail Stop {} } else { o } }

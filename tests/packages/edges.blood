@@ -1,0 +1,86 @@
+/// Calls that fail, or nearly do.
+namespace edges
+
+// Memory.
+
+pub fn total(xs: [f64]) -> f64 {
+    let sum = 0.0
+    for x in xs { sum += x }
+    sum
+}
+pub fn first(xs: [f64], count: u64, stride: i64 = 1) -> nd.View1<f64> {
+    nd.View1.strided(xs, nd.Layout1 { offset: 0, len: count, stride })
+}
+pub fn while_reading(xs: [f64], f: () -> ()) -> f64 {
+    let before = xs[0]
+    f()
+    xs[0] - before
+}
+pub fn fill(mut xs: nd.Array1<f64>, x: f64) { for i in 0..xs.len() { xs.set(i, x) } }
+pub fn while_filling(mut xs: [f64], x: f64, f: || -> ()) {
+    xs[0] = x
+    f()
+    for i in 0..xs.len { xs[i] = x }
+}
+pub fn count_true(xs: [bool]) -> u64 {
+    let n: u64 = 0
+    for x in xs { if x { n += 1 } }
+    n
+}
+pub fn true_ones(xs: Vec<bool>) -> Vec<bool> { [x for x in xs if x] }
+pub fn flip(mut xs: [bool]) { for i in 0..xs.len { xs[i] = !xs[i] } }
+
+/// Stores the id of an object, but doesn't keep the object.
+pub struct Loose { priv id: u64 }
+pub fn Loose.new(x: python.Kept) -> Loose { Loose { id: x.id() } }
+pub fn Loose.get(l: Loose) -> python.Kept { python.Kept.from_id(l.id) }
+
+// Values.
+
+pub enum Chain { End, Link { next: Vec<Chain> } }
+pub fn chain(length: u64) -> Chain {
+    let c: Chain = .End
+    for _ in 0..length { c = .Link { next: [move c] } }
+    c
+}
+pub fn length(c: Chain) -> u64 {
+    match c {
+        .End => 0,
+        .Link { next } => 1 + length(next[0]),
+    }
+}
+pub fn append(mut xs: Vec<i64>, x: i64) { xs.push(x) }
+pub fn fail_with(code: i32) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other { code }, path: "p" } }
+
+pub struct Ticket { priv number: u64 }
+pub fn Ticket.new(number: u64) -> Ticket { Ticket { number } }
+pub fn Ticket.number(t: Ticket) -> u64 { t.number }
+pub fn Ticket.add(mut t: Ticket, move xs: Vec<u64>) requires xs.len() > 0 { for x in xs { t.number += x } }
+pub fn redeem(move t: Ticket, below: u64) -> u64 requires t.number < below { t.number }
+
+/// Logs from several threads while Python waits.
+pub fn log_in_parallel(x: python.Object, n: u64) -> u64
+    needs { python.Python, std.tasks.Tasks, std.Log } fails { python.Error }
+{
+    let out: Vec<u64> = Vec.filled(n, 0)
+    std.tasks.par_for_chunks_mut(mut out, 1, { i, mut part =>
+        std.Log.info("piece", [])
+        part[0] = i
+    })
+    x.len()?
+}
+
+// Names that are reserved in Python or in Blood.
+
+pub enum Kind { mro, _x_, r#match, None }
+pub fn next_kind(k: Kind) -> Kind { match k { .mro => ._x_, ._x_ => .r#match, .r#match => .None, .None => .mro } }
+pub enum Shape { int { x: u64 }, r#type { y: u64 } }
+pub fn swap_shape(s: Shape) -> Shape { match s { .int { x } => .r#type { y: x }, .r#type { y } => .int { x: y } } }
+pub struct E { pub args: u64, pub message: str }
+pub fn fail_e() fails { E } { fail E { args: 3, message: "no" } }
+pub struct Box { pub width: u64, pub size: u64 = 2 }
+pub fn size(b: Box = Box { width: 1, size: 5 }) -> u64 { b.size * b.width }
+
+/// @python type Amount = int | float
+pub enum Amount { Whole(i64), Half(f16) }
+pub fn doubled(x: Amount) -> Amount { match x { .Whole(n) => .Whole(n * 2), .Half(h) => .Half(h + h) } }

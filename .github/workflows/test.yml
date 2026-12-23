@@ -1,0 +1,84 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: 0.0.20
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install Blood
+        run: |
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: pip install --group dev --editable .
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pyrefly check
+      - run: python tools/lint.py
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        python: ["3.11", "3.14", "3.15", "3.15t"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Blood
+        run: |
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: pip install --group dev --editable .
+      - run: pytest -n auto
+
+  # What the workflow of `transfuse ci` does on Linux, with this version of transfuse.
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    env:
+      PIP_FIND_LINKS: /tmp/transfuse
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Clang and Blood
+        run: |
+          dnf install -y clang
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh install.sh
+      - name: Make a project
+        run: |
+          export PATH="/opt/python/cp311-cp311/bin:$PATH"
+          pip wheel --no-deps -w /tmp/transfuse .
+          pip install /tmp/transfuse/*.whl
+          transfuse new /tmp/demo
+          printf '[tool.transfuse]\ncpu = ["default", "generic"]\n' >> /tmp/demo/pyproject.toml
+      - name: Build its wheels and import them
+        run: |
+          cd /tmp/demo
+          for python in cp311-cp311 cp314-cp314t cp315-cp315t; do
+            /opt/python/$python/bin/python -m pip wheel --no-deps -w dist .
+            /opt/python/$python/bin/python -m pip install --no-index --find-links dist demo
+            (cd / && /opt/python/$python/bin/python -c "import demo; assert demo.mean([1, 2, 6]) == 3")
+          done
+          for wheel in dist/*.whl; do auditwheel show "$wheel"; done

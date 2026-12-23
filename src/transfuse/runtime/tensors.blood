@@ -1,0 +1,549 @@
+// Reading third-party arrays through DLPack and the Arrow C data interface.
+//
+// Each input is wrapped in a `transfuse.tensor` object exposing the Python buffer protocol, so the
+// rest of the runtime handles it just like a NumPy array (with the same checks, conversions, and
+// claims).
+namespace transfuse_bridge
+
+// DLPack structs (from dlpack.h).
+
+@repr(C)
+@derive(Copy)
+struct DlTensor {
+    data: u64
+    device: i32
+    device_id: i32
+    ndim: i32
+    kind: u8
+    bits: u8
+    lanes: u16
+    shape: u64
+    /// Element strides, or 0 for compact row-major layout.
+    strides: u64
+    byte_offset: u64
+}
+
+@repr(C)
+@derive(Copy)
+struct DlManaged { tensor: DlTensor, context: u64, deleter: u64 }
+
+@repr(C)
+@derive(Copy)
+struct DlVersioned { major: u32, minor: u32, context: u64, deleter: u64, flags: u64, tensor: DlTensor }
+
+const DL_READ_ONLY: u64 = 1
+const DL_COPIED: u64 = 2
+
+// Arrow C data interface structs.
+
+@repr(C)
+@derive(Copy)
+struct ArrowSchema {
+    format: u64
+    name: u64
+    metadata: u64
+    flags: i64
+    n_children: i64
+    children: u64
+    dictionary: u64
+    release: u64
+    private_data: u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ArrowArray {
+    length: i64
+    /// Null count, or -1 if unknown.
+    null_count: i64
+    offset: i64
+    n_buffers: i64
+    n_children: i64
+    /// Pointer to buffer pointers: validity bitmap (bit set = present), then element data.
+    buffers: u64
+    children: u64
+    dictionary: u64
+    /// Release callback taking the struct's address; set to 0 once ownership moves.
+    release: u64
+    private_data: u64
+}
+
+@repr(C)
+@derive(Copy)
+struct ArrowStream { get_schema: u64, get_next: u64, get_last_error: u64, release: u64, private_data: u64 }
+
+/// Indirect C calls into third-party libraries (`f` is the function pointer). Requires
+/// `std.Unsafe`, so exports provide it inside an `Unsafe` block.
+extern service Library {
+    @indirect fn run(f: u64, at: u64)
+    @indirect fn run_array(f: u64, mut array: ArrowArray)
+    @indirect fn run_schema(f: u64, mut schema: ArrowSchema)
+    @indirect fn run_into_array(f: u64, at: u64, mut into: ArrowArray) -> i32
+    @indirect fn run_into_schema(f: u64, at: u64, mut into: ArrowSchema) -> i32
+    @indirect fn run_text(f: u64, at: u64) -> std.ffi.CStr
+}
+
+/// Backing state for a `transfuse.tensor` object.
+@repr(C)
+@derive(Copy)
+pub struct Tensor {
+    /// Owned Arrow array (active when `chunk.release != 0`).
+    chunk: ArrowArray
+    /// Owned DLPack tensor (`DlVersioned*` if `versioned`, otherwise `DlManaged*`).
+    managed: u64
+    versioned: bool
+    readonly: bool
+    /// True when read-only only because the exporter doesn't report mutability (DLPack < 1.0).
+    unsaid: bool
+    code: u32
+    /// Heap-allocated element copy, or 0.
+    copy: u64
+    /// Address of element `[0, ..., 0]`.
+    first: u64
+    ndim: u64
+    /// Heap-allocated `ndim` lengths followed by `ndim` byte strides.
+    dims: u64
+}
+
+fn Tensor.empty(code: u32, ndim: u64, readonly: bool) -> Tensor {
+    let chunk = ArrowArray {
+        length: 0, null_count: 0, offset: 0, n_buffers: 0, n_children: 0, buffers: 0, children: 0, dictionary: 0, release: 0,
+        private_data: 0,
+    }
+    Tensor { chunk, managed: 0, versioned: false, readonly, unsaid: false, code, copy: 0, first: 0, ndim, dims: 0 }
+}
+
+/// Wraps `tensor` in a new `transfuse.tensor` Python object, freeing allocations on error.
+fn Tensor.done(move tensor: Tensor) -> Ref needs { Py, std.Unsafe } {
+    let made = Ref { at: Py.new_tensor() }
+    if made.ok() {
+        std.ffi.MutPtr.from_raw<Tensor>(Py.tensor_at(made.at)).write(tensor)
+    } else {
+        Py.free(tensor.copy)
+        Py.free(tensor.dims)
+    }
+    made
+}
+
+/// Whether `o` is a `transfuse.tensor` whose exporter couldn't report writability.
+fn is_unsaid(o: u64) -> bool needs { Py, std.Unsafe } {
+    let at = Py.tensor_at(o)
+    at != 0 && std.ffi.Ptr.from_raw<Tensor>(at).read().unsaid
+}
+
+const FORMATS: [std.ffi.CStr; 14] = [c"b", c"h", c"i", c"q", c"B", c"H", c"I", c"Q", c"e", c"f", c"d", c"?", c"Zf", c"Zd"]
+
+/// Fills `Py_buffer` for `transfuse.tensor` (`o` is a new reference to the tensor object).
+@export("tf_view_tensor")
+pub fn view_tensor(o: u64, tensor: [Tensor], mut view: [Buffer]) {
+    provide { std.Unsafe } {
+        let t = tensor[0]
+        let size = SIZES[t.code.to_u64()].to_i64()
+        let lens = std.ffi.Ptr.from_raw<i64>(t.dims)
+        let len = size
+        for i in 0..t.ndim { len *= lens.read_at(i) }
+        view[0] = Buffer {
+            buf: t.first, obj: o, len, itemsize: size, readonly: if t.readonly { 1 } else { 0 }, ndim: t.ndim.to_i32(),
+            format: FORMATS[t.code.to_u64()].as_ptr(), shape: t.dims, strides: t.dims + t.ndim * 8, suboffsets: 0, internal: 0,
+        }
+    }
+}
+
+/// Returns the tensor's dtype name as a Python str (for error messages).
+@export("tf_tensor_dtype")
+pub fn tensor_dtype(tensor: [Tensor]) -> u64 { provide { Py } { put_str(DTYPES[tensor[0].code.to_u64()]).give() } }
+
+/// Releases the underlying DLPack/Arrow resources and allocations of `tensor`.
+@export("tf_free_tensor")
+pub fn free_tensor(mut tensor: [Tensor]) {
+    provide { Py, std.Unsafe } {
+        let t = tensor[0]
+        let raised = set_aside() // foreign deleters can invoke Python code
+        provide { Library } {
+            if t.managed != 0 {
+                let deleter = if t.versioned { std.ffi.Ptr.from_raw<DlVersioned>(t.managed).read().deleter } else { std.ffi.Ptr.from_raw<DlManaged>(t.managed).read().deleter }
+                if deleter != 0 { Library.run(deleter, t.managed) }
+            }
+            if t.chunk.release != 0 { Library.run_array(t.chunk.release, mut tensor[0].chunk) }
+        }
+        raised.put_back()
+        Py.free(t.copy)
+        Py.free(t.dims)
+    }
+}
+
+/// Saved Python exception triplet (none if `kind == 0`).
+@derive(Copy)
+struct Raised { kind: u64, value: u64, traceback: u64 }
+
+fn set_aside() -> Raised needs { Py } {
+    let raised = Raised { kind: 0, value: 0, traceback: 0 }
+    Py.fetch(mut raised.kind, mut raised.value, mut raised.traceback)
+    raised
+}
+
+/// Restores the saved exception, replacing any currently set exception.
+fn Raised.put_back(raised: Raised) needs { Py } { Py.restore(raised.kind, raised.value, raised.traceback) }
+
+fn Raised.forget(raised: Raised) needs { Py } {
+    for at in [raised.kind, raised.value, raised.traceback] { Ref { at }.drop() }
+}
+
+/// Drops `r` while preserving any active Python exception across its destructor.
+fn Ref.drop_aside(move r: Ref) needs { Py } {
+    let raised = set_aside()
+    (move r).drop()
+    raised.put_back()
+}
+
+fn empty_tuple() -> Ref needs { Py } { Ref { at: Py.new_tuple(0) } }
+
+// DLPack.
+
+/// Maps a DLPack data type to our internal element code.
+fn DlTensor.code(from: DlTensor) -> Option<u32> {
+    if from.lanes != 1 { return .None }
+    let sizes: [u8; 4] = [8, 16, 32, 64]
+    match from.kind {
+        0 => { for i in 0..4 { if from.bits == sizes[i] { return .Some(i.to_u32()) } } },
+        1 => { for i in 0..4 { if from.bits == sizes[i] { return .Some(4 + i.to_u32()) } } },
+        2 => { for i in 1..4 { if from.bits == sizes[i] { return .Some(7 + i.to_u32()) } } },
+        5 => {
+            if from.bits == 64 { return .Some(BOOL + 1) }
+            if from.bits == 128 { return .Some(BOOL + 2) }
+        },
+        6 => { if from.bits == 8 { return .Some(BOOL) } },
+        _ => {},
+    }
+    .None
+}
+
+fn DlTensor.device_name(from: DlTensor) -> str {
+    match from.device {
+        2 => "cuda",
+        4 => "opencl",
+        7 => "vulkan",
+        8 => "metal",
+        9 => "vpi",
+        10 => "rocm",
+        14 => "oneapi",
+        15 => "webgpu",
+        16 => "hexagon",
+        17 => "maia",
+        _ => "DLPack device ${from.device}",
+    }
+}
+
+fn DlTensor.type_name(from: DlTensor) -> str {
+    let kinds = ["int", "uint", "float", "opaque", "bfloat", "complex", "bool"]
+    let kind = if from.kind < 7 { kinds[from.kind.to_u64()] } else { "float" } // small float formats
+    "${kind}${from.bits}${if from.lanes == 1 { "" } else { "x${from.lanes}" }}"
+}
+
+/// Consumes a DLPack capsule returned by `__dlpack__` into a `transfuse.tensor`.
+fn open_dlpack(capsule: u64, code: u32, ndim: i32) -> Ref needs { Py, std.Unsafe } fails { Stop } {
+    let versioned = Py.capsule_is(capsule, c"dltensor_versioned") != 0
+    let holder = some(Py.capsule_at(capsule, if versioned { c"dltensor_versioned" } else { c"dltensor" }))?
+    let flags = DL_READ_ONLY
+    let from = if versioned {
+        let managed = std.ffi.Ptr.from_raw<DlVersioned>(holder).read()
+        if managed.major != 1 {
+            raise(BUFFER_ERROR, "unsupported DLPack version ${managed.major}")
+            fail Stop {}
+        }
+        flags = managed.flags
+        managed.tensor
+    } else {
+        std.ffi.Ptr.from_raw<DlManaged>(holder).read().tensor
+    }
+    // Accept CPU, CUDA host/managed, and ROCm host memory accessible from the CPU.
+    if from.device != 1 && from.device != 3 && from.device != 11 && from.device != 13 {
+        raise(VALUE_ERROR, "the array is on ${from.device_name()}:${from.device_id}; copy it to the CPU first")
+        fail Stop {}
+    }
+    let .Some(found) = from.code() else {
+        raise(TYPE_ERROR, "expected ${expected_array(code, ndim)}, got an array of ${from.type_name()}")
+        fail Stop {}
+    }
+    // Treat copied tensors as read-only since writes to a temporary copy would be lost.
+    let tensor = Tensor.empty(found, from.ndim.to_u64(), flags & (DL_READ_ONLY | DL_COPIED) != 0)
+    tensor.unsaid = !versioned
+    tensor.first = from.data + from.byte_offset
+    tensor.dims = alloc(tensor.ndim * 16 + 1)?
+    let size = SIZES[found.to_u64()].to_i64()
+    let lens = std.ffi.Ptr.from_raw<i64>(from.shape)
+    let strides = std.ffi.Ptr.from_raw<i64>(from.strides)
+    let dims = std.ffi.MutPtr.from_raw<i64>(tensor.dims)
+    let step = size
+    for k in 0..tensor.ndim {
+        let i = tensor.ndim - 1 - k
+        dims.write_at(i, lens.read_at(i))
+        dims.write_at(tensor.ndim + i, if from.strides != 0 { strides.read_at(i) * size } else { step })
+        step *= lens.read_at(i)
+    }
+    let made = (move tensor).done().some()?
+    errdefer (move made).drop()
+    if Py.rename_capsule(capsule, if versioned { c"used_dltensor_versioned" } else { c"used_dltensor" }) < 0 { fail Stop {} }
+    let place = std.ffi.MutPtr.from_raw<Tensor>(Py.tensor_at(made.at))
+    let held = place.read()
+    held.managed = holder
+    held.versioned = versioned
+    place.write(held)
+    made
+}
+
+fn from_dlpack(method: u64, code: u32, ndim: i32) -> Ref needs { Py, std.Unsafe } fails { Stop } {
+    let options = Pairs.new()
+    options.add(put_str("max_version"), tuple2(put_int(1), put_int(0)))
+    let options = (move options).done()
+    let nothing = empty_tuple()
+    let at = if nothing.ok() && options.ok() { Py.call_with(method, nothing.at, options.at) } else { 0 }
+    if at == 0 && Py.occurred() == Py.known(TYPE_ERROR) {
+        // Plain TypeError means pre-1.0 `__dlpack__` doesn't accept `max_version`; subclasses
+        // (such as pyarrow's) reject the array itself and are left intact.
+        Py.clear()
+        at = Py.call_with(method, nothing.at, 0)
+    }
+    (move nothing).drop()
+    (move options).drop()
+    let capsule = Ref { at }.some()?
+    defer (move capsule).drop_aside()
+    open_dlpack(capsule.at, code, ndim)?
+}
+
+// Arrow.
+
+/// Maps an Arrow format string to our internal element code.
+fn ArrowSchema.code(schema: ArrowSchema) -> Option<u32> needs { std.Unsafe } {
+    let format = std.ffi.Ptr.from_raw<u8>(schema.format)
+    let first = format.read()
+    if first == 0 || format.read_at(1) != 0 || schema.dictionary != 0 { return .None }
+    let known = "csilCSILefgb" // format chars in ELEMENTS order
+    for i in 0..known.len { if known.byte(i) == first { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn ArrowArray.buffer(array: ArrowArray, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(array.buffers).read_at(i) }
+
+fn bit_at(bits: u64, i: i64) -> bool needs { std.Unsafe } {
+    let at = i.to_u64()
+    std.ffi.Ptr.from_raw<u8>(bits).read_at(at >> 3) >> (at & 7).to_u8() & 1 != 0
+}
+
+/// Returns the index of the first null element, if any.
+fn ArrowArray.missing(array: ArrowArray) -> Option<i64> needs { std.Unsafe } {
+    let present = if array.null_count != 0 { array.buffer(0) } else { 0 }
+    if present == 0 { return .None }
+    for i in 0..array.length { if !bit_at(present, array.offset + i) { return .Some(i) } }
+    .None
+}
+
+fn number_at(data: u64, code: u32, i: i64) -> f64 needs { std.Unsafe } {
+    let at = i.to_u64()
+    match code {
+        0 => std.ffi.Ptr.from_raw<i8>(data).read_at(at).to_f64(),
+        1 => std.ffi.Ptr.from_raw<i16>(data).read_at(at).to_f64(),
+        2 => std.ffi.Ptr.from_raw<i32>(data).read_at(at).to_f64(),
+        3 => std.ffi.Ptr.from_raw<i64>(data).read_at(at).to_f64(),
+        4 => std.ffi.Ptr.from_raw<u8>(data).read_at(at).to_f64(),
+        5 => std.ffi.Ptr.from_raw<u16>(data).read_at(at).to_f64(),
+        6 => std.ffi.Ptr.from_raw<u32>(data).read_at(at).to_f64(),
+        7 => std.ffi.Ptr.from_raw<u64>(data).read_at(at).to_f64(),
+        8 => std.ffi.Ptr.from_raw<f16>(data).read_at(at).to_f64(),
+        9 => std.ffi.Ptr.from_raw<f32>(data).read_at(at).to_f64(),
+        10 => std.ffi.Ptr.from_raw<f64>(data).read_at(at),
+        _ => if bit_at(data, i) { 1.0 } else { 0.0 },
+    }
+}
+
+/// Copies elements of type `code` to an array of type `to` at `into`. `to` matches `code`, or is
+/// a float type when nulls are present (mapped to NaN).
+fn ArrowArray.copy_to(array: ArrowArray, code: u32, to: u32, into: u64) needs { std.Unsafe } {
+    let data = array.buffer(1)
+    let present = if array.missing().is_some() { array.buffer(0) } else { 0 }
+    if present == 0 && code == to && code != BOOL {
+        copy_elements(SIZES[to.to_u64()], data, array.offset.to_u64(), [array.length.to_u64()], [1], into)
+        return
+    }
+    for i in 0..array.length.to_u64() {
+        let at = array.offset + i.to_i64()
+        let x = if present == 0 || bit_at(present, at) { number_at(data, code, at) } else { std.f64.NAN }
+        match to {
+            8 => std.ffi.MutPtr.from_raw<f16>(into).write_at(i, x.to_f16()),
+            9 => std.ffi.MutPtr.from_raw<f32>(into).write_at(i, x.to_f32()),
+            10 => std.ffi.MutPtr.from_raw<f64>(into).write_at(i, x),
+            _ => std.ffi.MutPtr.from_raw<u8>(into).write_at(i, if x != 0.0 { 1 } else { 0 }),
+        }
+    }
+}
+
+/// Wraps one or more Arrow chunks in a single `transfuse.tensor` for target type `wanted`. A
+/// single non-bool chunk with no nulls is borrowed in place (transferring ownership); otherwise
+/// elements are copied (Arrow packs bools as bits).
+fn open_arrow(mut arrays: [ArrowArray], code: u32, wanted: u32) -> Ref needs { Py, std.Unsafe } fails { Stop } {
+    let len: i64 = 0
+    let gap: Option<i64> = .None
+    for i in 0..arrays.len {
+        if gap.is_none() { if arrays[i].missing() is .Some(at) { gap = .Some(len + at) } }
+        len += arrays[i].length
+    }
+    if gap is .Some(at) {
+        let kind = KINDS[wanted.to_u64()]
+        if kind != "f" && kind != "c" {
+            raise(VALUE_ERROR, "element ${at} is missing, and ${DTYPES[wanted.to_u64()]} can't represent NaN")
+            fail Stop {}
+        }
+    }
+    let to = if gap.is_some() && KINDS[code.to_u64()] != "f" { FLOAT64 } else { code }
+    let size = SIZES[to.to_u64()]
+    let tensor = Tensor.empty(to, 1, true)
+    tensor.dims = alloc(16)?
+    let dims = std.ffi.MutPtr.from_raw<i64>(tensor.dims)
+    dims.write(len)
+    dims.write_at(1, size.to_i64())
+    if arrays.len == 1 && gap.is_none() && code != BOOL {
+        tensor.chunk = arrays[0]
+        tensor.first = arrays[0].buffer(1) + arrays[0].offset.to_u64() * size
+        let made = (move tensor).done().some()?
+        arrays[0].release = 0
+        return made
+    }
+    tensor.copy = Py.alloc(len.to_u64() * size + 1)
+    if tensor.copy == 0 {
+        Py.free(tensor.dims)
+        let _ = Py.no_memory()
+        fail Stop {}
+    }
+    tensor.first = tensor.copy
+    let into = tensor.copy
+    for i in 0..arrays.len {
+        arrays[i].copy_to(code, to, into)
+        into += arrays[i].length.to_u64() * size
+    }
+    (move tensor).done().some()?
+}
+
+/// Consumes `__arrow_c_array__`; returns 0 without an exception for unsupported element types.
+fn from_arrow_array(method: u64, wanted: u32) -> Ref needs { Py, std.Unsafe } fails { Stop } {
+    let pair = call(method, empty_tuple()).some()?
+    defer (move pair).drop_aside() // capsules release any remaining unmoved structs
+    if !is_kind(pair.at, IS_TUPLE) || pair.len() != 2 {
+        raise(TYPE_ERROR, "__arrow_c_array__ has to return two capsules")
+        fail Stop {}
+    }
+    let schema = some(Py.capsule_at(pair.item(0), c"arrow_schema"))?
+    let place = std.ffi.MutPtr.from_raw<ArrowArray>(some(Py.capsule_at(pair.item(1), c"arrow_array"))?)
+    let .Some(code) = std.ffi.Ptr.from_raw<ArrowSchema>(schema).read().code() else { return Ref { at: 0 } }
+    let arrays: [ArrowArray; 1] = [place.read()]
+    let made = open_arrow(mut arrays, code, wanted)?
+    place.write(arrays[0])
+    made
+}
+
+/// Raises ValueError with the error message reported by an Arrow stream.
+fn stream_failed(stream: ArrowStream, at: u64, error: i32) -> Stop needs { Py, Library } {
+    let why = Library.run_text(stream.get_last_error, at)
+    let text = if why.as_ptr() != 0 { why } else { Py.error_text(error) }
+    raise(VALUE_ERROR, "reading the array failed: ${try { text.to_str()? } catch { std.Malformed { .. } => "?" }}")
+    Stop {}
+}
+
+fn from_arrow_stream(method: u64, wanted: u32) -> Ref needs { Py, std.Unsafe, Library } fails { Stop } {
+    let capsule = call(method, empty_tuple()).some()?
+    defer (move capsule).drop_aside()
+    let at = some(Py.capsule_at(capsule.at, c"arrow_array_stream"))?
+    let stream = std.ffi.Ptr.from_raw<ArrowStream>(at).read()
+    let schema = ArrowSchema {
+        format: 0, name: 0, metadata: 0, flags: 0, n_children: 0, children: 0, dictionary: 0, release: 0, private_data: 0,
+    }
+    let error = Library.run_into_schema(stream.get_schema, at, mut schema)
+    if error != 0 { fail stream_failed(stream, at, error) }
+    let found = schema.code()
+    Library.run_schema(schema.release, mut schema)
+    let .Some(code) = found else { return Ref { at: 0 } }
+    let arrays: Vec<ArrowArray> = []
+    let failed: Option<i32> = .None
+    loop {
+        let next = Tensor.empty(0, 0, false).chunk
+        let error = Library.run_into_array(stream.get_next, at, mut next)
+        if error != 0 { failed = .Some(error) }
+        if error != 0 || next.release == 0 { break }
+        arrays.push(next)
+    }
+    let made = if failed is .Some(error) {
+        let _ = stream_failed(stream, at, error)
+        Ref { at: 0 }
+    } else {
+        try { open_arrow(mut arrays, code, wanted)? } catch { Stop { .. } => Ref { at: 0 } }
+    }
+    let raised = set_aside()
+    for i in 0..arrays.len() { if arrays[i].release != 0 { Library.run_array(arrays[i].release, mut arrays[i]) } }
+    raised.put_back()
+    (move made).some()?
+}
+
+// Protocol dispatch.
+
+/// Whether NumPy is loaded and `o.dtype` is a NumPy dtype (e.g. most pandas Series).
+fn is_in_numpy(o: u64) -> bool needs { Py } {
+    let name = put_str("numpy")
+    let numpy = Ref { at: if name.ok() { Py.loaded(name.at) } else { 0 } }
+    (move name).drop()
+    let kind = Ref { at: if numpy.ok() { Py.get_named(numpy.at, c"dtype") } else { 0 } }
+    (move numpy).drop()
+    let dtype = Ref { at: if kind.ok() { Py.get_named(o, c"dtype") } else { 0 } }
+    let found = dtype.ok() && Py.is_instance(dtype.at, kind.at) == 1
+    (move dtype).drop()
+    (move kind).drop()
+    Py.clear()
+    found
+}
+
+/// Wraps a non-buffer array in a `transfuse.tensor` via DLPack or Arrow. Returns 0 without an
+/// exception if neither protocol is supported; uses `(code, ndim)` in type-error messages.
+fn open_tensor(o: u64, code: u32, ndim: i32) -> Ref needs { Py, std.Unsafe, Library } {
+    Py.clear()
+    if is_float(o) || is_kind(o, IS_INT | IS_LIST) { return Ref { at: 0 } }
+    let refusal = Raised { kind: 0, value: 0, traceback: 0 }
+    // Try protocols in order: e.g. pyarrow supports bool arrays via Arrow but not DLPack.
+    for i in 0..3 {
+        let method = Ref { at: Py.get_named(o, match i { 0 => c"__dlpack__", 1 => c"__arrow_c_array__", _ => c"__arrow_c_stream__" }) }
+        if !method.ok() {
+            (move method).drop()
+            Py.clear()
+            continue
+        }
+        refusal.forget()
+        let made = if i > 0 && is_in_numpy(o) {
+            asarray(o)
+        } else {
+            try {
+                match i {
+                    0 => from_dlpack(method.at, code, ndim)?,
+                    1 => from_arrow_array(method.at, code)?,
+                    _ => from_arrow_stream(method.at, code)?,
+                }
+            } catch { Stop { .. } => Ref { at: 0 } }
+        }
+        refusal = set_aside()
+        (move method).drop()
+        if made.ok() { return made }
+        (move made).drop()
+    }
+    refusal.put_back()
+    Ref { at: 0 }
+}
+
+/// Returns an object supporting `obj[...] = value` for write-back: a NumPy view for foreign
+/// tensors, since not all libraries accept NumPy values in slice assignment.
+@export("tf_assignable")
+pub fn assignable(o: u64) -> u64 {
+    provide { Py, std.Unsafe } {
+        provide { Library } {
+            let tensor = if Py.is_buffer(o) != 0 { Ref { at: 0 } } else { open_tensor(o, FLOAT64, -1) }
+            let seen = if tensor.ok() { asarray(tensor.at) } else if Py.occurred() != 0 { Ref { at: 0 } } else { Ref.to(o) }
+            (move tensor).drop()
+            (move seen).give()
+        }
+    }
+}

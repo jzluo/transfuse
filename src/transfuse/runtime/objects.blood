@@ -1,0 +1,144 @@
+// Storage and loan management for Blood values owned by Python objects.
+namespace transfuse_bridge
+
+/// Traps unconditionally to abort non-fallible Blood code after a callback raises.
+fn never<T: ?Discard>() -> T requires false { never() }
+
+/// Moves a value out of an `Option` slot (used to move values out of closures).
+fn taken<T: std.Storable>(mut o: Option<T>) -> T {
+    let .Some(x) = o.take() else { return never() }
+    x
+}
+
+/// Borrows a value that `taken` will later move out (always `.Some` until then).
+fn held<T: std.Storable>(o: Option<T>) -> view T {
+    if o is .Some(x) { x } else { held(o) }
+}
+
+// Blood's box handle table holds 65,532 entries, so each entry stores a page of 256 slots. Values
+// are wrapped in `Shared` to allow concurrent reads. runtime.c assigns slots and tracks active
+// readers and writers, ensuring a value being mutated or consumed has no concurrent users.
+
+/// Stores `x` in a free slot of `room`, returning `(page, slot)` or `(0, 0)` on failure.
+fn store<T: std.Portable + std.Shareable + std.Storable>(room: u32, move x: T) -> (u64, u64) needs { Py } {
+    let page: u64 = 0
+    let at: u64 = 0
+    while !Py.find_place(room, mut page, mut at) {
+        if !Py.add_page(room, new_page<T>()) { return (0, 0) }
+    }
+    dropped(swap(page, at, .Some(Shared.new(move x))))
+    (page, at)
+}
+
+fn new_page<T: std.Portable + std.Shareable + std.Storable>() -> u64 {
+    let places: Vec<Option<Shared<T>>> = Vec.new_linear()
+    for _ in 0..256 { places.push_linear(.None) }
+    match std.hot.try_box_new_shared(move places) {
+        .Ok(page) => page,
+        .Err(full) => {
+            full.drain_with({ move x => dropped(move x) })
+            0
+        }
+    }
+}
+
+fn dropped<T: std.Portable + std.Shareable + std.Storable>(move x: Option<Shared<T>>) {
+    if (move x) is .Some(shared) { shared.release() }
+}
+
+/// Replaces the value in `(page, at)` with `new` and returns the previous entry.
+fn swap<T: std.Portable + std.Shareable + std.Storable>(page: u64, at: u64, move new: Option<Shared<T>>) -> Option<Shared<T>> {
+    let (lease, places) = open_page<T>(page)
+    let old = std.mem.replace(mut places[at], move new)
+    std.hot.box_restore(move lease, move places)
+    old
+}
+
+fn share<T: std.Portable + std.Shareable + std.Storable>(page: u64, at: u64) -> Shared<T> {
+    let (lease, places) = open_page<T>(page)
+    let mine = if places[at] is .Some(shared) { shared.share() } else { never() }
+    std.hot.box_restore(move lease, move places)
+    mine
+}
+
+fn open_page<T: std.Portable + std.Shareable + std.Storable>(page: u64) -> (std.hot.BoxLease<Vec<Option<Shared<T>>>>, Vec<Option<Shared<T>>>) {
+    loop {
+        match std.hot.try_box_lease(page, std.hot.box_key<Vec<Option<Shared<T>>>>()) {
+            .Claimed(opened) => { return opened }
+            // Spin briefly while another thread holds the page lease.
+            .Busy => {}
+            .Invalid => { return never() }
+        }
+    }
+}
+
+fn with_ref<T: std.Portable + std.Shareable + std.Storable, R>(page: u64, at: u64, f: T -> R from { f }) -> R {
+    let mine = share<T>(page, at)
+    let out = mine.with(f)
+    mine.release()
+    out
+}
+
+// Empties the slot during mutation so a trap leaves it empty.
+fn with_mut<T: std.Portable + std.Shareable + std.Storable, R>(page: u64, at: u64, f: (mut T) -> R from { f }) -> R {
+    let value = take<T>(page, at)
+    let out = f(mut value)
+    dropped(swap(page, at, .Some(Shared.new(move value))))
+    out
+}
+
+/// Removes and unwraps the value from `(page, at)`. Traps if a previous reader trapped and leaked
+/// a `Shared` reference.
+fn take<T: std.Portable + std.Shareable + std.Storable>(page: u64, at: u64) -> T {
+    let .Some(shared) = swap<T>(page, at, .None) else { return never() }
+    match (move shared).try_unwrap() {
+        .Ok(value) => value,
+        .Err(still) => {
+            still.release()
+            never()
+        }
+    }
+}
+
+/// Restores a value removed by `take` (e.g. when a `requires` check fails).
+fn put_back<T: std.Portable + std.Shareable + std.Storable>(page: u64, at: u64, move x: T) {
+    dropped(swap(page, at, .Some(Shared.new(move x))))
+}
+
+fn drop_place<T: std.Portable + std.Shareable + std.Storable>(page: u64, at: u64) { dropped(swap<T>(page, at, .None)) }
+
+
+// Borrowing and consuming Blood-backed Python objects (usage counts live in runtime.c).
+
+/// Acquires argument `i` in `mode`, raising an exception on failure.
+fn take_object(tf: u64, i: u64, cls: u32, mode: u32, mut page: u64, mut at: u64) -> bool needs { Py } {
+    let why = Py.take_object(tf, i, cls, mode, mut page, mut at)
+    if why != 0 { let _ = unusable(tf, Py.arg(tf, i), cls, why) }
+    why == 0
+}
+
+/// Borrows a nested Blood-backed object until `Py.return_object` releases it.
+fn borrow_object(tf: u64, o: u64, cls: u32, mut page: u64, mut at: u64) needs { Py } fails { Stop } {
+    let why = Py.borrow_object(tf, o, cls, mut page, mut at)
+    if why != 0 { fail unusable(tf, o, cls, why) }
+}
+
+/// Raises the error when `Py.take_object` rejects argument `i`.
+@export("tf_refuse_object")
+pub fn refuse_object(tf: u64, i: u64, cls: u32, why: i32) {
+    provide { Py } { let _ = unusable(tf, Py.arg(tf, i), cls, why) }
+}
+
+/// Raises the error for a non-zero `tf_use` status code from runtime.c.
+fn unusable(tf: u64, o: u64, cls: u32, why: i32) -> Stop needs { Py } {
+    let name = class_def(cls).name
+    raise(RUNTIME_ERROR, match why {
+        1 => return not_a(tf, cls, o),
+        2 => "an earlier call consumed this ${name}",
+        3 => "this ${name} was lost when a call that was changing it failed",
+        4 => "this ${name} is in use by another call",
+        5 => "${name}.__init__() was never called",
+        _ => "this ${name} can't change since a call that was reading it failed",
+    })
+    Stop {}
+}

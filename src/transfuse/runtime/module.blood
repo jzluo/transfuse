@@ -1,0 +1,276 @@
+// Module initialization and class registration when Python imports the extension.
+namespace transfuse_bridge
+
+/// Metadata for a Python module. Entry 0 is the root extension (with `name == ""`); submodules
+/// use names relative to it, such as `"shapes.solid"`.
+struct ModuleDef { name: str, parent: i64, doc: str }
+
+struct ClassDef {
+    kind: ClassKind
+    module: i64
+    name: str
+    /// Field names for a record or variant.
+    fields: Vec<str>
+    /// Cross-extension sharing key, or empty if the class cannot be shared.
+    key: str
+    /// Whether the class is defined by this package rather than a dependency.
+    own: bool
+    /// False when the class defines `__eq__` without `__hash__`.
+    hashable: bool
+    // Remaining fields apply only to `ClassKind.Object`.
+    doc: std.ffi.CStr
+    /// Index into `drop_of` and `tf_rooms`.
+    room: i32
+    constructible: bool
+    /// Whether instances can retain Python objects (requires GC support).
+    keeps: bool
+}
+
+@derive(Copy)
+enum ClassKind { Record, Enum, Union, Variant, Object, Error }
+
+/// Module constant (`cls < 0`) or class constant (`cls >= 0`).
+struct ConstantDef { module: i64, cls: i64, name: str, value: i64 }
+
+/// Module function (`cls < 0`) or class method (`cls >= 0`); `method_of` holds its address.
+@derive(Copy)
+struct MethodDef { module: i64, cls: i64, name: std.ffi.CStr, how: u64, doc: std.ffi.CStr }
+
+/// Class property whose callbacks are returned by `getter_of` and `setter_of`.
+@derive(Copy)
+struct PropertyDef { cls: i64, name: std.ffi.CStr, doc: std.ffi.CStr }
+
+// `PyMethodDef.ml_flags` constants (part of the Python stable ABI).
+const NO_ARGUMENTS: u64 = 4
+const ONE_ARGUMENT: u64 = 8
+const OF_ITS_CLASS: u64 = 16
+const STATIC: u64 = 32
+/// `METH_FASTCALL | METH_KEYWORDS`: arguments in an array, trailing keyword names in a tuple.
+const ARGUMENTS: u64 = 130
+
+/// Entry point called by `start.c` to return the module init object to Python's importer.
+@export("tf_module")
+pub fn module() -> u64 {
+    provide { Py, Frame, Entries } {
+        Py.reserve(CLASSES, ROOMS, SLOT_TEXTS + TEXTS)
+        for room in 0..ROOMS { Py.set_room(room, drop_of(room)) }
+        Frame.make_module(NAME, DOC, Entries.exec())
+    }
+}
+
+/// Populates the module on import or reload, reusing existing classes across reloads.
+@export("tf_set_up")
+pub fn set_up(root: u64) -> bool {
+    provide { Py, Entries, std.Unsafe } {
+        let value = Ref { at: Py.new_function(def_of(c"value", Entries.value().raw(), ONE_ARGUMENT, c""), 0, 0) }
+        let ok = value.ok() && try {
+            fill_module(root, value.at)?
+            true
+        } catch { Stop {} => false }
+        (move value).drop()
+        ok
+    }
+}
+
+/// Copies `words` into permanent `PyMem_Malloc` storage for Python metadata structs.
+fn lasting(words: [u64]) -> u64 needs { Py, std.Unsafe } {
+    let at = Py.alloc(words.len * 8)
+    if at == 0 { let _ = Py.no_memory() }
+    for i in 0..if at == 0 { 0 } else { words.len } { std.ffi.MutPtr.from_raw<u64>(at).write_at(i, words[i]) }
+    at
+}
+
+/// Allocates a single-entry, null-terminated `PyMethodDef` array.
+fn def_of(name: std.ffi.CStr, at: u64, how: u64, doc: std.ffi.CStr) -> u64 needs { Py, std.Unsafe } {
+    lasting([name.as_ptr(), at, how, doc_at(doc), 0, 0, 0, 0])
+}
+
+/// Returns the C-string pointer for `doc`, or 0 if empty.
+fn doc_at(doc: std.ffi.CStr) -> u64 { if plain_text(doc).is_empty() { 0 } else { doc.as_ptr() } }
+
+fn fill_module(root: u64, value: u64) needs { Py, Entries, std.Unsafe } fails { Stop } {
+    let home = root_name(read(Ref { at: Py.module_name(root) }.some()?))
+    let modules = add_modules(root, home).some()?
+    defer (move modules).drop()
+    if Py.slot(SLOT_PLACES) == 0 {
+        some(settled(SLOT_HOME, put_str(home)))?
+        make_classes(home, value)?
+        some(settled(SLOT_PLACES, Ref { at: Py.new_dict() }))?
+    }
+    let ok = set_attribute(root, "__blood_source__", Ref.to(Py.slot(SLOT_PLACES)))
+    for cls in 0..CLASSES {
+        let def = class_def(cls)
+        if def.kind is .Variant { continue }
+        ok = ok && set_attribute(Py.list_at(modules.at, def.module), def.name, Ref.to(Py.class(cls)))
+    }
+    for i in 0..CONSTANTS {
+        let def = constant_def(i)
+        let owner = if def.cls < 0 { Py.list_at(modules.at, def.module) } else { Py.class(def.cls.to_u32()) }
+        ok = ok && set_attribute(owner, def.name, call1(value, put_int(def.value)))
+    }
+    if !ok { fail Stop {} }
+    let globals = Pairs.new()
+    globals.add(put_str("_modules"), Ref.to(modules.at))
+    let done = run_code(EPILOGUE, (move globals).done()).some()?
+    (move done).drop()
+}
+
+/// Public module name for classes and submodules. Wheels wrap extensions as `pkg.pkg`, so this
+/// strips a repeated trailing component (`shapes.shapes` -> `shapes`).
+fn root_name(name: str) -> str {
+    let dot = try { name.rfind(".")? } catch { std.NotFound { .. } => return name.clone() }
+    let (outer, last) = (part(name, 0, dot), part(name, dot + 1, name.len()))
+    if outer == last || outer.ends_with(".${last}") { outer } else { name.clone() }
+}
+
+fn full_name(home: str, below: str) -> str { if below.is_empty() { home.clone() } else { "${home}.${below}" } }
+
+/// Creates the root module and all submodules, returning them in a Python list.
+fn add_modules(root: u64, home: str) -> Ref needs { Py, Entries, std.Unsafe } {
+    let out = Items.list(MODULES.to_u64())
+    out.add(if add_functions(root, 0) { Ref.to(root) } else { Ref { at: 0 } })
+    for i in 1..MODULES {
+        if !out.ok { break }
+        let def = module_def(i)
+        out.add(submodule(def, i, full_name(home, def.name), Py.list_at(out.at, def.parent)))
+    }
+    (move out).done()
+}
+
+/// Registers all top-level functions belonging to module `i`.
+fn add_functions(o: u64, i: u32) -> bool needs { Py, Entries, std.Unsafe } {
+    for k in 0..METHODS.len() {
+        let row = METHODS[k]
+        if row.cls >= 0 || row.module != i.to_i64() { continue }
+        let def = def_of(row.name, method_of(k), row.how, row.doc)
+        if def == 0 || Py.add_functions(o, def) != 0 { return false }
+    }
+    true
+}
+
+fn submodule(def: ModuleDef, i: u32, name: str, parent: u64) -> Ref needs { Py, Entries, std.Unsafe } {
+    let key = put_str(name)
+    let made = Ref { at: if key.ok() { Py.new_module(key.at) } else { 0 } }
+    let last = try { def.name.rfind(".")? + 1 } catch { std.NotFound { .. } => 0 }
+    let ok = made.ok() && add_functions(made.at, i)
+        && (def.doc.is_empty() || set_attribute(made.at, "__doc__", put_str(def.doc)))
+        && set_attribute(parent, part(def.name, last, def.name.len()), Ref.to(made.at))
+        && Py.put_item(Py.modules(), key.at, made.at) == 0
+    (move key).drop()
+    finished((move made).give(), ok)
+}
+
+/// Creates all classes: `PRELUDE` builds Python-side classes and `object_type` creates
+/// Blood-backed types.
+fn make_classes(home: str, value: u64) needs { Py, Entries, std.Unsafe } fails { Stop } {
+    let globals = Pairs.new()
+    globals.add(put_str("_root"), put_str(home))
+    globals.add(put_str("_value"), Ref.to(value))
+    globals.add(put_str("_made"), Ref { at: Py.new_list(0) })
+    let ran = run_code(PRELUDE, (move globals).done()).some()?
+    defer (move ran).drop()
+    let made = Py.dict_get(ran.at, c"_made")
+    let next: i64 = 0
+    for cls in 0..CLASSES {
+        let def = class_def(cls)
+        if def.kind is .Object {
+            add_class(def, cls, object_type(def, "${full_name(home, module_def(def.module.to_u32()).name)}.${def.name}"))?
+        } else {
+            add_class(def, cls, Ref.to(Py.list_at(made, next)))?
+            next += 1
+        }
+    }
+}
+
+fn object_type(def: ClassDef, name: str) -> Ref needs { Py } {
+    let text = put_str(name)
+    let out = Ref { at: if text.ok() { Py.new_type(text.at, def.doc, def.constructible, def.keeps) } else { 0 } }
+    (move text).drop()
+    out
+}
+
+fn add_class(def: ClassDef, cls: u32, move made: Ref) needs { Py, Entries, std.Unsafe } fails { Stop } {
+    let own = made.at
+    let kind = if def.key.is_empty() { move made } else { shared(def, move made) }
+    let ok = kind.ok()
+    if ok && (def.own || kind.at == own) {
+        ok = furnish(cls, kind.at) && (def.hashable || set_attribute(kind.at, "__hash__", Ref.none()))
+    }
+    let parts = if !ok { Ref { at: 0 } } else if def.kind is .Enum { Ref { at: Py.tuple_of(kind.at) } } else { names(def.fields) }
+    if !parts.ok() {
+        (move parts).drop()
+        (move kind).drop()
+        fail Stop {}
+    }
+    Py.set_class(cls, (move kind).give(), (move parts).give(), def.room, def.keeps)
+}
+
+/// Attaches methods and properties defined for class `cls` onto type `kind`.
+fn furnish(cls: u32, kind: u64) -> bool needs { Py, Entries, std.Unsafe } {
+    for k in 0..METHODS.len() {
+        let row = METHODS[k]
+        if row.cls != cls.to_i64() { continue }
+        let def = def_of(row.name, method_of(k), row.how, row.doc)
+        if def == 0 { return false }
+        let made = if row.how & STATIC != 0 {
+            Py.new_function(def, 0, 0)
+        } else if row.how & OF_ITS_CLASS != 0 {
+            Py.new_class_method(kind, def)
+        } else {
+            Py.new_method(kind, def)
+        }
+        if !set_member(kind, row.name, Ref { at: made }) { return false }
+    }
+    for k in 0..PROPERTIES.len() {
+        let row = PROPERTIES[k]
+        if row.cls != cls.to_i64() { continue }
+        let def = lasting([row.name.as_ptr(), getter_of(k), setter_of(k), doc_at(row.doc), 0]) // PyGetSetDef
+        if def == 0 || !set_member(kind, row.name, Ref { at: Py.new_property(kind, def) }) { return false }
+    }
+    true
+}
+
+fn set_member(kind: u64, name: std.ffi.CStr, move made: Ref) -> bool needs { Py } {
+    let ok = made.ok() && Py.set_named(kind, name, made.at) == 0
+    (move made).drop()
+    ok
+}
+
+/// Returns the shared Python class registered for `def.key` across extensions, registering `made`
+/// if none exists yet. The defining package supplies `__module__` and methods.
+fn shared(def: ClassDef, move made: Ref) -> Ref needs { Py } {
+    // Use setdefault so concurrent imports atomically agree on a single class object.
+    let types = ask(Py.interpreter_dict(Py.interpreter()), c"setdefault", tuple2(put_str("transfuse.types.1"), Ref { at: Py.new_dict() }))
+    let known = ask(types.at, c"setdefault", tuple2(put_str(def.key), Ref.to(made.at)))
+    (move types).drop()
+    if known.ok() && known.at != made.at && def.own {
+        let module = Ref { at: Py.get_named(made.at, c"__module__") }
+        if !module.ok() || Py.set_named(known.at, c"__module__", module.at) != 0 { Py.clear() }
+        (move module).drop()
+    }
+    (move made).drop()
+    known
+}
+
+/// Builds a tuple of interned field-name strings for faster attribute access.
+fn names(fields: [str]) -> Ref needs { Py } {
+    let out = Items.tuple(fields.len)
+    for name in fields {
+        let at = put_str(name).give()
+        if at != 0 { Py.intern(mut at) }
+        out.add(Ref { at })
+    }
+    (move out).done()
+}
+
+/// Module-level `__getattr__` on the root module, reporting why skipped Blood items are absent.
+@export("tf_no_attribute")
+pub fn no_attribute(module: u64, name: u64) -> u64 {
+    provide { Py } {
+        Py.enter_thread()
+        let (home, wanted) = (read(Ref { at: Py.module_name(module) }), shown(name))
+        let why = skipped(wanted)
+        raise(ATTRIBUTE_ERROR, if why.is_empty() { "module '${home}' has no attribute '${wanted}'" } else { "${home}.${wanted} can't be called from Python: ${why}" })
+        0
+    }
+}

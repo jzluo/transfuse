@@ -1,0 +1,214 @@
+// Converting Blood values to Python objects. Each function returns an owned `Ref` (0 if a Python
+// exception is set).
+namespace transfuse_bridge
+
+fn put_bool(x: bool) -> Ref needs { Py } { Ref.to(Py.known(if x { TRUE } else { FALSE })) }
+fn put_int(x: i64) -> Ref needs { Py } { Ref { at: Py.new_int(x) } }
+fn put_unsigned(x: u64) -> Ref needs { Py } { Ref { at: Py.new_unsigned(x) } }
+fn put_float(x: f64) -> Ref needs { Py } { Ref { at: Py.new_float(x) } }
+fn put_complex(re: f64, im: f64) -> Ref needs { Py } { Ref { at: Py.new_complex(re, im) } }
+fn put_str(x: [u8]) -> Ref needs { Py } { Ref { at: Py.new_text(x, x.len.to_i64(), c"replace") } }
+fn put_bytes(x: [u8]) -> Ref needs { Py } { Ref { at: Py.new_bytes(x, x.len.to_i64()) } }
+
+fn put_path(x: [u8]) -> Ref needs { Py } {
+    call1(imported(SLOT_PATH, c"pathlib", c"Path"), Ref { at: Py.new_path_text(x, x.len.to_i64()) })
+}
+
+fn put_big(x: std.bigint.BigInt) -> Ref needs { Py } {
+    if x.bit_len() < 64 { return put_int(x.to_i64_wrapping()) }
+    call2(Py.known(INT), put_str(x.to_str_radix(16)), put_int(16))
+}
+
+/// Builds a standard-library Python object from integer `parts` via `convert.py`.
+fn put_parts(what: u32, parts: [i64]) -> Ref needs { Py } {
+    let args = Items.tuple(parts.len)
+    for part in parts { args.add(put_int(part)) }
+    let make = converter(c"PUT", what)
+    let out = call(make.at, (move args).done())
+    (move make).drop()
+    out
+}
+
+/// Returns entry `what` from `convert.py`'s `GET` or `PUT` table, initializing on first use.
+fn converter(which: std.ffi.CStr, what: u32) -> Ref needs { Py } {
+    let names = Py.slot(SLOT_CONVERTERS)
+    if names == 0 { names = settled(SLOT_CONVERTERS, run_code(CONVERTERS, Ref { at: Py.new_dict() })) }
+    if names == 0 { return Ref { at: 0 } }
+    Ref { at: Py.sequence_at(Py.dict_get(names, which), what.to_i64()) }
+}
+
+/// Builds a NumPy `datetime64` or `timedelta64` from nanoseconds.
+fn put_moment(date: bool, ns: i64) -> Ref needs { Py } { call2(moment_type(date), put_int(ns), put_str("ns")) }
+
+fn moment_type(date: bool) -> u64 needs { Py } {
+    if date { imported(SLOT_DATETIME64, c"numpy", c"datetime64") } else { imported(SLOT_TIMEDELTA64, c"numpy", c"timedelta64") }
+}
+
+/// Constructs an instance of text class `what` by passing `text` to its Python constructor.
+fn put_text(what: u32, text: str) -> Ref needs { Py } { call1(text_type(what), put_str(text)) }
+
+fn text_type(what: u32) -> u64 needs { Py } {
+    let (module, name) = text_class(what)
+    imported(SLOT_TEXTS + what, module, name)
+}
+
+/// Returns enum member `i` of class `cls`.
+fn put_member(cls: u32, i: u64) -> Ref needs { Py } { Ref.to(Py.tuple_at(Py.fields(cls), i.to_i64())) }
+
+// Inlining is required: a recursive type's converter passes itself to these.
+
+@inline
+fn put_option<T>(x: Option<T>, f: T -> Ref from {}) -> Ref needs { Py } {
+    if x is .Some(value) { f(value) } else { Ref.none() }
+}
+
+@inline
+fn take_option<T>(move x: Option<T>, f: |move T| -> Ref) -> Ref needs { Py } {
+    if (move x) is .Some(value) { f(move value) } else { Ref.none() }
+}
+
+@inline
+fn put_list<T>(xs: [T], f: T -> Ref from {}) -> Ref needs { Py } {
+    let out = Items.list(xs.len)
+    for x in xs { out.add(f(x)) }
+    (move out).done()
+}
+
+@inline
+fn take_list<T>(move xs: Vec<T>, f: |move T| -> Ref) -> Ref needs { Py } {
+    let out = Items.list(xs.len())
+    for x in move xs { out.add(f(move x)) }
+    (move out).done()
+}
+
+@inline
+fn take_deque<T>(move xs: std.VecDeque<T>, f: |move T| -> Ref) -> Ref needs { Py } {
+    let out = Items.list(xs.len())
+    while xs.pop_front() is .Some(x) { out.add(f(move x)) }
+    (move out).done()
+}
+
+@inline
+fn put_map<K: std.Hash + std.Eq, V>(m: Map<K, V>, key: K -> Ref from {}, value: V -> Ref from {}) -> Ref needs { Py } {
+    let out = Pairs.new()
+    let keys = m.keys_view()
+    let values = m.values_view()
+    for i in 0..keys.len() { out.add(key(keys[i]), value(values[i])) }
+    (move out).done()
+}
+
+@inline
+fn take_map<K: std.Hash + std.Eq, V>(move m: Map<K, V>, key: |move K| -> Ref, value: |move V| -> Ref) -> Ref needs { Py } {
+    let out = Pairs.new()
+    for e in move (move m).into_entries() {
+        let (k, v) = move e
+        out.add(key(move k), value(move v))
+    }
+    (move out).done()
+}
+
+@inline
+fn take_ordered<K: std.Hash + std.Eq, V>(move m: std.OrderedMap<K, V>, key: |move K| -> Ref, value: |move V| -> Ref) -> Ref needs { Py } {
+    let out = Pairs.new()
+    for e in move (move m).into_entries() {
+        let (k, v) = move e
+        out.add(key(move k), value(move v))
+    }
+    (move out).done()
+}
+
+@inline
+fn put_ordered<K: std.Hash + std.Eq, V>(m: std.OrderedMap<K, V>, key: K -> Ref from {}, value: V -> Ref from {}) -> Ref needs { Py } {
+    let out = Pairs.new()
+    m.for_each({ k, v => out.add(key(k), value(v)) })
+    (move out).done()
+}
+
+@inline
+fn put_btree<K: std.Ord, V>(m: std.BTreeMap<K, V>, key: K -> Ref from {}, value: V -> Ref from {}) -> Ref needs { Py } {
+    let out = Pairs.new()
+    m.for_each({ k, v => out.add(key(k), value(v)) })
+    (move out).done()
+}
+
+@inline
+fn put_set<T: std.Hash + std.Eq>(s: Set<T>, f: T -> Ref from {}) -> Ref needs { Py } {
+    let out = Members.new()
+    for x in s.items_view() { out.add(f(x)) }
+    (move out).done()
+}
+
+@inline
+fn put_btree_set<T: std.Ord>(s: std.BTreeSet<T>, f: T -> Ref from {}) -> Ref needs { Py } {
+    let out = Members.new()
+    s.for_each({ x => out.add(f(x)) })
+    (move out).done()
+}
+
+/// Stores `x` in `room` and wraps it in a new Python object of class `cls`.
+fn put_object<T: std.Portable + std.Shareable + std.Storable>(tf: u64, cls: u32, room: u32, move x: T) -> Ref needs { Py } {
+    let (page, at) = store(room, move x)
+    Ref { at: Py.wrap(tf, cls, page, at) }
+}
+
+/// Stores `x` in `room` and binds it to `self` inside `__init__`.
+fn put_self<T: std.Portable + std.Shareable + std.Storable>(tf: u64, cls: u32, room: u32, move x: T) -> Ref needs { Py } {
+    let (page, at) = store(room, move x)
+    if page == 0 { return Ref { at: 0 } }
+    if Py.wrap_self(tf, cls, page, at) == 0 { return Ref.none() }
+    raise(RUNTIME_ERROR, "${class_def(cls).name} is in use")
+    Ref { at: 0 }
+}
+
+/// Updates a mutable Python argument in place with the converted `value`.
+fn write_back(target: u64, move value: Ref) -> bool needs { Py } {
+    let ok = value.ok() && replace(target, value.at)
+    (move value).drop()
+    ok
+}
+
+fn replace(target: u64, with: u64) -> bool needs { Py } {
+    if is_kind(target, IS_LIST) { return Py.set_slice(target, 0, Py.list_len(target), with) == 0 }
+    if is_kind(target, IS_DICT) {
+        Py.dict_clear(target)
+        return Py.dict_update(target, with) == 0
+    }
+    if is_set(target) {
+        if Py.set_clear(target) != 0 { return false }
+        let done = ask(target, c"update", tuple1(Ref.to(with)))
+        let ok = done.ok()
+        (move done).drop()
+        return ok
+    }
+    let kind = class_of(with)
+    if kind is .Some(cls) {
+        let names = Py.fields(cls)
+        for i in 0..Py.tuple_len(names) {
+            let name = Py.tuple_at(names, i)
+            let field = Ref { at: Py.get(with, name) }
+            let ok = field.ok() && Py.set(target, name, field.at) == 0
+            (move field).drop()
+            if !ok { return false }
+        }
+        return true
+    }
+    let array = Ref { at: Py.assignable(target) }
+    let ok = array.ok() && Py.put_item(array.at, Py.known(ELLIPSIS), with) == 0
+    (move array).drop()
+    ok
+}
+
+/// Returns the class-table index of `o` if its exact type is registered in this extension.
+fn class_of(o: u64) -> Option<u32> needs { Py } {
+    let kind = Py.type_of(o)
+    for cls in 0..CLASSES { if Py.class(cls) == kind { return .Some(cls) } }
+    .None
+}
+
+/// Nanoseconds since midnight.
+fn clock_ns(t: std.time.TimeOfDay) -> i64 {
+    let seconds = (t.hour.to_i64() * 60 + t.minute.to_i64()) * 60 + t.second.to_i64()
+    seconds * 1_000_000_000 + t.nano.to_i64()
+}
+
+fn clock_at(ns: i64) -> std.time.TimeOfDay { std.time.utc(std.time.Timestamp { ns }).time }

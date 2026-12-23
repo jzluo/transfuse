@@ -1,0 +1,92 @@
+# Builds this project's wheels, and publishes them to PyPI when a tag such as v1.0 is pushed.
+# Tell PyPI first: https://docs.pypi.org/trusted-publishers, with the workflow `wheels.yml` and the
+# environment `pypi`. There is no password or token to store.
+name: wheels
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD_VERSION: 0.0.20
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    # A wheel runs on systems with at least the glibc version that it was built with, here 2.28.
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Clang and Blood
+        run: |
+          dnf install -y clang
+          curl -fsSL -o /tmp/install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh /tmp/install.sh
+      # One wheel for Python 3.11 and later, one for free-threaded 3.14, and one for free-threaded
+      # 3.15 and later.
+      - name: Build
+        run: |
+          for python in cp311-cp311 cp314-cp314t cp315-cp315t; do
+            /opt/python/$python/bin/python -m pip wheel --no-deps -w dist .
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14t", "3.15t"]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh /tmp/install.sh
+      - name: Build
+        run: python -m pip wheel --no-deps -w dist .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run build --sdist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, sdist]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write # which PyPI recognizes the workflow by
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

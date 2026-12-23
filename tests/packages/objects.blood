@@ -1,0 +1,65 @@
+namespace objects
+
+pub struct Odd { pub n: i64 }
+
+pub fn floats(o: python.Object) -> Vec<f64> needs { python.Python } fails { python.Error } { o.to_f64s()? }
+pub fn ints(o: python.Object) -> Vec<i64> needs { python.Python } fails { python.Error } { o.to_i64s()? }
+pub fn texts(o: python.Object) -> Vec<str> needs { python.Python } fails { python.Error } { o.to_strs()? }
+
+pub fn array(xs: Vec<f64>, shape: Vec<u64>) -> python.Object needs { python.Python } fails { python.Error } {
+    python.f64_array(xs, shape.clone())?
+}
+
+pub fn get(o: python.Object, key: python.Object) -> Option<python.Object> needs { python.Python } fails { python.Error } {
+    o.get(key)?
+}
+
+/// Enters a context manager and returns its value, or fails inside it: with a Blood error if `how`
+/// is 1, and with a Python exception if it is 2.
+pub fn enter(manager: python.Object, how: i64) -> python.Object needs { python.Python } fails { python.Error, Odd } {
+    manager.with() { x =>
+        if how == 1 { fail Odd { n: how } }
+        if how == 2 { let _ = x.attr("nothing")? }
+        x
+    }?
+}
+
+/// The total length of the items as text. Fails if one is `None`.
+pub fn total(items: python.Object) -> u64 needs { python.Python } fails { python.Error, Odd } {
+    let total: u64 = 0
+    items.each() { x =>
+        if x.is_none() { fail Odd { n: 1 } }
+        total += x.to_str()?.len()
+    }?
+    total
+}
+
+/// An object from inside a `tidy`, after another one has reused its index.
+pub fn stale() -> python.Object needs { python.Python } fails { python.Error } {
+    let inner = python.tidy() { python.str("inner")? }?
+    let other = python.str("other")?
+    let _ = other.to_str()?
+    inner
+}
+
+/// Objects from around, before and after a `tidy`.
+pub fn around(o: python.Object) -> str needs { python.Python } fails { python.Error } {
+    let before = python.str("b")?
+    let inside = python.tidy() {
+        let c = python.str("c")?
+        let deeper = python.tidy() { python.str("d")?.to_str()? }?
+        "${before.to_str()?}${c.to_str()?}$deeper"
+    }?
+    let after = python.str("e")?
+    "${o.to_str()?}$inside${before.to_str()?}${after.to_str()?}"
+}
+
+/// A `Kept` from inside a `tidy`.
+pub fn kept(o: python.Object) -> python.Kept needs { python.Python } fails { python.Error } {
+    python.tidy() { python.list([o])?.keep() }?
+}
+
+/// The report of an exception from inside a `tidy`.
+pub fn report(o: python.Object) -> str needs { python.Python } fails { python.Error } {
+    try { python.tidy() { o.key("k")?.to_str()? }? } catch { e => e.report()? }
+}

@@ -1,0 +1,422 @@
+"""Parse the signatures and definitions that `blood map` and `blood show` print."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from itertools import takewhile
+
+_TOKEN = re.compile(
+    r"""
+    (?P<skip>[ \t\r]+|//[^\n]*)
+  | (?P<text>"(?:\\.|[^"\\])*"|->|=>|\n|(?:r\#)?[A-Za-z_]\w*(?:\.(?:r\#)?[A-Za-z_]\w*)*|\d\w*|.)
+    """,
+    re.VERBOSE,
+)
+_CLOSERS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+
+
+@dataclass(frozen=True)
+class Type:
+    """A Blood type.
+
+    `name` is a type's name, or one of these: `[]` (a slice), `[;]` (a fixed array, whose length is
+    in `source`), `()` (a tuple), `view`, `->` (a closure, whose last argument is what it returns),
+    `move` (how a closure takes a parameter), or `?` for anything else, which `source` spells.
+    """
+
+    name: str
+    args: tuple[Type, ...] = ()
+    source: str = ""
+    fails: bool = False
+    """Whether a closure can fail."""
+
+    def __str__(self) -> str:
+        inner = ", ".join(map(str, self.args))
+        match self.name:
+            case "?":
+                return self.source
+            case "[]":
+                return f"[{inner}]"
+            case "[;]":
+                return f"[{inner}; {self.source}]"
+            case "()":
+                return f"({inner})"
+            case "view" | "move":
+                return f"{self.name} {inner}"
+            case "->":
+                params = ", ".join(map(str, self.args[:-1]))
+                return f"({params}) -> {self.args[-1]}{' fails E' if self.fails else ''}"
+        return f"{self.name}<{inner}>" if self.args else self.name
+
+    def map(self, rename: Callable[[Type], Type]) -> Type:
+        """This type with `rename` applied to it and its arguments, innermost first."""
+        return rename(replace(self, args=tuple(arg.map(rename) for arg in self.args)))
+
+    def substitute(self, values: Mapping[str, Type]) -> Type:
+        return self.map(lambda ty: values.get(ty.name, ty)) if values else self
+
+
+UNIT = Type("()")
+
+
+@dataclass(frozen=True)
+class Param:
+    name: str
+    type: Type
+    mode: str = ""
+    """`mut`, `move`, or empty for a read borrow."""
+    default: str = ""
+    """The source text of the default value, or empty."""
+
+
+@dataclass(frozen=True)
+class Function:
+    name: str
+    """The name within its namespace, such as `mean` or `Counter.add`."""
+    params: tuple[Param, ...]
+    returns: Type
+    needs: tuple[str, ...] = ()
+    fails: tuple[str, ...] = ()
+    requires: str = ""
+    generics: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    """Each type parameter and its bounds."""
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class Field:
+    name: str
+    type: Type
+    private: bool = False
+    default: str = ""
+
+
+@dataclass(frozen=True)
+class Case:
+    """An enum variant, or a struct's fields (with an empty `name`)."""
+
+    name: str
+    fields: tuple[Field, ...]
+    positional: bool = False
+
+
+@dataclass(frozen=True)
+class Definition:
+    kind: str
+    """`struct`, `enum` or `type`."""
+    namespace: str
+    cases: tuple[Case, ...] = ()
+    generics: tuple[str, ...] = ()
+    derives: tuple[str, ...] = ()
+    linear: bool = False
+    base: Type | None = None
+    """The underlying type of a refined type."""
+    rule: str = ""
+    """The condition on a refined type's values."""
+
+
+class _Tokens:
+    def __init__(self, text: str, newlines: bool = False):
+        self.text = text
+        self.items: list[str] = []
+        self.spans: list[tuple[int, int]] = []
+        for m in _TOKEN.finditer(text):
+            if m["text"] and (newlines or m["text"] != "\n"):
+                self.items.append(m["text"])
+                self.spans.append(m.span())
+        self.at = 0
+
+    def peek(self) -> str:
+        return self.items[self.at] if self.at < len(self.items) else ""
+
+    def next(self) -> str:
+        token = self.peek()
+        self.at += 1
+        return token
+
+    def take(self, token: str) -> bool:
+        if self.peek() == token:
+            self.at += 1
+            return True
+        return False
+
+    def expect(self, token: str) -> None:
+        if not self.take(token):
+            raise ValueError(f"expected `{token}`, found `{self.peek()}`")
+
+    def skip_newlines(self) -> None:
+        while self.take("\n"):
+            pass
+
+    def source(self, start: int) -> str:
+        """The text from token `start` to here."""
+        if start == self.at:
+            return ""
+        return " ".join(self.text[self.spans[start][0] : self.spans[self.at - 1][1]].split())
+
+    def group(self) -> list[str]:
+        """The tokens inside the bracket that opens here, which this consumes."""
+        opener = self.next()
+        closer, depth, out = _CLOSERS[opener], 1, []
+        while True:
+            token = self.next()
+            if not token:
+                raise ValueError(f"unclosed `{opener}`")
+            depth += (token == opener) - (token == closer)
+            if depth == 0:
+                return out
+            out.append(token)
+
+    def until(self, *stops: str) -> str:
+        """The text up to one of `stops` outside any bracket."""
+        start = self.at
+        while self.peek() and self.peek() not in stops:
+            self.group() if self.peek() in ("(", "[", "{") else self.next()
+        return self.source(start)
+
+
+def _type(tokens: _Tokens) -> Type:
+    start = tokens.at
+    # Closures also accept `|A, B| -> R`, `|A, B|` (unit return), and `=>` instead of `->`.
+    piped = tokens.take("|")
+    if piped or tokens.take("("):
+        # `(A, B) -> R` takes two parameters, and `((A, B)) -> R` takes a tuple.
+        params = tuple(_list(tokens, "|" if piped else ")", _type))
+        parsed = params[0] if len(params) == 1 else Type("()", params)
+    else:
+        parsed = _type_atom(tokens)
+        params = (parsed,)
+    arrow = tokens.take("->") or tokens.take("=>")
+    if arrow or piped:
+        result = _type(tokens) if arrow else UNIT
+        if tokens.take("from"):
+            tokens.group()
+        fails = tokens.take("fails")
+        if fails:
+            tokens.group() if tokens.peek() == "{" else tokens.next()
+        parsed = Type("->", (*params, result), fails=fails)
+        if any(p.name == "?" for p in parsed.args):
+            parsed = Type("?")
+    if parsed.name == "?":
+        return Type("?", source=tokens.source(start))
+    return parsed
+
+
+def _type_atom(tokens: _Tokens) -> Type:
+    if tokens.peek() in ("view", "move"):
+        return Type(tokens.next(), (_type_atom(tokens),))
+    if tokens.take("["):
+        element = _type(tokens)
+        if tokens.take("]"):
+            return Type("[]", (element,))
+        if tokens.take(";"):
+            length = tokens.next()
+            tokens.expect("]")
+            return Type("[;]", (element,), length)
+        raise ValueError(f"not a type: {tokens.source(0)}")
+    if tokens.take("("):
+        items = _list(tokens, ")", _type)
+        return items[0] if len(items) == 1 else Type("()", tuple(items))
+    if tokens.peek() in ("mut", "dyn", "fn") or not re.match(r"[A-Za-z_]", tokens.peek()):
+        tokens.next()
+        _type_atom(tokens) if tokens.peek() not in (")", "]", ">", ",", "") else None
+        return Type("?")
+    name = tokens.next()
+    args = _list(tokens, ">", _type) if tokens.take("<") else []
+    return Type(name, tuple(args))
+
+
+def _list(tokens: _Tokens, closer: str, item) -> list:
+    out = []
+    while not tokens.take(closer):
+        out.append(item(tokens))
+        if not tokens.take(","):
+            tokens.expect(closer)
+            break
+    return out
+
+
+def _param(tokens: _Tokens) -> Param:
+    mode = tokens.next() if tokens.peek() in ("mut", "move") else ""
+    name = tokens.next()
+    tokens.expect(":")
+    ty = _type(tokens)
+    default = tokens.until(",", ")") if tokens.take("=") else ""
+    return Param(name.removeprefix("r#"), ty, mode, default)
+
+
+def _bounded(tokens: _Tokens) -> tuple[str, tuple[str, ...]]:
+    name = tokens.next()
+    bounds = []
+    if tokens.take(":"):
+        bounds.append(tokens.next())
+        while tokens.take("+"):
+            tokens.take("?")
+            bounds.append(tokens.next())
+    return name, tuple(bounds)
+
+
+def _names(tokens: _Tokens) -> tuple[str, ...]:
+    if tokens.peek() != "{":
+        return (tokens.next(),)
+    return tuple(t for t in tokens.group() if t != ",")
+
+
+def parse_function(text: str) -> Function:
+    """Parse a signature such as `pub fn mean(xs: [f64]) -> f64 fails { Empty }`."""
+    tokens = _Tokens(text)
+    while tokens.next() != "fn":
+        if not tokens.peek():
+            raise ValueError(f"not a function signature: {text}")
+    name = tokens.next()
+    generics = tuple(_list(tokens, ">", _bounded)) if tokens.take("<") else ()
+    tokens.expect("(")
+    params = tuple(_list(tokens, ")", _param))
+    returns = _type(tokens) if tokens.take("->") else UNIT
+    if tokens.take("from"):
+        tokens.group()
+    needs = _names(tokens) if tokens.take("needs") else ()
+    fails = _names(tokens) if tokens.take("fails") else ()
+    requires = re.findall(r"\brequires\s+(.*?)(?=\s+(?:requires|ensures)\b|$)", text, re.DOTALL)
+    requires = [" ".join(rule.split()) for rule in requires]
+    return Function(
+        name=name.replace("r#", ""),
+        params=params,
+        returns=returns,
+        needs=needs,
+        # If a parameter is a closure that can fail, `E` is the error of the closure.
+        fails=tuple(n for n in fails if n != "E" or not any(p.type.fails for p in params)),
+        requires=requires[0] if len(requires) == 1 else " && ".join(f"({r})" for r in requires),
+        generics=generics,
+        text=" ".join(text.split()),
+    )
+
+
+@dataclass(frozen=True)
+class Service:
+    functions: list[tuple[Function, str]]
+    """Its functions, with their doc comments."""
+    default: str = ""
+    """The name of its default layer, or empty."""
+
+
+def parse_service(text: str) -> Service | None:
+    """Parse a `service`, or return None if the text isn't one."""
+    found = re.search(
+        r"^\s*pub\s+(?:shareable\s+)?service\s+[\w.]+(?:\s+default\s+([\w.]+))?", text, re.M
+    )
+    return Service(parse_trait(text), found[1] or "") if found else None
+
+
+def parse_trait(text: str) -> list[tuple[Function, str]]:
+    """The functions that a trait or service declares, with their doc comments."""
+    out = []
+    lines = text.splitlines()
+    opening = r"\s*(pub\s+)?(shareable\s+)?(trait|service)\b"
+    start = next(i for i, line in enumerate(lines) if re.match(opening, line))
+    body = "\n".join(lines[start:]).partition("{")[2]
+    for found in re.finditer(r"((?:^[ \t]*///.*\n)*)^[ \t]*fn\b", body, re.MULTILINE):
+        at, depth = found.end(), 0
+        while at < len(body) and (depth or body[at] not in "{}\n;"):
+            depth += (body[at] in "([") - (body[at] in ")]")
+            at += 1
+            if re.search(r"\b(needs|fails|from)\s+$", body[found.end() : at]) and body[at] == "{":
+                at = body.index("}", at) + 1
+        out.append((parse_function(f"fn{body[found.end() : at]}"), doc_comment(found[1])))
+    return out
+
+
+def parse_constant(text: str) -> Type:
+    """The type of `pub const LIMIT: i64`."""
+    tokens = _Tokens(text)
+    while tokens.next() != ":":
+        if not tokens.peek():
+            raise ValueError(f"not a constant: {text}")
+    return _type(tokens)
+
+
+def _attributes(tokens: _Tokens) -> list[str]:
+    """Skips attributes, and returns the traits that they derive."""
+    derives = []
+    tokens.skip_newlines()
+    while tokens.take("@"):
+        name = tokens.next()
+        inner = tokens.group() if tokens.peek() == "(" else []
+        if name == "derive":
+            derives += [t.rsplit(".", 1)[-1] for t in inner if t != ","]
+        tokens.skip_newlines()
+    return derives
+
+
+def _fields(tokens: _Tokens) -> tuple[Field, ...]:
+    out = []
+    while True:
+        _attributes(tokens)
+        if tokens.take("}"):
+            return tuple(out)
+        visibility = tokens.next() if tokens.peek() in ("pub", "priv") else ""
+        name = tokens.next().removeprefix("r#")
+        tokens.expect(":")
+        ty = _type(tokens)
+        default = tokens.until(",", "\n", "}") if tokens.take("=") else ""
+        out.append(Field(name, ty, visibility == "priv", default))
+        tokens.until(",", "\n", "}")
+        tokens.take(",")
+
+
+def doc_comment(text: str) -> str:
+    """The first run of `///` lines in some source."""
+    lines = [line.strip() for line in text.splitlines()]
+    start = next((i for i, line in enumerate(lines) if line.startswith("///")), len(lines))
+    run = takewhile(lambda line: line.startswith("///"), lines[start:])
+    return "\n".join(line[3:].removeprefix(" ") for line in run).strip()
+
+
+def parse_definition(text: str) -> Definition:
+    """Parse a `struct`, `enum` or refined `type`, with the `namespace` line above it."""
+    tokens = _Tokens(text, newlines=True)
+    namespace, derives, linear = "", [], False
+    while tokens.peek() not in ("struct", "enum", "type"):
+        if tokens.take("namespace"):
+            namespace = tokens.next()
+        elif tokens.peek() == "@":
+            derives += _attributes(tokens)
+        else:
+            linear |= tokens.peek() == "linear"
+            if not tokens.next():
+                raise ValueError(f"not a type definition: {text}")
+    kind = tokens.next()
+    tokens.next()
+    generics = tuple(n for n, _ in _list(tokens, ">", _bounded)) if tokens.take("<") else ()
+    if kind == "type":
+        tokens.expect("=")
+        base = _type(tokens)
+        tokens.expect("where")
+        return Definition(kind, namespace, base=base, rule=tokens.until("\n", ";"))
+    tokens.skip_newlines()
+    tokens.expect("{")
+    cases = (Case("", _fields(tokens)),) if kind == "struct" else _variants(tokens)
+    return Definition(kind, namespace, cases, generics, tuple(derives), linear)
+
+
+def _variants(tokens: _Tokens) -> tuple[Case, ...]:
+    out = []
+    while True:
+        _attributes(tokens)
+        if tokens.take("}"):
+            return tuple(out)
+        tokens.take("priv")
+        name = tokens.next().removeprefix("r#")
+        if tokens.take("{"):
+            out.append(Case(name, _fields(tokens)))
+        elif tokens.take("("):
+            types = _list(tokens, ")", _type)
+            names = ["value"] if len(types) == 1 else [f"value{i}" for i in range(len(types))]
+            fields = tuple(Field(n, t) for n, t in zip(names, types, strict=True))
+            out.append(Case(name, fields, positional=True))
+        else:
+            out.append(Case(name, ()))
+        tokens.until(",", "\n", "}")
+        tokens.take(",")

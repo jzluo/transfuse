@@ -319,10 +319,9 @@ def test_arrays_that_do_not_fit(call, error, message):
 
 def test_costly_functions_use_every_core():
     x = np.random.default_rng(0).random(400)
-    start = time.perf_counter()
     one = [arrays.steps(v, 20_000) for v in x.tolist()]
-    alone = time.perf_counter() - start
-    start = time.perf_counter()
+    before = time.thread_time(), time.process_time()
     all_at_once = arrays.steps(x, 20_000)
-    assert time.perf_counter() - start < alone or os.cpu_count() == 1
+    here, everywhere = time.thread_time() - before[0], time.process_time() - before[1]
+    assert here < 0.9 * everywhere or os.cpu_count() == 1
     np.testing.assert_array_equal(one, all_at_once)

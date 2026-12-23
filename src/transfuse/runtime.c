@@ -451,37 +451,10 @@ static uint64_t tf_keep_fresh(tf_call *call, tf_handle *handle)
     return tf_id_of(handle);
 }
 
-/* Blood reserves memory for each thread that enters it, and frees it when told that the thread is
-   ending. Python clears a thread's dictionary at that point, from the thread itself. */
-static _Thread_local char tf_has_entered;
-
-static void tf_leave_thread(PyObject *capsule)
-{
-    if (PyCapsule_GetContext(capsule) == (void *)pthread_self()) {
-        blood_thread_leave();
-    } /* Otherwise the thread no longer exists, as after a fork. */
-}
-
-void tf_enter_thread(void)
-{
-    if (tf_has_entered) {
-        return;
-    }
-    tf_has_entered = 1;
-    PyObject *state = PyThreadState_GetDict();
-    PyObject *capsule = state ? PyCapsule_New(&tf_has_entered, NULL, tf_leave_thread) : NULL;
-    if (capsule == NULL || PyCapsule_SetContext(capsule, (void *)pthread_self()) < 0 ||
-        PyDict_SetItem(state, capsule, capsule) < 0) {
-        PyErr_Clear();
-    }
-    Py_XDECREF(capsule);
-}
-
 /* Opens a call frame and returns its address as `tf`. */
 uint64_t tf_open(tf_call *call, uint32_t function, int32_t flags, uint64_t *given,
                  size_t Py_UNUSED(count))
 {
-    tf_enter_thread();
     tf_begin(call, function, flags, (PyObject **)given);
     return TF_ID(call);
 }
@@ -804,7 +777,6 @@ bool tf_add_page(uint32_t room, uint64_t page)
 static void tf_drop(int room, tf_place place)
 {
     if (place.page != 0) {
-        tf_enter_thread();
         tf_rooms[room].drop(place.page, place.at);
         tf_acquire(&tf_rooms[room].locked);
         tf_rooms[room].free[tf_rooms[room].count++] = place;
@@ -1174,7 +1146,6 @@ static void tf_tensor_dealloc(PyObject *self)
 {
     PyTypeObject *type = Py_TYPE(self);
     freefunc release = (freefunc)PyType_GetSlot(type, Py_tp_free);
-    tf_enter_thread();
     tf_free_tensor(&((tf_tensor *)self)->tensor, 1);
     release(self);
     Py_DECREF(type);
@@ -1469,7 +1440,6 @@ bool tf_get_ready(void)
         PyErr_SetString(PyExc_ImportError, "a Blood extension works in one interpreter per process");
         return false;
     }
-    tf_enter_thread();
     return true;
 }
 

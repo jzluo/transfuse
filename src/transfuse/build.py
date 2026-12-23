@@ -37,7 +37,7 @@ from .manifest import (
 )
 from .signature import doc_comment
 
-BLOOD_VERSION = "0.0.20"
+BLOOD_VERSION = "0.0.21"
 """The version of Blood that transfuse is tested with, and that builds use by default."""
 BRIDGE = "transfuse_bridge"
 BUNDLED = Path(__file__).parent / "packages"

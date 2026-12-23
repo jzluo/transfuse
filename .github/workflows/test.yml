@@ -10,7 +10,7 @@ concurrency: # a push to a pull request cancels the run of the previous push
 permissions:
   contents: read
 env:
-  BLOOD_VERSION: 0.0.20
+  BLOOD_VERSION: 0.0.21
 jobs:
   lint:
     runs-on: ubuntu-24.04

@@ -89,7 +89,7 @@ shared library, users of the wheel need that library too.
 
 ## Blood version
 
-By default, transfuse builds with Blood 0.0.20, the version that it is tested with. If you have
+By default, transfuse builds with Blood 0.0.21, the version that it is tested with. If you have
 another version, Blood downloads this one on the first build, and keeps your default version.
 
 To build with a different one, add `toolchain: "X.Y.Z"` to `workspace.blood`, or to `package.blood`
@@ -110,8 +110,7 @@ The Python that runs `transfuse build` decides who the wheel is for:
 | free-threaded Python 3.15 or later | free-threaded Python 3.15 and every later version |
 | free-threaded Python 3.14 | that version only |
 
-You need one of each for every platform: macOS on Apple silicon, and Linux on x86-64. Linux on arm64
-is only tested under emulation.
+You need one of each for every platform: macOS on Apple silicon, and Linux on x86-64 and on arm64.
 
 **Linux.** PyPI takes a wheel with a `manylinux` tag. transfuse looks up which version of glibc the
 compiled code needs and puts it in the tag, so `manylinux_2_28` runs on systems with glibc 2.28 or
@@ -148,8 +147,8 @@ compile for.
 ## Publishing
 
 `transfuse ci` adds a GitHub workflow, `.github/workflows/wheels.yml`. It makes all of the wheels
-above, those for Linux on arm64 too, and a source distribution for each push to `main` and each pull
-request. When you push a tag such as `v1.0`, it also publishes them to PyPI.
+above, and a source distribution, for each push to `main` and each pull request. When you push a tag
+such as `v1.0`, it also publishes them to PyPI.
 
 PyPI recognizes the workflow by [trusted publishing](https://docs.pypi.org/trusted-publishers/), so
 there is no token to keep. Before the first release, tell PyPI the name of your repository, the

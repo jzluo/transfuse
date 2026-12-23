@@ -267,7 +267,6 @@ fn names(fields: [str]) -> Ref needs { Py } {
 @export("tf_no_attribute")
 pub fn no_attribute(module: u64, name: u64) -> u64 {
     provide { Py } {
-        Py.enter_thread()
         let (home, wanted) = (read(Ref { at: Py.module_name(module) }), shown(name))
         let why = skipped(wanted)
         raise(ATTRIBUTE_ERROR, if why.is_empty() { "module '${home}' has no attribute '${wanted}'" } else { "${home}.${wanted} can't be called from Python: ${why}" })

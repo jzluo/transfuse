@@ -1,11 +1,25 @@
 # transfuse
 
 transfuse builds Python C extensions from [Blood](https://github.com/anomalyco/blood), a compiled
-systems language. It provides an import hook for `.blood` files, a PEP 517 build backend for wheels,
-and a CLI for running Blood programs that embed Python. Blood is pre-alpha without backward
-compatibility before 1.0, and part of transfuse is Blood code compiled into every extension, so
-builds default to a [tested version](docs/packaging.md#blood-version) (0.0.21). You can override
-that per project or with `BLOOD_TOOLCHAIN`.
+systems language, and lets Blood code use Python libraries. It provides an import hook for `.blood`
+files, a PEP 517 build backend for wheels, and a CLI for running Blood programs that embed Python.
+Blood is pre-alpha without backward compatibility before 1.0.
+
+## Install
+
+Requires Python 3.11+, [Blood](https://github.com/anomalyco/blood#get-started), and Clang. Part of
+transfuse is Blood code compiled into every extension, so builds default to a
+[tested version](docs/packaging.md#blood-version) (0.0.21), which Blood downloads on the first build
+if another version is installed. You can override that per project or with `BLOOD_TOOLCHAIN`.
+
+Supported platforms are macOS 15+ on Apple silicon, and Linux on x86-64 and arm64. On Linux systems
+with an older GNU `ld` (such as Ubuntu 24.04), `transfuse test` also requires `lld`.
+
+```sh
+pip install transfuse
+```
+
+## Using Blood from Python
 
 ```blood
 // fractal.blood
@@ -53,16 +67,50 @@ Python process in the environment loads the hook automatically; installed [packa
 not need it. If a `fractal.py` exists alongside `fractal.blood`, Python imports `fractal.py`
 instead.
 
-## Install
+## Using Python from Blood
 
-Requires Python 3.11+, [Blood](https://github.com/anomalyco/blood#get-started), and Clang. transfuse
-defaults to Blood 0.0.21, which Blood downloads on the first build if another version is installed.
-Supported platforms are macOS 15+ on Apple silicon, and Linux on x86-64 and arm64. On Linux systems
-with an older GNU `ld` (such as Ubuntu 24.04), `transfuse test` also requires `lld`.
+Blood code can import and call Python modules through the `python` package, which comes with
+transfuse. A Blood program can embed Python:
+
+```blood
+// hello.blood
+namespace hello
+
+pub fn main() needs { python.Python } fails { python.Error } {
+    let now = python.import_module("datetime")?.attr("datetime")?.method("now", [])?
+    let _ = python.builtin("print")?.call([now])?
+}
+```
 
 ```sh
-pip install transfuse
+transfuse run hello.blood          # run using transfuse's Python environment
+transfuse build --bin hello.blood  # build dist/hello
 ```
+
+The executable requires the same Python version at runtime, not Blood or transfuse. See
+[Programs](docs/programs.md) for details, including a [table](docs/programs.md#python-in-blood) of
+Python syntax and the Blood equivalents.
+
+Blood functions imported into Python can also use the `python` package and take any Python object:
+
+```blood
+// convert.blood
+namespace convert
+
+/// `obj` as JSON.
+pub fn to_json(obj: python.Object) -> str needs { python.Python } fails { python.Error } {
+    python.import_module("json")?.method("dumps", [obj])?.to_str()?
+}
+```
+
+```python
+import convert
+
+convert.to_json({"a": [1, None]})  # '{"a": [1, null]}'
+convert.to_json(object())  # raises TypeError
+```
+
+See [Python from Blood](docs/python.md) for callbacks and keeping Python objects in Blood structs.
 
 ## How it works
 
@@ -118,28 +166,6 @@ pub fn collatz(n: u64) -> u64 {
     steps
 }
 ```
-
-## Standalone programs
-
-Blood programs can import and call Python modules through the `python` package:
-
-```blood
-// hello.blood
-namespace hello
-
-pub fn main() needs { python.Python } fails { python.Error } {
-    let now = python.import_module("datetime")?.attr("datetime")?.method("now", [])?
-    let _ = python.builtin("print")?.call([now])?
-}
-```
-
-```sh
-transfuse run hello.blood          # run using transfuse's Python environment
-transfuse build --bin hello.blood  # build dist/hello
-```
-
-The executable requires the same Python version at runtime, not Blood or transfuse. See
-[Programs](docs/programs.md) for details.
 
 ## Packages
 

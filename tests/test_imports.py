@@ -69,6 +69,106 @@ def test_a_package_can_share_a_bridge_variable_name(folder, name):
     assert caught.value.x == -1.0
 
 
+@pytest.mark.parametrize("name", ["layer", "provide", "match", "hold.copy"])
+def test_a_package_can_have_a_blood_keyword_name(folder, name):
+    parent, _, package = name.rpartition(".")
+    place = folder / parent if parent else folder
+    if parent:
+        place.mkdir()
+        (place / "__init__.py").write_text("")
+    ns = f"r#{package}" if package == "match" else package
+    (place / f"{package}.blood").write_text(
+        f"namespace {ns}\n\n"
+        "pub const BASE: f64 = 2.0\n"
+        "pub struct Part { pub x: f64 }\n"
+        "pub struct Box { pub v: i64 }\n"
+        "pub struct Obj { priv x: f64 }\n"
+        "pub fn Obj.new(x: f64) -> Obj { Obj { x } }\n"
+        "pub fn Obj.get(o: Obj) -> f64 { o.x }\n"
+        "/// @python type Wrapped = Obj\n"
+        "pub struct Wrapped { pub inner: Obj }\n"
+        "/// @python type Boxed = Any\n"
+        "pub struct Boxed<T> { pub value: T }\n"
+        "pub struct Two { pub a: Part, pub b: Box }\n"
+        "pub struct Hold { pub o: Obj, pub p: Part }\n"
+        "pub struct Row { pub r#type: f64 }\n"
+        "pub enum Choice { A { p: Part, b: Box }, B }\n"
+        "pub struct Err { pub p: Part, pub b: Box }\n"
+        "pub trait Named { fn tag(p: Self) -> f64 }\n"
+        f"impl r#{package}.Named for r#{package}.Part {{ fn tag(p: Part) -> f64 {{ p.x }} }}\n"
+        "pub service Rates default Rates.Usual { fn rate(p: Part) -> Part fails { Err } }\n"
+        "pub layer Rates.Usual: Rates {\n"
+        "    fn rate(p: Part) -> Part fails { Err } {\n"
+        "        if p.x < 0.0 { fail Err { p: p.clone(), b: Box { v: 1 } } }\n"
+        "        Part { x: p.x + BASE }\n"
+        "    }\n"
+        "}\n"
+        "pub fn r#type() -> f64 { 0.0 }\n"
+        "pub fn two(x: f64) -> Two { Two { a: Part { x }, b: Box { v: 3 } } }\n"
+        "pub fn hold(x: f64) -> Hold { Hold { o: Obj { x }, p: Part { x } } }\n"
+        "pub fn read_hold(h: Hold) -> f64 { h.o.x + h.p.x }\n"
+        "pub fn unwrap(move w: Wrapped) -> Wrapped { w }\n"
+        "pub fn box_f64(x: f64) -> Boxed<f64> { Boxed { value: x } }\n"
+        "pub fn unbox_f64(b: Boxed<f64>) -> f64 { b.value }\n"
+        "pub fn choose(x: f64) -> Choice { .A { p: Part { x }, b: Box { v: 4 } } }\n"
+        "pub fn fail_it(x: f64) fails { Err } { fail Err { p: Part { x }, b: Box { v: 5 } } }\n"
+        "pub fn default_part(p: Part = Part { x: BASE }) -> f64 requires p.x > 0.0 { p.x }\n"
+        "pub fn root(x: f64) -> f64 requires (match x { r#match => r#match >= 0.0 }) { x * 2.0 }\n"
+        "pub fn first_type(xs: [Row]) -> f64 requires xs.len() > 0 && xs[0].r#type > 0.0 {\n"
+        "    xs[0].r#type\n"
+        "}\n"
+        "pub fn rated(p: Part) -> Part needs { Rates } fails { Err } { Rates.rate(p)? }\n"
+    )
+    module = importlib.import_module(name)
+    assert module.two(2.0) == module.Two(a=module.Part(x=2.0), b=module.Box(v=3))
+    held = module.hold(5.0)
+    assert isinstance(held, module.Hold) and held.o.get() == 5.0 and held.p == module.Part(x=5.0)
+    assert module.read_hold(held) == 10.0
+    assert module.unwrap(module.Obj(7.0)).get() == 7.0
+    assert module.box_f64(3.5) == 3.5 and module.unbox_f64(4.5) == 4.5
+    assert module.choose(1.5) == module.Choice.A(p=module.Part(x=1.5), b=module.Box(v=4))
+    with pytest.raises(module.Err) as caught:
+        module.fail_it(9.0)
+    assert caught.value.p == module.Part(x=9.0) and caught.value.b == module.Box(v=5)
+    assert module.Part(3.0).tag() == 3.0
+    assert module.default_part() == 2.0
+    assert module.root(np.array([1.0, 4.0])).tolist() == [2.0, 8.0]
+    assert module.first_type([module.Row(type=2.5)]) == 2.5
+    assert module.rated(module.Part(1.0)) == module.Part(x=3.0)
+
+
+def test_a_package_named_like_a_variable_can_use_keyword_types(folder):
+    (folder / "dep_layer").mkdir()
+    (folder / "dep_layer/package.blood").write_text('Package { name: "layer" }\n')
+    (folder / "dep_layer/layer.blood").write_text(
+        "namespace layer\n\n"
+        "pub struct Obj { priv n: f64 }\n"
+        "pub fn Obj.get(o: Obj) -> f64 { o.n }\n"
+        "pub struct Hold { pub x: Obj }\n"
+        "pub fn make(n: f64) -> Hold { Hold { x: Obj { n } } }\n"
+    )
+    (folder / "x").mkdir()
+    dep = 'Dep { name: "layer", source: .Path { path: "../dep_layer" } }'
+    (folder / "x/package.blood").write_text(f'Package {{ name: "x", deps: [{dep}] }}\n')
+    (folder / "x/x.blood").write_text(
+        "namespace x\n\n"
+        "pub fn pass_hold(move h: layer.Hold) -> layer.Hold { h }\n"
+        "pub fn read_hold(h: layer.Hold) -> f64 { layer.Obj.get(h.x) }\n"
+        "pub fn make(n: f64) -> layer.Hold { layer.make(n) }\n"
+    )
+    (folder / "x/copy.blood").write_text(
+        "namespace x.copy\n\n"
+        "pub struct Obj { priv n: f64 }\n"
+        "pub struct Hold { pub x: Obj }\n"
+        "pub fn make(n: f64) -> Hold { Hold { x: Obj { n } } }\n"
+        "pub fn read(h: Hold) -> f64 { h.x.n }\n"
+    )
+    import x
+
+    assert x.read_hold(x.pass_hold(x.make(4.0))) == 4.0
+    assert x.copy.read(x.copy.make(6.0)) == 6.0
+
+
 def test_an_unchanged_package_is_not_rebuilt(folder, monkeypatch):
     (folder / "steady.blood").write_text(TWICE.format(name="steady", by=2))
     import steady

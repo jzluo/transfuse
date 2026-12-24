@@ -154,6 +154,18 @@ def raw(name: str) -> str:
     return f"r#{name}" if name in KEYWORDS else name
 
 
+def raw_path(name: str) -> str:
+    """`name`, with any Blood keyword segments escaped."""
+    return ".".join(map(raw, name.split(".")))
+
+
+def raw_type(ty: Type) -> str:
+    """`ty` in Blood syntax, with any keyword path segments escaped."""
+    return str(
+        ty.map(lambda part: replace(part, name=raw_path(part.name)) if "." in part.name else part)
+    )
+
+
 USER = "\0"
 """Marker around the user's code. `Bridge` copies the code unchanged and strips the markers."""
 
@@ -502,7 +514,7 @@ class Crossing:
             if new:
                 self._texts[name] = ""
                 body = "\n".join(indent(self.scan(ty, "x")))
-                head = f"priv fn {name}(tf: u64, x: {ty}) needs {{ {NEEDS} }} {{"
+                head = f"priv fn {name}(tf: u64, x: {raw_type(ty)}) needs {{ {NEEDS} }} {{"
                 self._texts[name] = f"{head}\n{body}\n}}"
             yield f"{name}(tf, {value})"
             return
@@ -766,7 +778,7 @@ class Crossing:
             mode = "move " if moving else ""
             if self.kind(ty) in ("view", "array") and not moving:
                 mode = "lender: i64, "
-            head = f"priv fn {name}(tf: u64, {mode}x: {ty}) -> Ref needs {{ {NEEDS} }} {{"
+            head = f"priv fn {name}(tf: u64, {mode}x: {raw_type(ty)}) -> Ref needs {{ {NEEDS} }} {{"
             self._texts[name] = "\n".join([head, *body, "}"])
         return name
 
@@ -777,7 +789,7 @@ class Crossing:
             scan = ["Py.begin_scan(tf)", *self.scan(ty, "x")] if self.keeps(ty) else []
             index, room = self.register(ty.name).index, self.room(str(ty))
             body = indent([*scan, f"put_self(tf, {index}, {room}, move x)"])
-            head = f"priv fn {name}(tf: u64, move x: {ty}) -> Ref needs {{ {NEEDS} }} {{"
+            head = f"priv fn {name}(tf: u64, move x: {raw_type(ty)}) -> Ref needs {{ {NEEDS} }} {{"
             self._texts[name] = "\n".join([head, *body, "}"])
         return f"{name}(tf, move {value})"
 
@@ -803,10 +815,10 @@ class Crossing:
             case "refined":
                 definition = self.catalog.definition(ty.name)
                 assert definition and definition.base
-                yield f"let base: {definition.base} = x"
+                yield f"let base: {raw_type(definition.base)} = x"
                 yield self.put(definition.base, "base")
             case "box":
-                yield f"let own: {ty.args[0]} = x.get()"
+                yield f"let own: {raw_type(ty.args[0])} = x.get()"
                 yield self.put(ty.args[0], "own", True)
             case "tuple":
                 parts = [f"x.{i}" for i in range(len(ty.args))]
@@ -834,14 +846,14 @@ class Crossing:
                 yield f"let out = Record.new(tf, {self.register(ty.name).index})"
                 if moving:
                     names = ", ".join(f"{raw(f.name)}: v{i}" for i, f in enumerate(case.fields))
-                    yield f"let {ty.name} {{ {names} }} = move x"
+                    yield f"let {raw_path(ty.name)} {{ {names} }} = move x"
                 for i, field in enumerate(case.fields):
                     value = f"v{i}" if moving else f"x{member(field.name)}"
                     yield f"out.add({self.put(field.type, value, moving)})"
                 yield "(move out).done()"
             case "either" if not self.cases(ty)[0].name:
                 (field,) = self.cases(ty)[0].fields
-                yield f"let {ty} {{ {raw(field.name)}: v0 }} = {take}x"
+                yield f"let {raw_path(ty.name)} {{ {raw(field.name)}: v0 }} = {take}x"
                 yield self.put(field.type, "v0", moving)
             case "either":
                 arms = [f"match {take}x {{"]
@@ -910,7 +922,8 @@ class Crossing:
         if new:
             body = list(indent(self._get_body(ty)))
             head = (
-                f"priv fn {name}(tf: u64, o: u64) -> {ty} needs {{ {NEEDS} }} fails {{ Stop }} {{"
+                f"priv fn {name}(tf: u64, o: u64) -> {raw_type(ty)} "
+                f"needs {{ {NEEDS} }} fails {{ Stop }} {{"
             )
             self._texts[name] = "\n".join([head, *body, "}"])
         return name
@@ -921,7 +934,8 @@ class Crossing:
         if new:
             body = list(indent(self._get_array(ty, exact=True)))
             head = (
-                f"priv fn {name}(tf: u64, o: u64) -> {ty} needs {{ {NEEDS} }} fails {{ Stop }} {{"
+                f"priv fn {name}(tf: u64, o: u64) -> {raw_type(ty)} "
+                f"needs {{ {NEEDS} }} fails {{ Stop }} {{"
             )
             self._texts[name] = "\n".join([head, *body, "}"])
         return f"{name}(tf, {o})?"
@@ -958,7 +972,7 @@ class Crossing:
                 yield f"get_parts(tf, o, {parts.number}, mut p)?"
                 yield parts.make
             case "text":
-                parse = f"{ty}.parse(get_text(tf, o, {self._text(ty)})?)"
+                parse = f"{raw_type(ty)}.parse(get_text(tf, o, {self._text(ty)})?)"
                 item = self.catalog.items.get(f"{ty}.parse")
                 if item and " fails " not in item["sig"]:
                     yield parse
@@ -987,7 +1001,7 @@ class Crossing:
                 yield "let at: u64 = 0"
                 yield f"let cls: u32 = {self.register(ty.name).index}"
                 yield "borrow_object(tf, o, cls, mut page, mut at)?"
-                yield f"let copy = with_ref(page, at, {{ x: {ty} => x.clone() }})"
+                yield f"let copy = with_ref(page, at, {{ x: {raw_type(ty)} => x.clone() }})"
                 yield "Py.return_object(tf, o)"
                 yield "copy"
             case "box":
@@ -996,7 +1010,7 @@ class Crossing:
                 make, add = ("Vec", "push") if ty.name == "Vec" else (ty.name, "push_back")
                 yield "let items = get_items(tf, o)?"
                 yield "defer (move items).drop()"
-                yield f"let out: {ty} = {make}.with_capacity(items.len())"
+                yield f"let out: {raw_type(ty)} = {make}.with_capacity(items.len())"
                 yield "for i in 0..items.len() {"
                 yield f"    out.{add}({self.get(ty.args[0], 'items.item(i)')})"
                 yield "}"
@@ -1004,7 +1018,7 @@ class Crossing:
             case "set":
                 yield "let items = get_members(tf, o)?"
                 yield "defer (move items).drop()"
-                yield f"let out: {ty} = {ty.name}.new()"
+                yield f"let out: {raw_type(ty)} = {ty.name}.new()"
                 yield "for i in 0..items.len() {"
                 yield f"    let _ = out.insert({self.get(ty.args[0], 'items.item(i)')})"
                 yield "}"
@@ -1012,7 +1026,7 @@ class Crossing:
             case "map":
                 yield "let items = get_pairs(tf, o)?"
                 yield "defer (move items).drop()"
-                yield f"let out: {ty} = {ty.name}.new()"
+                yield f"let out: {raw_type(ty)} = {ty.name}.new()"
                 yield "for i in 0..items.len() {"
                 yield f"    let k = {self.get(ty.args[0], 'Py.tuple_at(items.item(i), 0)')}"
                 yield f"    let v = {self.get(ty.args[1], 'Py.tuple_at(items.item(i), 1)')}"
@@ -1023,7 +1037,7 @@ class Crossing:
                 definition = self.catalog.definition(ty.name)
                 assert definition and definition.base
                 yield f"let base = {self.get(definition.base, 'o')}"
-                yield f"let .Some(x) = {ty}.check(base) else {{"
+                yield f"let .Some(x) = {raw_type(ty)}.check(base) else {{"
                 yield f"    fail broken_rule(tf, {blood_string(definition.rule)})"
                 yield "}"
                 yield "x"
@@ -1037,11 +1051,12 @@ class Crossing:
                 case = self.cases(ty)[0]
                 yield from self._get_fields(ty, case, self.register(ty.name).index)
                 values = ", ".join(f"{raw(f.name)}: move v{i}" for i, f in enumerate(case.fields))
-                yield f"{ty.name} {{ {values} }}" if values else f"{ty.name} {{}}"
+                name = raw_path(ty.name)
+                yield f"{name} {{ {values} }}" if values else f"{name} {{}}"
             case "either" if not self.cases(ty)[0].name:
                 case = self.cases(ty)[0]
                 yield f"let v0 = {self.get(case.fields[0].type, 'o')}"
-                yield f"{ty}{_construction(case)}"
+                yield f"{raw_path(ty.name)}{_construction(case)}"
             case "either":
                 yield f"match which(tf, o, [{', '.join(self.forms(ty))}])? {{"
                 for i, case in enumerate(self.cases(ty)):
@@ -1049,7 +1064,7 @@ class Crossing:
                     if case.fields:
                         yield f"    {i} => {{"
                         yield f"        let v0 = {self.get(case.fields[0].type, 'o')}"
-                        yield f"        let made: {ty} = .{raw(case.name)}{value}"
+                        yield f"        let made: {raw_type(ty)} = .{raw(case.name)}{value}"
                         yield "        made"
                         yield "    }"
                     else:
@@ -1062,7 +1077,8 @@ class Crossing:
                 for i, case in enumerate(self.cases(ty)):
                     yield f"    {i} => {{"
                     yield from indent(self._get_fields(ty, case, index + 1 + i), 2)
-                    yield f"        let made: {ty} = .{raw(case.name)}{_construction(case)}"
+                    made = f".{raw(case.name)}{_construction(case)}"
+                    yield f"        let made: {raw_type(ty)} = {made}"
                     yield "        made"
                     yield "    }"
                 yield "    _ => { fail Stop {} }"

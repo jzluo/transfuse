@@ -201,6 +201,24 @@ def test_what_cannot_be_a_program(tmp_path):
     assert f"{path.resolve()}:3" in report and "(wrong.main)" in report
 
 
+def test_a_program_can_have_a_keyword_name(tmp_path):
+    project = tmp_path / "provide"
+    project.mkdir()
+    (project / "package.blood").write_text('Package { name: "provide", entry: "r#provide.main" }\n')
+    (project / "provide.blood").write_text(
+        "namespace provide\n\n"
+        "pub enum Cause { Bad { code: i64 }, Empty }\n"
+        "pub struct Err { pub c: Cause }\n"
+        "pub service Svc default Svc.Def { fn check() -> u8 fails { Err } }\n"
+        "pub layer Svc.Def: Svc {\n"
+        "    fn check() -> u8 fails { Err } { fail Err { c: .Bad { code: 7 } } }\n"
+        "}\n"
+        "pub fn main() -> u8 needs { Svc } fails { Err } { Svc.check()? }\n"
+    )
+    done = run(*TRANSFUSE, "run", str(project))
+    assert done.returncode == 1 and "Err { c: Bad { code: 7 } }" in done.stderr
+
+
 def test_the_example_and_its_own_test():
     example, table = (str(ROOT / "examples" / f"weather.{kind}") for kind in ("blood", "csv"))
     done = run(*TRANSFUSE, "run", example, table)

@@ -27,7 +27,7 @@ from .build import (
 )
 from .catalog import SCALARS, Catalog
 from .cpu import check_source, current
-from .crossing import Unsupported, indent, raw
+from .crossing import Unsupported, indent, raw, raw_path
 from .manifest import clean
 from .services import HOST_SERVICES, TASKS, default_layers
 from .signature import UNIT, Case, Function, Type, parse_function
@@ -83,11 +83,11 @@ def _renamed(source: Source) -> tuple[Source, str]:
     if not source.location.is_dir():
         # `std.os.print` calls C functions, which a package has to declare.
         manifest = manifest.replace(b"{", b"{ ffi: Ffi {},", 1)
-    found = re.search(r'\bentry:\s*"([\w.]+)\.main"', clean(manifest.decode()))
-    namespace = found[1] if found else source.name
+    found = re.search(r'\bentry:\s*"([\w.#]+)\.main"', clean(manifest.decode()))
+    namespace = found[1].replace("r#", "") if found else source.name
     for name, data in source.files.items():
         text = data.decode() if name.endswith(".blood") else ""
-        if (match := _NAMESPACE.search(text)) and match[1] == namespace:
+        if (match := _NAMESPACE.search(text)) and match[1].replace("r#", "") == namespace:
             renamed, count = _MAIN.subn(rf"\1{MAIN}", text, count=1)
             if count:
                 files = source.files | {"package.blood": manifest, name: renamed.encode()}
@@ -223,7 +223,7 @@ class Wrapper:
         main = parse_function(self.catalog.items[self.entry]["sig"])
         if main.params:
             raise BuildError(f"`{self.name}` can't have parameters. See `std.os.args()`")
-        call = [f"{self.entry}(){'?' if main.fails else ''}"]
+        call = [f"{raw_path(self.entry)}(){'?' if main.fails else ''}"]
         if main.returns == UNIT:
             call.append("0")
         body = call
@@ -255,9 +255,10 @@ class Wrapper:
                         f"Leave it out of `needs`, and `provide` a layer inside `main`"
                     )
                 yield from self._provide(more, namespace)
-                yield from layers
+                yield from map(raw_path, layers)
             else:
-                yield self.catalog.find(name, namespace)  # an `extern service` is its own layer
+                # An `extern service` is its own layer.
+                yield raw_path(self.catalog.find(name, namespace))
 
     def _arms(self, main: Function) -> Iterator[str]:
         """Match arms that report each error that `main` can fail with."""
@@ -293,7 +294,7 @@ class Wrapper:
 
     def _case(self, path: str, case: Case) -> tuple[str, str]:
         """A pattern that matches a struct or a variant, and string text that shows its fields."""
-        pattern = path + (f".{raw(case.name)}" if case.name else "")
+        pattern = raw_path(path) + (f".{raw(case.name)}" if case.name else "")
         texts = [self._text(f.type, f"v{k}") for k, f in enumerate(case.fields)]
         if case.positional:
             names = [f"v{k}" if text else "_" for k, text in enumerate(texts)]
@@ -323,7 +324,7 @@ class Wrapper:
                 f'{pattern} => "{text}",'
                 for pattern, text in (self._case(ty.name, case) for case in definition.cases)
             ]
-            head = f"priv fn {function}(x: {ty.name}) -> str {{"
+            head = f"priv fn {function}(x: {raw_path(ty.name)}) -> str {{"
             lines = [head, "    match x {", *indent(arms, 2), "    }", "}"]
             self._texts[ty.name] = "\n".join(lines)
         at = list(self._texts).index(ty.name)

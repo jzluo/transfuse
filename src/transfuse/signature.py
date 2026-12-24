@@ -305,7 +305,7 @@ class Service:
 def parse_service(text: str) -> Service | None:
     """Parse a `service`, or return None if the text isn't one."""
     found = re.search(
-        r"^\s*pub\s+(?:shareable\s+)?service\s+[\w.]+(?:\s+default\s+([\w.]+))?", text, re.M
+        r"^\s*pub\s+(?:shareable\s+)?service\s+[\w.#]+(?:\s+default\s+([\w.#]+))?", text, re.M
     )
     return Service(parse_trait(text), found[1] or "") if found else None
 
@@ -380,7 +380,7 @@ def parse_definition(text: str) -> Definition:
     namespace, derives, linear = "", [], False
     while tokens.peek() not in ("struct", "enum", "type"):
         if tokens.take("namespace"):
-            namespace = tokens.next()
+            namespace = tokens.next().replace("r#", "")
         elif tokens.peek() == "@":
             derives += _attributes(tokens)
         else:

@@ -51,7 +51,7 @@ ABI = "abi3" if not FREE_THREADED else "abi3t" if sys.version_info >= (3, 15) el
 3.11 and later, and one for `abi3t` on free-threaded Python 3.15 and later."""
 _SKIPPED_FOLDERS = {"target", "dist", "build", "node_modules", "__pycache__", "venv"}
 _PIN = re.compile(r'\btoolchain:\s*"([^"]*)"\s*,?')
-_NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([\w.]+)", re.MULTILINE)
+_NAMESPACE = re.compile(r"^[ \t]*namespace[ \t]+([\w.#]+)", re.MULTILINE)
 MAIN = "transfuse_main"
 """The name that a `main` that uses Python has in the compiled copy. Blood only gives a function
 named `main` services with a default layer, and `python.Python` doesn't have one."""
@@ -112,7 +112,7 @@ class Source:
         declared = _NAMESPACE.search(text)
         if declared is None:
             raise BuildError(f"{location} needs the line `namespace {name}` before its code")
-        if declared[1] != name:
+        if declared[1].replace("r#", "") != name:
             raise BuildError(f"{location}: expected `namespace {name}`, found `{declared[1]}`")
         used = [package for package in _bundled() if re.search(rf"\b{package}\.\w", text)]
         deps = f", deps: [{', '.join(map(_dependency, used))}]" if used else ""
@@ -589,7 +589,7 @@ class _Build:
         for path, data in self.source.files.items():
             text = data.decode() if path.endswith(".blood") else ""
             if (match := _NAMESPACE.search(text)) and (doc := doc_comment(text[: match.start()])):
-                docs.setdefault(match[1], doc)
+                docs.setdefault(match[1].replace("r#", ""), doc)
         return docs
 
     def _manifest(self, name: str) -> str:

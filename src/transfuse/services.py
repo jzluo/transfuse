@@ -22,6 +22,8 @@ from .crossing import (
     plain,
     python_name,
     raw,
+    raw_path,
+    raw_type,
 )
 from .signature import UNIT, Case, Function, Param, Type
 
@@ -151,18 +153,22 @@ class Services:
         for i, function in enumerate(self.functions(path)):
             name = f"serve_{self.used.index(path)}_{i}"
             self._texts[name] = self._serve(name, function, error_cases)
-            params = ", ".join(f"{_mode(p)}x{k}: {p.type}" for k, p in enumerate(function.params))
+            params = ", ".join(
+                f"{_mode(p)}x{k}: {raw_type(p.type)}" for k, p in enumerate(function.params)
+            )
             passed = "".join(f", {_mode(p)}x{k}" for k, p in enumerate(function.params))
             question = "?" if function.fails else ""
             body = f"{name}(tf, i{passed}){question}"
             if default:
-                own = f"{path}.{raw(function.name)}({passed.removeprefix(', ')}){question}"
+                args = passed.removeprefix(", ")
+                own = f"{raw_path(path)}.{raw(function.name)}({args}){question}"
                 body = f"if given {{ {body} }} else {{ {own} }}"
             lines.append(f"    fn {raw(function.name)}({params}){_ending(function)} {{ {body} }}")
         given = ", given: bool" if default else ""
-        needs = f"{NEEDS}, {path}" if default else NEEDS
+        needs = f"{NEEDS}, {raw_path(path)}" if default else NEEDS
         head = (
-            f"priv layer {self.layer(path)}(tf: u64, i: u64{given}): {path} needs {{ {needs} }} {{"
+            f"priv layer {self.layer(path)}(tf: u64, i: u64{given}): {raw_path(path)} "
+            f"needs {{ {needs} }} {{"
         )
         return "\n".join([head, *lines, "}"])
 
@@ -186,7 +192,7 @@ class Services:
             for at, (i, path, case) in enumerate(known):
                 body += [
                     f"        {at} => {{",
-                    f"            let e: Option<{path}> = "
+                    f"            let e: Option<{raw_path(path)}> = "
                     f"try {{ .Some({self._made(i, path, case)}(tf, raised)?) }} "
                     "catch { Stop { .. } => .None }",
                     "            Py.end_callback(tf, e.is_some())",
@@ -201,14 +207,16 @@ class Services:
         else:
             read = crossing.get(function.returns, "o.at")
             body += [
-                f"let r: Option<{function.returns}> = "
+                f"let r: Option<{raw_type(function.returns)}> = "
                 f"try {{ .Some({read}) }} catch {{ Stop {{ .. }} => .None }}",
                 "(move o).drop()",
                 "Py.end_callback(tf, r.is_some())",
                 "let .Some(value) = r else { return never() }",
                 "value",
             ]
-        params = "".join(f", {_mode(p)}x{k}: {p.type}" for k, p in enumerate(function.params))
+        params = "".join(
+            f", {_mode(p)}x{k}: {raw_type(p.type)}" for k, p in enumerate(function.params)
+        )
         head = f"priv fn {name}(caller: u64, i: u64{params}){_ending(function, NEEDS)} {{"
         return "\n".join([head, *indent(body), "}"])
 
@@ -241,7 +249,7 @@ class Services:
         if name not in self._texts:
             body = list(self._make(i, path, case))
             rights = f"needs {{ {NEEDS} }} fails {{ Stop }}"
-            head = f"priv fn {name}(tf: u64, raised: u64) -> {path} {rights} {{"
+            head = f"priv fn {name}(tf: u64, raised: u64) -> {raw_path(path)} {rights} {{"
             self._texts[name] = "\n".join([head, *indent(body), "}"])
         return name
 
@@ -265,7 +273,8 @@ class Services:
             values.append(f"move v{k}" if case.positional else f"{raw(f.name)}: move v{k}")
         opening, closing = "()" if case.positional else ("{ ", " }")
         shape = f"{opening}{', '.join(values)}{closing}" if values or not case.name else ""
-        yield f"let made: {path} = {f'.{raw(case.name)}' if case.name else path} {shape}".rstrip()
+        target = f".{raw(case.name)}" if case.name else raw_path(path)
+        yield f"let made: {raw_path(path)} = {target} {shape}".rstrip()
         yield "made"
 
 
@@ -274,9 +283,9 @@ def _mode(param: Param) -> str:
 
 
 def _ending(function: Function, needs: str = "") -> str:
-    returns = "" if function.returns == UNIT else f" -> {function.returns}"
+    returns = "" if function.returns == UNIT else f" -> {raw_type(function.returns)}"
     services = f" needs {{ {needs} }}" if needs else ""
-    fails = f" fails {{ {', '.join(function.fails)} }}" if function.fails else ""
+    fails = f" fails {{ {', '.join(map(raw_path, function.fails))} }}" if function.fails else ""
     return returns + services + fails
 
 

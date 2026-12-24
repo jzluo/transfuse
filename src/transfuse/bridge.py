@@ -38,6 +38,8 @@ from .crossing import (
     plain,
     python_name,
     raw,
+    raw_path,
+    raw_type,
     user,
 )
 from .look import Look, LookError
@@ -105,8 +107,8 @@ class Binding:
     def path(self) -> str:
         """Its name in Blood."""
         if self.trait:
-            return f"{self.trait}.{raw(self.name)}"
-        return f"{self.namespace}.{raw_path(self.function.name)}"
+            return f"{raw_path(self.trait)}.{raw(self.name)}"
+        return f"{raw_path(self.namespace)}.{raw_path(self.function.name)}"
 
     @property
     def bound(self) -> bool:
@@ -553,7 +555,7 @@ class Bridge:
         ty = self.catalog.resolve(parse_constant(item["sig"]), namespace)
         self.crossing.python = False
         self.crossing.check_out(ty, borrowed=True)
-        self.constants.append(Constant(path, ty, self.value(ty, user(path)), owner))
+        self.constants.append(Constant(path, ty, self.value(ty, user(raw_path(path))), owner))
 
     def value(self, ty: Type, expression: str) -> int:
         """The index in `values` of a Blood expression, which is added if needed."""
@@ -615,8 +617,8 @@ class Bridge:
             first, dot, others = name.partition(".")
             if re.match(r"\s*:", text[match.end() :]):
                 return name  # a field name in a struct literal
-            if values and first in values:
-                return f"{USER}{values[first]}{USER}{dot}{others}"
+            if values and first.removeprefix("r#") in values:
+                return f"{USER}{values[first.removeprefix('r#')]}{USER}{dot}{others}"
             if (
                 name[0] == '"'
                 or name in ("true", "false")
@@ -624,14 +626,20 @@ class Bridge:
                 and text[match.start() - 1] == "."
             ):
                 return name
-            head, _, rest = name.partition(".")
+            bare = name.replace("r#", "")
             found = self.catalog.find(name, namespace)
-            if found != name or not rest:
-                return found
-            owner = self.catalog.find(name.rpartition(".")[0], namespace)
-            return f"{owner}.{name.rpartition('.')[2]}"
+            if not others:
+                return name if found == bare else raw_path(found)
+            if found == bare:
+                head, _, tail = bare.rpartition(".")
+                owner = self.catalog.find(head, namespace)
+                if owner != head:
+                    return raw_path(f"{owner}.{tail}")
+            return raw_path(found) if found != bare or first in KEYWORDS else name
 
-        return user(re.sub(r'"(?:\\.|[^"\\])*"|(?<![\w.])[A-Za-z_][\w.]*', full, text))
+        return user(
+            re.sub(r'"(?:\\.|[^"\\])*"|(?<![\w.#])(?:r#)?[A-Za-z_]\w*(?:\.(?:r#)?\w+)*', full, text)
+        )
 
     def lane(self, binding: Binding, k: int, arrays: int) -> Lane:
         """Build the `Lane` for parameter `k`, given how many `Wanted` array slots precede it."""
@@ -650,7 +658,7 @@ class Bridge:
                 lane.passed.append(f"{given} != 0")
                 lane.params.append(f"{name}_given: bool")
                 value = f"if {name}_given {{ {value} }} else {{ {default} }}"
-            lane.before.append(f"let v{i}: {of} = {value}")
+            lane.before.append(f"let v{i}: {raw_type(of)} = {value}")
 
         match kind:
             case "str":
@@ -728,10 +736,10 @@ class Bridge:
             f"if !take_object(tf, {i}, {index}, {how}, mut {name}, mut {name}_at) {{ return 0 }}",
         ]
         if mode == "move":
-            lane.before.append(f"let v{i} = take<{ty}>({name}, {name}_at)")
+            lane.before.append(f"let v{i} = take<{raw_type(ty)}>({name}, {name}_at)")
             lane.undo = f"put_back({name}, {name}_at, {{}})"
         elif mode == "mut":
-            lane.within = f"with_mut({name}, {name}_at, {{ mut v{i}: {ty} => "
+            lane.within = f"with_mut({name}, {name}_at, {{ mut v{i}: {raw_type(ty)} => "
             lane.argument = f"mut v{i}"
             if self.crossing.keeps(ty):
                 scan = indent(self.crossing.scan(ty, f"v{i}"))
@@ -739,7 +747,7 @@ class Bridge:
                     f"if Py.has_to_scan(tf, {i}) {{", *scan, f"    Py.end_scan(tf, {i})", "}",
                 ]  # fmt: skip
         else:
-            lane.within = f"with_ref({name}, {name}_at, {{ v{i}: {ty} => "
+            lane.within = f"with_ref({name}, {name}_at, {{ v{i}: {raw_type(ty)} => "
 
     def _service_lane(self, lane: Lane, path: str, i: int) -> None:
         service = self.catalog.services[path]
@@ -748,7 +756,7 @@ class Bridge:
         lane.before = [f"if !take_stand_in(tf, {i}, {optional}, [{methods}]) {{ return 0 }}"]
         layer = f"{self.services.layer(path)}(tf, {i}"
         if service.default:
-            lane.provides = default_layers(self.catalog, path)[0]
+            lane.provides = [raw_path(name) for name in default_layers(self.catalog, path)[0]]
             lane.before.append(f"let a{i}_given = Py.arg(tf, {i}) != 0")
             layer += f", a{i}_given"
         lane.provides.append(f"{layer})")
@@ -762,7 +770,7 @@ class Bridge:
         value = f"try {{ {read(owned, f'Py.arg(tf, {i})')} }} catch {{ Stop {{ .. }} => return 0 }}"
         if default:
             value = f"if Py.arg(tf, {i}) == 0 {{ {default} }} else {{ {value} }}"
-        lane.before = [f"let v{i}: {owned} = {value}"]
+        lane.before = [f"let v{i}: {raw_type(owned)} = {value}"]
         if mode == "mut":
             if what := _TARGETS.get(crossing.kind(ty)):
                 lane.before.insert(
@@ -792,7 +800,8 @@ class Bridge:
     def _callback(self, name: str, takes: list[Type], gives: Type, fails: bool) -> str:
         crossing = self.crossing
         params = "".join(
-            f", {'move ' if t.name == 'move' else ''}x{k}: {t.args[0] if t.name == 'move' else t}"
+            f", {'move ' if t.name == 'move' else ''}x{k}: "
+            f"{raw_type(t.args[0] if t.name == 'move' else t)}"
             for k, t in enumerate(takes)
         )
         given = [Param("", t.args[0], "move") if t.name == "move" else Param("", t) for t in takes]
@@ -803,7 +812,7 @@ class Bridge:
         else:
             read = crossing.get(gives, "some(o.at)?")
             body += [
-                f"let r: Option<{gives}> = "
+                f"let r: Option<{raw_type(gives)}> = "
                 f"try {{ .Some({read}) }} catch {{ Stop {{ .. }} => .None }}",
                 "(move o).drop()",
                 "Py.end_callback(tf, r.is_some())",
@@ -812,7 +821,7 @@ class Bridge:
                 + " }",
                 "value",
             ]
-        returns = "" if gives == UNIT else f" -> {gives}"
+        returns = "" if gives == UNIT else f" -> {raw_type(gives)}"
         failing = " fails { Stop }" if fails else ""
         head = (
             f"priv fn {name}(caller: u64, i: u64{params}){returns} needs {{ {NEEDS} }}{failing} {{"
@@ -835,7 +844,7 @@ class Bridge:
                 # A closure can't move a captured value, but it can take one out of an Option.
                 value = argument.removeprefix("move ")
                 ty = _owned(function.params[i].type)
-                lanes[i].before.append(f"let o{i}: Option<{ty}> = .Some(move {value})")
+                lanes[i].before.append(f"let o{i}: Option<{raw_type(ty)}> = .Some(move {value})")
                 arguments[i] = f"move taken(mut o{i})"
         if binding.expression:
             call = binding.expression.format(*(a.removeprefix("mut ") for a in arguments))
@@ -873,7 +882,7 @@ class Bridge:
             *(["std.sys.Host"] if HOST_SERVICES & set(function.needs) else []),
             *(["std.tasks.PoolTasks"] if TASKS in function.needs else []),
             *([PYTHON] if PYTHON in function.needs else []),
-            *(need for need in function.needs if need in self.catalog.externs),
+            *(raw_path(need) for need in function.needs if need in self.catalog.externs),
             *(["Crew"] if any("Crew." in line for line in body) else []),
             *(["Logged(tf)"] if LOG in function.needs else []),
             *(layer for some in provides for layer in some),
@@ -985,8 +994,8 @@ class Bridge:
             i, ty = binding.place(k), plain(param.type)
             if self._number_or_object(param) == "object":
                 takes += [f"a{i}: u64", f"a{i}_at: u64"]
-                withins.append(f"with_ref(a{i}, a{i}_at, {{ v{i}: {ty} => ")
-                gives.append(f"v{i}: {ty}")
+                withins.append(f"with_ref(a{i}, a{i}_at, {{ v{i}: {raw_type(ty)} => ")
+                gives.append(f"v{i}: {raw_type(ty)}")
                 arguments.append(f"v{i}")
                 passed.append(f"v{i}")
                 continue
@@ -1004,10 +1013,11 @@ class Bridge:
             read.append(f"let x{i}: Vec<{ty}> = Vec.filled(room, {zero})")
             gather.append(fill)
             arguments.append(f"x{i}[i]")
-        failing = f" fails {{ {', '.join(function.fails)} }}" if function.fails else ""
+        fails = ", ".join(map(raw_path, function.fails))
+        failing = f" fails {{ {fails} }}" if function.fails else ""
         call = f"{user(binding.path)}({', '.join(arguments)})"
         check = self._contract(binding, arguments, result="")
-        services = [*(["Crew"] if check else []), *function.needs]
+        services = [*(["Crew"] if check else []), *map(raw_path, function.needs)]
         needs = f" needs {{ {', '.join(services)} }}" if services else ""
         loop = [
             f"priv fn loop_{index}(tf: u64, {', '.join(gives)}, shape: [u64], from: u64, "
@@ -1049,7 +1059,7 @@ class Bridge:
         body.append("1")
         for within in reversed(withins):
             body = [within, *indent(body), "})"]
-        layers = [NEEDS, "Crew", *function.needs]
+        layers = [NEEDS, "Crew", *map(raw_path, function.needs)]
         if not function.fails:
             layers.insert(0, "std.tasks.PoolTasks")
         each = [
@@ -1233,7 +1243,7 @@ class Bridge:
                 pattern, values = "e", [f"e{member(f.name)}" for f in visible]
             else:
                 values = [f"v{k}" for k, f in enumerate(case.fields) if f in visible]
-                pattern = path + (f".{raw(case.name)}" if case.name else "")
+                pattern = raw_path(path) + (f".{raw(case.name)}" if case.name else "")
                 if case.positional:
                     names = [f"v{k}" if f in visible else "_" for k, f in enumerate(case.fields)]
                     pattern += f"({', '.join(names)})"
@@ -1268,7 +1278,7 @@ class Bridge:
             wrappers += [self._entry(b)] if b.index not in self.versions else []
         body = ["match i {"]
         for i, (ty, text) in enumerate(self.values):
-            body += [f"    {i} => {{", f"        let r: {_owned(ty)} = {text}"]
+            body += [f"    {i} => {{", f"        let r: {raw_type(_owned(ty))} = {text}"]
             body += [f"        {self.crossing.put(ty, 'r')}.give()", "    }"]
         body = [f"provide {{ {NEEDS} }} {{", *indent([*body, "    _ => 0", "}"]), "}"]
         head = "pub fn values(tf: u64, i: u64) -> u64 {"
@@ -1277,7 +1287,7 @@ class Bridge:
         helpers = self.crossing.helpers()
         drops += [
             f'@export("tf_drop_{i}")\n'
-            f"pub fn drop_{i}(page: u64, at: u64) {{ drop_place<{ty}>(page, at) }}"
+            f"pub fn drop_{i}(page: u64, at: u64) {{ drop_place<{raw_path(ty)}>(page, at) }}"
             for i, ty in enumerate(self.crossing.rooms)
         ]
         code = [
@@ -1768,7 +1778,7 @@ def _renamed(source: str, items: Mapping[str, dict]) -> str:
         elif text[0] == USER:
             text = text[1:-1]
         elif name:
-            parts = [name, *rest.split(".")[1:]]
+            parts = [name, *rest.replace("r#", "").split(".")[1:]]
             paths = {".".join(parts[:i]) for i in range(2, len(parts) + 1)}
             in_struct = bool(brackets) and brackets[-1][0]
             is_path = bool(paths & types)
@@ -1785,10 +1795,6 @@ def _renamed(source: str, items: Mapping[str, dict]) -> str:
         out += [space, text]
         end = token.end()
     return "".join(out) + source[end:]
-
-
-def raw_path(name: str) -> str:
-    return ".".join(map(raw, name.split(".")))
 
 
 def literal(default: str) -> str:

@@ -97,7 +97,7 @@ class Catalog:
         for path, item in self.items.items():
             if path.partition(".")[0] != package:
                 continue
-            found = re.fullmatch(r"impl ([\w.]+) for ([\w.]+)", item["sig"])
+            found = re.fullmatch(r"impl ([\w.#]+) for ([\w.#]+)", item["sig"])
             if item["kind"] == "impl" and found:
                 namespace = path.rpartition(".")[0]
                 trait, owner = (self.find(name, namespace) for name in found.groups())
@@ -122,6 +122,7 @@ class Catalog:
 
     def service(self, name: str, namespace: str) -> str:
         """The full path of a service named in `namespace`."""
+        name = name.replace("r#", "")
         scopes = namespace.split(".")
         paths = [".".join([*scopes[:i], name]) for i in range(len(scopes), -1, -1)]
         self.load(paths)
@@ -136,12 +137,13 @@ class Catalog:
         return self._layers[name, namespace]
 
     def _find_layer(self, name: str, namespace: str) -> tuple[str, list[str]] | None:
+        name = name.replace("r#", "")
         scopes = namespace.split(".")
         paths = [".".join([*scopes[:i], name]) for i in range(len(scopes), -1, -1)]
         texts = {path: self.items[path]["sig"] for path in paths if path in self.items}
         for path, text in (texts or self._show(paths)).items():
             if found := _LAYER.search(text):
-                return path, re.findall(r"[\w.]+", found[1] or "")
+                return path, re.findall(r"[\w.#]+", found[1] or "")
         return None
 
     def resolve(self, ty: Type, namespace: str, generics: Iterable[str] = ()) -> Type:

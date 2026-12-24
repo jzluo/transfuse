@@ -46,6 +46,8 @@ class Catalog:
     def __init__(self, items: Iterable[dict], show: Callable[[list[str]], dict[str, str]]):
         self.items = {item["name"]: item for item in items}
         self._show = show
+        self._packages = {name.partition(".")[0] for name in self.items}
+        """The packages whose definitions are all in `items`."""
         self._known: dict[str, Definition | None] = {}
         self._docs: dict[str, str] = {}
         self._looks: dict[str, Look | None] = {}
@@ -56,12 +58,14 @@ class Catalog:
         self.externs: dict[str, bool] = {}
         """The public `extern` services looked up so far, and whether they are `shareable`."""
         self._resolved: dict[str, Definition] = {}
+        self._layers: dict[tuple[str, str], tuple[str, list[str]] | None] = {}
 
     def load(self, paths: Iterable[str]) -> None:
         """Read several definitions at once, which is faster than one at a time."""
         wanted = sorted({p for p in paths if p not in self._known and not _is_special(p)})
         if wanted:
-            texts = self._show(wanted)
+            possible = [p for p in wanted if self._can_exist(p)]
+            texts = self._show(possible) if possible else {}
             for path in wanted:
                 text, item = texts.get(path, ""), self.items.get(path)
                 is_type = item is None or item["kind"] in _TYPES
@@ -77,6 +81,11 @@ class Catalog:
                     self._docs[path], self._looks[path] = split_doc(doc)
                 except LookError as error:
                     raise LookError(f"{path}: {error}") from None
+
+    def _can_exist(self, path: str) -> bool:
+        """Whether `path` could exist as a qualified item. Asking the compiler takes a while."""
+        package, dot, _ = path.partition(".")
+        return path in self.items or bool(dot) and package not in self._packages
 
     def load_all(self) -> None:
         """Read every type, trait and service here, and everything here with a doc comment."""
@@ -122,6 +131,11 @@ class Catalog:
     def layer(self, name: str, namespace: str) -> tuple[str, list[str]] | None:
         """The full path of a layer named in `namespace`, and the names in its `needs`. None if it
         is private or a list of other layers."""
+        if (name, namespace) not in self._layers:
+            self._layers[name, namespace] = self._find_layer(name, namespace)
+        return self._layers[name, namespace]
+
+    def _find_layer(self, name: str, namespace: str) -> tuple[str, list[str]] | None:
         scopes = namespace.split(".")
         paths = [".".join([*scopes[:i], name]) for i in range(len(scopes), -1, -1)]
         texts = {path: self.items[path]["sig"] for path in paths if path in self.items}

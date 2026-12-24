@@ -430,10 +430,21 @@ class _Build:
         self.work = work
         self.api = work / "api"
         self.link = work / "link"
+        self._early: subprocess.Popen[str] | None = None
+        """A build started with the previous bridge while the package's API is read. The bridge
+        usually stays the same if only function bodies changed."""
 
     def run(self, out: Path, path: Path) -> None:
         self._stage(self.api, [])
         self._stage(self.link, [BRIDGE])
+        if (self.link / BRIDGE / f"{BRIDGE}.blood").exists():
+            self._early = self._start_library()
+        try:
+            self._run(out, path)
+        finally:
+            self._stop_early()
+
+    def _run(self, out: Path, path: Path) -> None:
         catalog = self._read_api()
         for name in [name for name in catalog.items if name.endswith(f".{MAIN}")]:
             del catalog.items[name]
@@ -603,22 +614,34 @@ class _Build:
         """Returns the compiled library, or None and the bindings that the compiler rejected."""
         folder = self.link / BRIDGE
         code = bridge.blood_source(BRIDGE, prelude, epilogue)
-        _write_if_changed(folder / f"{BRIDGE}.blood", code.encode())
-        for path in RUNTIME.glob("*.blood"):
-            _write_if_changed(folder / path.name, path.read_bytes())
-        library = self.link / "bridge.a"
-        header = self.link / "bridge.h"
+        wanted = {folder / f"{BRIDGE}.blood": code.encode()}
+        wanted |= {folder / path.name: path.read_bytes() for path in RUNTIME.glob("*.blood")}
+        if any(not path.exists() or path.read_bytes() != data for path, data in wanted.items()):
+            self._stop_early()
+            for path, data in wanted.items():
+                _write_if_changed(path, data)
+        process, self._early = self._early or self._start_library(), None
         try:
-            self._blood(
-                self.link, "build", BRIDGE, "--emit", "staticlib",
-                "--emit-header", str(header), "-o", str(library),
-            )  # fmt: skip
+            self._finish(process)
         except BuildError as error:
             refused = _refused(str(error), code, bridge)
             if not refused:
                 raise
             return None, refused
-        return library, {}
+        return self.link / "bridge.a", {}
+
+    def _start_library(self) -> subprocess.Popen[str]:
+        """Start compiling the package and its bridge to `bridge.a` and `bridge.h`."""
+        return self._start(
+            self.link, "build", BRIDGE, "--emit", "staticlib",
+            "--emit-header", str(self.link / "bridge.h"), "-o", str(self.link / "bridge.a"),
+        )  # fmt: skip
+
+    def _stop_early(self) -> None:
+        if self._early:
+            self._early.kill()
+            self._early.communicate()
+            self._early = None
 
     def _compile_c(self) -> Path:
         files = {name: (Path(__file__).parent / name).read_bytes() for name in _C_FILES}
@@ -688,19 +711,26 @@ class _Build:
             raise BuildError(f"{self.cc} failed\n{done.stderr.strip()}")
 
     def _blood(self, workspace: Path, *args: str) -> str:
-        done = subprocess.run(
-            [self.blood, *args],
-            cwd=workspace,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-        )
-        if done.returncode != 0 and "--json" not in args:
-            raise self._failure(done.stderr.strip() or done.stdout.strip())
-        if done.returncode != 0 and not done.stdout.startswith("{"):
-            raise self._failure(done.stderr.strip() or done.stdout.strip())
-        return done.stdout
+        return self._finish(self._start(workspace, *args), "--json" in args)
+
+    def _start(self, workspace: Path, *args: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [self.blood, *args], cwd=workspace, env=self.env, text=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )  # fmt: skip
+
+    def _finish(self, process: subprocess.Popen[str], json: bool = False) -> str:
+        """Wait for a compiler process and return its stdout. With `json`, JSON error output is
+        returned instead of raising."""
+        try:
+            out, err = process.communicate()
+        except BaseException:
+            process.kill()
+            process.communicate()
+            raise
+        if process.returncode != 0 and not (json and out.startswith("{")):
+            raise self._failure(err.strip() or out.strip())
+        return out
 
     def _failure(self, report: str | dict) -> BuildError:
         """An error with paths to the user's files instead of the staged copies."""

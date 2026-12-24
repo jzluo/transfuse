@@ -128,7 +128,7 @@ NEEDS = "Py, Grid"
 """Services required by generated bridge functions: runtime APIs and typed array helpers."""
 
 MAX_NESTING = 8
-_KEYWORDS = set(
+KEYWORDS = set(
     "all as assert break buf bundle catch const continue copy default defer dyn else ensures enum "
     "errdefer extern fail fails false fn for fork from if impl in is layer let linear loop match "
     "move mut namespace needs priv prop provide pub quote race recur region requires return scope "
@@ -151,7 +151,20 @@ class Unsupported(Exception):
 
 def raw(name: str) -> str:
     """`name`, escaped if it is a Blood keyword."""
-    return f"r#{name}" if name in _KEYWORDS else name
+    return f"r#{name}" if name in KEYWORDS else name
+
+
+USER = "\0"
+"""Marker around the user's code. `Bridge` copies the code unchanged and strips the markers."""
+
+
+def user(code: str) -> str:
+    return f"{USER}{code}{USER}"
+
+
+def member(name: str) -> str:
+    """The `.name` suffix for accessing a field, marked as user code."""
+    return user(f".{raw(name)}")
 
 
 def python_name(name: str) -> str:
@@ -516,7 +529,7 @@ class Crossing:
                 yield from self.scan(part, f"{value}.{i}", inside)
         elif not (cases := self.cases(ty))[0].name:
             for field in cases[0].fields:
-                yield from self.scan(field.type, f"{value}.{raw(field.name)}", inside)
+                yield from self.scan(field.type, f"{value}{member(field.name)}", inside)
         else:
             yield f"match {value} {{"
             for case in cases:
@@ -823,7 +836,7 @@ class Crossing:
                     names = ", ".join(f"{raw(f.name)}: v{i}" for i, f in enumerate(case.fields))
                     yield f"let {ty.name} {{ {names} }} = move x"
                 for i, field in enumerate(case.fields):
-                    value = f"v{i}" if moving else f"x.{raw(field.name)}"
+                    value = f"v{i}" if moving else f"x{member(field.name)}"
                     yield f"out.add({self.put(field.type, value, moving)})"
                 yield "(move out).done()"
             case "either" if not self.cases(ty)[0].name:

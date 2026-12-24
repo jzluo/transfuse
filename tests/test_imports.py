@@ -4,6 +4,7 @@ import importlib
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 import transfuse
@@ -31,6 +32,41 @@ def test_reload_picks_up_edits_and_recovers_from_mistakes(folder):
 
     file.write_text(TWICE.format(name="edited", by=4))
     assert importlib.reload(edited).f(5) == 20
+
+
+@pytest.mark.parametrize("name", ["given", "i", "o1", "room", "v0", "x"])
+def test_a_package_can_share_a_bridge_variable_name(folder, name):
+    (folder / f"{name}.blood").write_text(
+        f"namespace {name}\n\n"
+        "pub const BASE: f64 = 2.0\n"
+        "pub struct Low { pub x: f64 }\n"
+        "pub struct Point { pub x: f64 }\n"
+        "pub struct Box { priv by: f64 }\n"
+        "pub service Rates default Rates.Usual { fn rate(x: f64) -> f64 }\n"
+        "pub layer Rates.Usual: Rates { fn rate(x: f64) -> f64 { x + 1.0 } }\n"
+        "pub fn Box.new(by: f64) -> Box { Box { by } }\n"
+        "pub fn Box.join(mut a: Box, move b: Box) { a.by = a.by + b.by }\n"
+        "pub fn Box.times(b: Box, x: f64) -> f64 { b.by * x }\n"
+        "pub fn add(x: f64, by: f64 = BASE) -> f64 { x + by }\n"
+        "pub fn half(x: f64) -> f64 fails { Low } {\n"
+        "    if x < 0.0 { fail Low { x } } else { x / 2.0 }\n"
+        "}\n"
+        "pub fn rated(x: f64) -> f64 needs { Rates } { Rates.rate(x) }\n"
+        "pub fn across(p: Point = Point { x: 4.0 }) -> f64 { p.x }\n"
+    )
+    module = importlib.import_module(name)
+    xs = np.array([1.0, 2.0])
+    box = module.Box(1.0)
+    box.join(module.Box(2.0))
+    assert box.times(xs).tolist() == [3.0, 6.0]
+    assert module.BASE == 2.0
+    assert module.add(xs).tolist() == [3.0, 4.0]
+    assert module.half(xs).tolist() == [0.5, 1.0]
+    assert module.rated(1.0) == 2.0
+    assert module.across() == 4.0
+    with pytest.raises(module.Low) as caught:
+        module.half(-xs)
+    assert caught.value.x == -1.0
 
 
 def test_an_unchanged_package_is_not_rebuilt(folder, monkeypatch):

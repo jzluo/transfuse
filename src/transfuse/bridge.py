@@ -17,12 +17,14 @@ from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 
-from .catalog import INTS, Catalog
+from .catalog import INTS, SCALARS, Catalog
 from .crossing import (
     ARRAYS,
     ELEMENTS,
     HOST_ERRORS,
+    KEYWORDS,
     NEEDS,
+    USER,
     VIEWS,
     Class,
     Crossing,
@@ -32,9 +34,11 @@ from .crossing import (
     error_field,
     field_name,
     indent,
+    member,
     plain,
     python_name,
     raw,
+    user,
 )
 from .look import Look, LookError
 from .services import (
@@ -549,7 +553,7 @@ class Bridge:
         ty = self.catalog.resolve(parse_constant(item["sig"]), namespace)
         self.crossing.python = False
         self.crossing.check_out(ty, borrowed=True)
-        self.constants.append(Constant(path, ty, self.value(ty, path), owner))
+        self.constants.append(Constant(path, ty, self.value(ty, user(path)), owner))
 
     def value(self, ty: Type, expression: str) -> int:
         """The index in `values` of a Blood expression, which is added if needed."""
@@ -584,9 +588,9 @@ class Bridge:
         if cls.kind == "object":
             for f in cls.definition.cases[0].fields:
                 if not f.private and field_name(f.name) in (f.name, python_name(f.name)):
-                    add(f.name, [], Type("view", (f.type,)), f"{{0}}.{raw(f.name)}", "getter")
+                    add(f.name, [], Type("view", (f.type,)), f"{{0}}{member(f.name)}", "getter")
                     add(f.name, [Param("value", f.type, "move")], UNIT,
-                        f"{{0}}.{raw(f.name)} = {{1}}", "setter")  # fmt: skip
+                        f"{{0}}{member(f.name)} = {{1}}", "setter")  # fmt: skip
             other = [Param("other", ty)]
             if "Eq" in implements:
                 add("__eq__", other, Type("bool"), "{0} == {1}")
@@ -603,7 +607,8 @@ class Bridge:
     # Writing Blood code.
 
     def qualify(self, text: str, namespace: str, values: dict[str, str] | None = None) -> str:
-        """An expression with full names, or with names replaced by `values`."""
+        """The user's expression with full names, replacing any names in `values`. Everything
+        except the replacements is wrapped in `USER` markers."""
 
         def full(match: re.Match) -> str:
             name = match[0]
@@ -611,7 +616,7 @@ class Bridge:
             if re.match(r"\s*:", text[match.end() :]):
                 return name  # a field name in a struct literal
             if values and first in values:
-                return f"{values[first]}{dot}{others}"
+                return f"{USER}{values[first]}{USER}{dot}{others}"
             if (
                 name[0] == '"'
                 or name in ("true", "false")
@@ -626,7 +631,7 @@ class Bridge:
             owner = self.catalog.find(name.rpartition(".")[0], namespace)
             return f"{owner}.{name.rpartition('.')[2]}"
 
-        return re.sub(r'"(?:\\.|[^"\\])*"|(?<![\w.])[A-Za-z_][\w.]*', full, text)
+        return user(re.sub(r'"(?:\\.|[^"\\])*"|(?<![\w.])[A-Za-z_][\w.]*', full, text))
 
     def lane(self, binding: Binding, k: int, arrays: int) -> Lane:
         """Build the `Lane` for parameter `k`, given how many `Wanted` array slots precede it."""
@@ -835,7 +840,7 @@ class Bridge:
         if binding.expression:
             call = binding.expression.format(*(a.removeprefix("mut ") for a in arguments))
         else:
-            call = f"{binding.path}({', '.join(arguments)})"
+            call = f"{user(binding.path)}({', '.join(arguments)})"
         after = [line for lane in lanes for line in lane.after]
         if binding.kind == "getter" and binding.expression:
             # The type is a `view` because the field is borrowed, but the field itself isn't a view.
@@ -1000,7 +1005,7 @@ class Bridge:
             gather.append(fill)
             arguments.append(f"x{i}[i]")
         failing = f" fails {{ {', '.join(function.fails)} }}" if function.fails else ""
-        call = f"{binding.path}({', '.join(arguments)})"
+        call = f"{user(binding.path)}({', '.join(arguments)})"
         check = self._contract(binding, arguments, result="")
         services = [*(["Crew"] if check else []), *function.needs]
         needs = f" needs {{ {', '.join(services)} }}" if services else ""
@@ -1225,7 +1230,7 @@ class Bridge:
                 continue
             visible = self.visible_fields(case)
             if self._is_sealed(path):
-                pattern, values = "e", [f"e.{raw(f.name)}" for f in visible]
+                pattern, values = "e", [f"e{member(f.name)}" for f in visible]
             else:
                 values = [f"v{k}" for k, f in enumerate(case.fields) if f in visible]
                 pattern = path + (f".{raw(case.name)}" if case.name else "")
@@ -1287,7 +1292,8 @@ class Bridge:
         elements = [e for e in ELEMENTS if not e.startswith("nd.") or f"_{ELEMENTS[e]}(" in text]
         parts = [f"namespace {namespace}", _grid_service(elements)]
         parts += [*self._tables(prelude, epilogue), *self._services(wrappers), *code]
-        return "\n\n".join("\n".join(line.rstrip() for line in p.split("\n")) for p in parts) + "\n"
+        source = "\n\n".join("\n".join(line.rstrip() for line in p.split("\n")) for p in parts)
+        return _renamed(source, self.catalog.items) + "\n"
 
     def _tables(self, prelude: str, epilogue: str) -> list[str]:
         """Generate the package metadata constants and lookup tables used by the runtime."""
@@ -1726,6 +1732,59 @@ def _owned(ty: Type) -> Type:
     """The owned type that can be borrowed as a `ty`."""
     ty = plain(ty)
     return replace(ty, name="Vec") if ty.name == "[]" else ty
+
+
+_TOKEN = re.compile(
+    r'\0[^\0]*\0|(?:c"|"(?!\$\{))(?:\\.|[^"\\])*"|"\$\{|}"|[][(){}]|(?<=\w)<|(?<=[\w>)\]])>|'
+    r"(?P<returns>->\s*)?(?<!\w)(?P<raw>r#)?(?P<name>[A-Za-z_]\w*)(?P<rest>(?:\.(?:r#)?\w+)*)"
+    r"(?=\s*(?P<next>[:,}])|(?P<function>[(<])|)"
+)
+_WORDS = {*KEYWORDS, *SCALARS, "str", "signal_safe"}
+
+
+def _renamed(source: str, items: Mapping[str, dict]) -> str:
+    """Add one or more `_` to bridge variables that share a name with a package in `items`.
+
+    A variable hides a package with the same name, and Blood has no other way to refer to it.
+    Code inside `USER` markers is copied unchanged, with the markers removed."""
+    packages = {path.partition(".")[0] for path in items if not path[0].isupper()}
+    types = {path for path, item in items.items() if item["kind"] not in ("fn", "const")}
+    # More trailing underscores than any package has, so renamed variables can't hide one either.
+    suffix = "_" * (1 + max((len(p) - len(p.rstrip("_")) for p in packages), default=0))
+    out: list[str] = []
+    end = 0
+    after_type = False
+    brackets: list[tuple[bool, bool]] = []
+    """For each open bracket, whether it encloses struct fields, and whether it is a `<...>` type
+    argument list that struct fields can follow."""
+    for token in _TOKEN.finditer(source):
+        space, text = source[end : token.start()], token[0]
+        before, name, rest = space.rstrip(), token["name"], token["rest"]
+        is_type = False
+        if text in ("(", "[", "{", "<", '"${'):
+            brackets.append((text == "{" and after_type and not before, text == "<" and after_type))
+        elif text in (")", "]", "}", ">", '}"'):
+            is_type = brackets.pop()[1]
+        elif text[0] == USER:
+            text = text[1:-1]
+        elif name:
+            parts = [name, *rest.split(".")[1:]]
+            paths = {".".join(parts[:i]) for i in range(2, len(parts) + 1)}
+            in_struct = bool(brackets) and brackets[-1][0]
+            is_path = bool(paths & types)
+            is_field = before[-1:] == "." and before[-2:] != ".."
+            is_label = in_struct and token["next"] == ":"
+            is_word = token["raw"] or name in _WORDS or token["function"] and not rest
+            if name in packages and not (is_path or is_field or is_label or is_word):
+                is_both = in_struct and token["next"] and (before[-1:] == "," or out[-1] == "{")
+                text = f"{name}: {name}{suffix}" if is_both else f"{name}{suffix}{rest}"
+            is_case = before[-2:] == " ."
+            is_type = is_path or is_case or re.search(r"\b[A-Z]", name + rest) is not None
+            is_type = is_type and not token["returns"]
+        after_type = is_type
+        out += [space, text]
+        end = token.end()
+    return "".join(out) + source[end:]
 
 
 def raw_path(name: str) -> str:

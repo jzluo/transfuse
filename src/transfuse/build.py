@@ -430,10 +430,21 @@ class _Build:
         self.work = work
         self.api = work / "api"
         self.link = work / "link"
+        self._early: subprocess.Popen[str] | None = None
+        """A build started with the previous bridge while the package's API is read. The bridge
+        usually stays the same if only function bodies changed."""
 
     def run(self, out: Path, path: Path) -> None:
         self._stage(self.api, [])
         self._stage(self.link, [BRIDGE])
+        if (self.link / BRIDGE / f"{BRIDGE}.blood").exists():
+            self._early = self._start_library()
+        try:
+            self._run(out, path)
+        finally:
+            self._stop_early()
+
+    def _run(self, out: Path, path: Path) -> None:
         catalog = self._read_api()
         for name in [name for name in catalog.items if name.endswith(f".{MAIN}")]:
             del catalog.items[name]
@@ -603,48 +614,66 @@ class _Build:
         """Returns the compiled library, or None and the bindings that the compiler rejected."""
         folder = self.link / BRIDGE
         code = bridge.blood_source(BRIDGE, prelude, epilogue)
-        _write_if_changed(folder / f"{BRIDGE}.blood", code.encode())
-        for path in RUNTIME.glob("*.blood"):
-            _write_if_changed(folder / path.name, path.read_bytes())
-        library = self.link / "bridge.a"
-        header = self.link / "bridge.h"
+        wanted = {folder / f"{BRIDGE}.blood": code.encode()}
+        wanted |= {folder / path.name: path.read_bytes() for path in RUNTIME.glob("*.blood")}
+        if any(not path.exists() or path.read_bytes() != data for path, data in wanted.items()):
+            self._stop_early()
+            for path, data in wanted.items():
+                _write_if_changed(path, data)
+        process, self._early = self._early or self._start_library(), None
         try:
-            self._blood(
-                self.link, "build", BRIDGE, "--emit", "staticlib",
-                "--emit-header", str(header), "-o", str(library),
-            )  # fmt: skip
+            self._finish(process)
         except BuildError as error:
             refused = _refused(str(error), code, bridge)
             if not refused:
                 raise
             return None, refused
-        return library, {}
+        return self.link / "bridge.a", {}
+
+    def _start_library(self) -> subprocess.Popen[str]:
+        """Start compiling the package and its bridge to `bridge.a` and `bridge.h`."""
+        return self._start(
+            self.link, "build", BRIDGE, "--emit", "staticlib",
+            "--emit-header", str(self.link / "bridge.h"), "-o", str(self.link / "bridge.a"),
+        )  # fmt: skip
+
+    def _stop_early(self) -> None:
+        if self._early:
+            self._early.kill()
+            self._early.communicate()
+            self._early = None
 
     def _compile_c(self) -> Path:
-        """Compile the C runtime, or reuse the cached object file if its inputs haven't changed."""
         files = {name: (Path(__file__).parent / name).read_bytes() for name in _C_FILES}
         header = (self.link / "bridge.h").read_bytes()
         include = sysconfig.get_path("include")
-        macro = {"abi3": "-DPy_LIMITED_API=0x030B0000", "abi3t": "-DPy_TARGET_ABI3T=0x030F0000"}
-        abi = [macro[ABI]] if ABI else []
-        context = "\0".join([include, self.cc, MACOS_TARGET, *abi]).encode()
-        key = hashlib.sha256(b"\0".join([*files.values(), header, context]))
-        runtime = self.work / f"runtime-{key.hexdigest()[:16]}.o"
-        if runtime.exists():
-            return runtime
         if not Path(include, "Python.h").exists():
             raise BuildError(f"Python's C headers aren't installed (no Python.h in {include})")
-        for old in self.work.glob("runtime-*.o"):
-            old.unlink()
+        macro = {"abi3": "-DPy_LIMITED_API=0x030B0000", "abi3t": "-DPy_TARGET_ABI3T=0x030F0000"}
+        abi = [macro[ABI]] if ABI else []
         for name, data in files.items():
             _write_if_changed(self.link / name, data)
-        partial = runtime.with_suffix(".tmp")
-        self._cc(
-            "-c", "-O2", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wno-unused-function", *abi,
-            f"-I{include}", "runtime.c", "-o", str(partial),
+        return self._object(
+            "runtime.c", [*files.values(), header],
+            "-Wall", "-Wno-unused-function", *abi, f"-I{include}",
         )  # fmt: skip
-        partial.replace(runtime)
-        return runtime
+
+    def _object(self, name: str, inputs: list[bytes], *flags: str) -> Path:
+        """Compile a C file in `link`, or reuse the cached object file if `inputs` and `flags`
+        haven't changed."""
+        context = "\0".join([self.cc, MACOS_TARGET, *flags]).encode()
+        key = hashlib.sha256(b"\0".join([*inputs, context])).hexdigest()[:16]
+        stem = name.removesuffix(".c")
+        path = self.work / f"{stem}-{key}.o"
+        if not path.exists():
+            for old in self.work.glob(f"{stem}-*.o"):
+                old.unlink()
+            partial = path.with_suffix(".tmp")
+            self._cc(
+                "-c", "-O2", "-fPIC", "-fvisibility=hidden", *flags, name, "-o", str(partial),
+            )  # fmt: skip
+            partial.replace(path)
+        return path
 
     def _link(self, runtime: Path, library: Path, path: Path) -> None:
         partial = path.with_name(path.name + ".tmp")
@@ -662,10 +691,10 @@ class _Build:
         libraries = self._native()
         if sys.platform != "darwin":
             libraries += ["-lm", "-lpthread", "-ldl"]
-        start = check_source(self.cpu) + "\n" + start_source(self.source.module, ABI)
-        _write_if_changed(self.link / "start.c", start.encode())
-        self._cc("-c", "-O2", "-fPIC", "-fvisibility=hidden", "start.c", "-o", "start.o")
-        self._cc(*flags, str(runtime), "start.o", str(library), *libraries, "-o", str(partial))
+        code = f"{check_source(self.cpu)}\n{start_source(self.source.module, ABI)}".encode()
+        _write_if_changed(self.link / "start.c", code)
+        start = self._object("start.c", [code])
+        self._cc(*flags, str(runtime), str(start), str(library), *libraries, "-o", str(partial))
         partial.replace(path)
 
     def _cc(self, *args: str) -> None:
@@ -682,19 +711,26 @@ class _Build:
             raise BuildError(f"{self.cc} failed\n{done.stderr.strip()}")
 
     def _blood(self, workspace: Path, *args: str) -> str:
-        done = subprocess.run(
-            [self.blood, *args],
-            cwd=workspace,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-        )
-        if done.returncode != 0 and "--json" not in args:
-            raise self._failure(done.stderr.strip() or done.stdout.strip())
-        if done.returncode != 0 and not done.stdout.startswith("{"):
-            raise self._failure(done.stderr.strip() or done.stdout.strip())
-        return done.stdout
+        return self._finish(self._start(workspace, *args), "--json" in args)
+
+    def _start(self, workspace: Path, *args: str) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            [self.blood, *args], cwd=workspace, env=self.env, text=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )  # fmt: skip
+
+    def _finish(self, process: subprocess.Popen[str], json: bool = False) -> str:
+        """Wait for a compiler process and return its stdout. With `json`, JSON error output is
+        returned instead of raising."""
+        try:
+            out, err = process.communicate()
+        except BaseException:
+            process.kill()
+            process.communicate()
+            raise
+        if process.returncode != 0 and not (json and out.startswith("{")):
+            raise self._failure(err.strip() or out.strip())
+        return out
 
     def _failure(self, report: str | dict) -> BuildError:
         """An error with paths to the user's files instead of the staged copies."""

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from .build import BuildError
 
 __all__ = ["BuildError", "install", "uninstall"]
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 
 install()
 

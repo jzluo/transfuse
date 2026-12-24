@@ -203,6 +203,20 @@ def test_objects_inside_other_values():
     assert report.counter.bump() == 8 and report.note == "done"
 
 
+def test_objects_used_only_as_parameters_or_fields(folder):
+    (folder / "unmade.blood").write_text(
+        "namespace unmade\n\n"
+        "pub struct Gauge { priv n: i64 }\n"
+        "pub fn Gauge.read(g: Gauge) -> i64 { g.n }\n"
+        "pub struct Four { pub x: simd<f32, 4> }\n"
+        "pub struct Pair { pub a: Four, pub b: Four }\n"
+    )
+    import unmade
+
+    assert unmade.Gauge.read and unmade.Four
+    assert [f.name for f in dataclasses.fields(unmade.Pair)] == ["a", "b"]
+
+
 def test_objects_cannot_be_copied_by_accident():
     with pytest.raises(TypeError):
         copy.copy(Counter())

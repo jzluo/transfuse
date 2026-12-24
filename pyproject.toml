@@ -1,6 +1,6 @@
 [project]
 name = "transfuse"
-description = "Call Blood from Python: import .blood files, or ship them as wheels"
+description = "Bindings between Python and Blood"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]

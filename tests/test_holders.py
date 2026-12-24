@@ -85,3 +85,20 @@ def test_other_containers():
     assert holders.sorted_set({"b", "a"}) == {"a", "b"}
     assert holders.turned([1, -2, 3]) == [3, None, 1]
     assert holders.boxed([1, 2]) == [1, 2]
+
+
+@pytest.mark.parametrize("place", ["slot", "nested slot", "box", "row", "drawer"])
+def test_objects_behind_private_types_and_in_containers(place):
+    class Thing:
+        pass
+
+    thing = Thing()
+    ref = weakref.ref(thing)
+    drawer = holders.Drawer()
+    drawer.put(place, thing)
+    del thing
+    gc.collect()
+    assert gc.get_referents(drawer).count(ref()) >= 1
+    drawer.clear()
+    gc.collect()
+    assert ref() is None

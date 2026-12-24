@@ -789,22 +789,20 @@ uint64_t tf_keep_object(uint64_t tf, uint64_t o)
     return tf_keep_fresh(TF_CALL(tf), tf_hold_object(Py_NewRef(TF_OBJECT_OF(o))));
 }
 
-/* Starts a scan, in which Blood reports every object that a value holds. */
-void tf_begin_scan(uint64_t tf)
+/* Records the ids of the Python objects found in a value; `walked` is how many elements the scan
+   visited. */
+void tf_found(uint64_t tf, const uint64_t *ids, size_t count, uint64_t walked)
 {
-    tf_list_clear(&TF_CALL(tf)->scanned);
-    TF_CALL(tf)->scan_cost = 0;
-}
-
-void tf_walked(uint64_t tf, uint64_t elements) { TF_CALL(tf)->scan_cost += elements; }
-
-void tf_found(uint64_t tf, uint64_t id)
-{
-    tf_handle *handle = tf_open_id(id);
-    if (handle == NULL) {
-        TF_CALL(tf)->failed = 1;
-    } else {
-        tf_list_add(&TF_CALL(tf)->scanned, handle);
+    tf_call *call = TF_CALL(tf);
+    tf_list_clear(&call->scanned);
+    call->scan_cost = walked;
+    for (size_t i = 0; i < count; i++) {
+        tf_handle *handle = tf_open_id(ids[i]);
+        if (handle == NULL) {
+            call->failed = 1;
+        } else {
+            tf_list_add(&call->scanned, handle);
+        }
     }
 }
 
@@ -847,11 +845,7 @@ bool tf_has_to_scan(uint64_t tf, uint64_t i)
         return false;
     }
     keeps->waited += 128;
-    if (keeps->cost > 512 && keeps->waited < keeps->cost && !others) {
-        return false;
-    }
-    tf_begin_scan(tf);
-    return true;
+    return others || keeps->cost <= 512 || keeps->waited >= keeps->cost;
 }
 
 void tf_end_scan(uint64_t tf, uint64_t i)

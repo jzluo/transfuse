@@ -59,6 +59,29 @@ class Type:
 
 
 UNIT = Type("()")
+KEYWORDS = set(
+    "all as assert break buf bundle catch const continue copy default defer dyn else ensures enum "
+    "errdefer extern fail fails false fn for fork from if impl in is layer let linear loop match "
+    "move mut namespace needs priv prop provide pub quote race recur region requires return scope "
+    "self service shareable simd struct test trait true try type view where while".split()
+)
+
+
+def raw(name: str) -> str:
+    """`name`, escaped if it is a Blood keyword."""
+    return f"r#{name}" if name in KEYWORDS else name
+
+
+def raw_path(name: str) -> str:
+    """`name`, with any Blood keyword segments escaped."""
+    return ".".join(map(raw, name.split(".")))
+
+
+def raw_type(ty: Type) -> str:
+    """`ty` in Blood syntax, with any keyword path segments escaped."""
+    return str(
+        ty.map(lambda part: replace(part, name=raw_path(part.name)) if "." in part.name else part)
+    )
 
 
 @dataclass(frozen=True)
@@ -111,6 +134,8 @@ class Definition:
     generics: tuple[str, ...] = ()
     derives: tuple[str, ...] = ()
     linear: bool = False
+    private: bool = False
+    """Whether the type is private to its namespace."""
     base: Type | None = None
     """The underlying type of a refined type."""
     rule: str = ""
@@ -377,7 +402,7 @@ def doc_comment(text: str) -> str:
 def parse_definition(text: str) -> Definition:
     """Parse a `struct`, `enum` or refined `type`, with the `namespace` line above it."""
     tokens = _Tokens(text, newlines=True)
-    namespace, derives, linear = "", [], False
+    namespace, derives, linear, private = "", [], False, False
     while tokens.peek() not in ("struct", "enum", "type"):
         if tokens.take("namespace"):
             namespace = tokens.next().replace("r#", "")
@@ -385,6 +410,7 @@ def parse_definition(text: str) -> Definition:
             derives += _attributes(tokens)
         else:
             linear |= tokens.peek() == "linear"
+            private |= tokens.peek() == "priv"
             if not tokens.next():
                 raise ValueError(f"not a type definition: {text}")
     kind = tokens.next()
@@ -398,7 +424,7 @@ def parse_definition(text: str) -> Definition:
     tokens.skip_newlines()
     tokens.expect("{")
     cases = (Case("", _fields(tokens)),) if kind == "struct" else _variants(tokens)
-    return Definition(kind, namespace, cases, generics, tuple(derives), linear)
+    return Definition(kind, namespace, cases, generics, tuple(derives), linear, private)
 
 
 def _variants(tokens: _Tokens) -> tuple[Case, ...]:

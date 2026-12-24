@@ -68,3 +68,28 @@ pub fn turned(d: std.VecDeque<i64>) -> std.VecDeque<Option<i64>> {
     out
 }
 pub fn boxed(b: std.Box<Vec<i64>>) -> std.Box<Vec<i64>> { b.clone() }
+
+// Objects behind private types and in containers.
+
+priv enum Slot { Empty, Full { item: python.Kept, others: Vec<Slot> } }
+pub struct Drawer {
+    priv slot: Slot = .Empty
+    priv box: Option<std.Box<python.Kept>> = .None
+    priv row: std.VecDeque<(u64, python.Kept)> = std.VecDeque.new()
+    priv inner: std.BTreeMap<str, Drawer> = std.BTreeMap.new()
+}
+pub fn Drawer.new() -> Drawer { Drawer {} }
+pub fn Drawer.put(mut d: Drawer, place: str, item: python.Kept) {
+    match place {
+        "slot" => { d.slot = .Full { item, others: [] } }
+        "nested slot" => { d.slot = .Full { item: item, others: [.Full { item, others: [] }] } }
+        "box" => { d.box = .Some(std.Box.new(item)) }
+        "row" => { d.row.push_back((1, item)) }
+        _ => {
+            let inner = Drawer {}
+            inner.put("slot", item)
+            d.inner.insert(place.clone(), move inner)
+        }
+    }
+}
+pub fn Drawer.clear(mut d: Drawer) { d = Drawer {} }

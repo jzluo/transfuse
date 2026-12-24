@@ -21,11 +21,8 @@ from .crossing import (
     indent,
     plain,
     python_name,
-    raw,
-    raw_path,
-    raw_type,
 )
-from .signature import UNIT, Case, Function, Param, Type
+from .signature import UNIT, Case, Function, Param, Type, raw, raw_path, raw_type
 
 SERVICE = "$service"
 """The type of a service parameter. Its type argument is the service's path."""

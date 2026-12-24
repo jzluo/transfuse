@@ -1,5 +1,6 @@
 """Packages that depend on others in nearby folders, and the classes that they share."""
 
+import gc
 import importlib
 import subprocess
 import sys
@@ -59,6 +60,35 @@ def test_packages_that_depend_on_a_neighbour(folder):
         assert place.Spot.__module__ == "place"
     finally:
         sys.path.remove(str(folder / "work/lib"))
+
+
+def test_python_objects_in_the_private_fields_of_a_neighbour(folder):
+    deps = ', deps: [Dep { name: "python", allow_ffi: true }%s]'
+    stack = (
+        "pub struct Stack<T> { priv items: Vec<T> }\n"
+        "pub fn Stack.of<T>(move item: T) -> Stack<T> { Stack { items: [move item] } }"
+    )
+    _package(folder / "lib/stack", "stack", stack, deps % "")
+    _package(folder / "lib/plain", "plain", stack)
+    more = ', Dep { name: "stack" }, Dep { name: "plain" }'
+    code = (
+        "pub struct Good { priv kept: stack.Stack<python.Kept> }\n"
+        "pub fn Good.new(x: python.Kept) -> Good { Good { kept: stack.Stack.of(x) } }\n"
+        "pub struct Bad { priv kept: plain.Stack<python.Kept> }\n"
+        "pub fn Bad.new(x: python.Kept) -> Bad { Bad { kept: plain.Stack.of(x) } }"
+    )
+    _package(folder / "lib/holder", "holder", code, deps % more)
+    (folder / "workspace.blood").write_text('Workspace { members: ["lib/*"] }\n')
+    sys.path.insert(0, str(folder / "lib"))
+    try:
+        import holder
+
+        thing = object()
+        assert thing in gc.get_referents(holder.Good(thing))
+        skipped = build(Source.read(folder / "lib/holder")).skipped
+        assert "because `plain` doesn't depend on `python`" in skipped["Bad.new"]
+    finally:
+        sys.path.remove(str(folder / "lib"))
 
 
 def test_a_source_distribution_has_the_neighbours_too(folder, monkeypatch):

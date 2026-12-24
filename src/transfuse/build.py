@@ -14,20 +14,22 @@ import subprocess
 import sys
 import sysconfig
 import tomllib
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 
 from . import audit
 from .bridge import Bridge
-from .catalog import Catalog
+from .catalog import TYPES, Catalog
 from .cpu import check_source, current, start_source
 from .declare import epilogue, prelude, stub_files
 from .look import LookError
 from .manifest import (
     clean,
     dependencies,
+    dependency_names,
     field_text,
     list_field,
     native,
@@ -416,7 +418,8 @@ class _Build:
     """One build. Two Blood workspaces persist between builds so that each is incremental:
 
     - `api` holds only the package, and is where its public functions are read from.
-    - `link` adds the generated bridge, and compiles both.
+    - `link` adds the generated bridge, appends helper code to the package's files
+      (see `additions.py`), and compiles everything.
     """
 
     def __init__(self, source: Source, work: Path, cpu: str):
@@ -430,13 +433,18 @@ class _Build:
         self.work = work
         self.api = work / "api"
         self.link = work / "link"
+        self.added = self.link / "additions.json"
+        """JSON file recording the code added to each file in the previous build."""
+        self._staged: dict[Path, bytes] = {}
+        """The files in `link` without the added code."""
         self._early: subprocess.Popen[str] | None = None
         """A build started with the previous bridge while the package's API is read. The bridge
         usually stays the same if only function bodies changed."""
 
     def run(self, out: Path, path: Path) -> None:
         self._stage(self.api, [])
-        self._stage(self.link, [BRIDGE])
+        added = json.loads(self.added.read_text("utf-8")) if self.added.exists() else {}
+        self._staged = self._stage(self.link, [BRIDGE], added)
         if (self.link / BRIDGE / f"{BRIDGE}.blood").exists():
             self._early = self._start_library()
         try:
@@ -460,6 +468,7 @@ class _Build:
                     excluded,
                     simple,
                     self.source.numpy,
+                    {k: dependency_names(text) for k, text in self.source.manifests.items()},
                 )
                 python = prelude(bridge), epilogue(bridge) + audit.attribute(bridge, self.source)
             except LookError as error:
@@ -490,7 +499,11 @@ class _Build:
         print(self._own_paths(done.stdout), end="")
         return done.returncode
 
-    def _stage(self, workspace: Path, more: list[str]) -> None:
+    def _stage(
+        self, workspace: Path, more: list[str], added: Mapping[str, str] = MappingProxyType({})
+    ) -> dict[Path, bytes]:
+        """Stage the source files and manifests for `more` into `workspace`, appending `added` to
+        matching files. Returns the staged file bytes without `added`."""
         source = self.source
         wanted = {
             workspace / source.name / name: _MAIN.sub(rf"\1{MAIN}", data.decode()).encode()
@@ -524,13 +537,14 @@ class _Build:
             for old in (workspace / package).rglob("*"):
                 if old.is_file() and old not in wanted:
                     old.unlink()
-        for path, data in wanted.items():
+        for path, data in _with_added(wanted, workspace, added).items():
             _write_if_changed(path, data)
         # If Blood has to download the version, this shows its progress.
         version = [self.blood, "--version"]
         subprocess.run(version, cwd=workspace, env=self.env, stdout=subprocess.DEVNULL)
         if lock:
             self._blood(workspace, "pkg", "fetch")
+        return wanted
 
     def _native(self) -> list[str]:
         """Compiles the C code of the package and its `local` ones, and returns what to link."""
@@ -565,11 +579,17 @@ class _Build:
         self._blood(self.api, "check")
         items = []
         for package in (name, *self.source.local):
-            query = ("map", "--sig", "--docs", "--limit", "100000", "--json", package)
-            listing = json.loads(self._blood(self.api, *query))
+            flags = ("--sig", "--docs", "--outline", "--limit", "100000", "--json")
+            listing = json.loads(self._blood(self.api, "map", *flags, package))
             if "sigs" not in listing:
                 raise self._failure(listing)
             items += listing["sigs"]
+            # `sigs` only has the public items. A public type can have fields with private types.
+            items += [
+                item
+                for item in listing["outline"]
+                if item["visibility"] == "priv" and item["kind"] in TYPES
+            ]
 
         def show(names: list[str]) -> dict[str, str]:
             shown = json.loads(self._blood(self.api, "show", "--json", *names))
@@ -614,7 +634,9 @@ class _Build:
         """Returns the compiled library, or None and the bindings that the compiler rejected."""
         folder = self.link / BRIDGE
         code = bridge.blood_source(BRIDGE, prelude, epilogue)
-        wanted = {folder / f"{BRIDGE}.blood": code.encode()}
+        added = bridge.additions.files()
+        wanted = {folder / f"{BRIDGE}.blood": code.encode(), self.added: json.dumps(added).encode()}
+        wanted |= _with_added(self._staged, self.link, added)
         wanted |= {folder / path.name: path.read_bytes() for path in RUNTIME.glob("*.blood")}
         if any(not path.exists() or path.read_bytes() != data for path, data in wanted.items()):
             self._stop_early()
@@ -624,7 +646,11 @@ class _Build:
         try:
             self._finish(process)
         except BuildError as error:
-            refused = _refused(str(error), code, bridge)
+            generated = [(f"{BRIDGE}/{BRIDGE}.blood", 1, code)]
+            for file, text in added.items():
+                line = self._staged[self.link / file].count(b"\n") + 1
+                generated.append((self._own_paths(file), line, text))
+            refused = _refused(str(error), generated, bridge)
             if not refused:
                 raise
             return None, refused
@@ -748,20 +774,34 @@ class _Build:
         return re.sub(rf"(?<![\w/.]){name}/(?=[\w/]+\.blood)", f"{location}/", report)
 
 
-def _refused(report: str, code: str, bridge: Bridge) -> dict[str, str]:
-    """The bindings that the compiler rejected in the generated code, and its reasons."""
-    blocks = code.split("\n\n")
-    starts, line = [], 1
-    for block in blocks:
-        starts.append(line)
-        line += block.count("\n") + 2
+def _refused(report: str, generated: list[tuple[str, int, str]], bridge: Bridge) -> dict[str, str]:
+    """Bindings whose generated code the compiler rejected, mapped to the rejection reasons.
+    Each entry in `generated` is `(file, start_line, text)`."""
+    parts = []
+    for file, line, text in generated:
+        blocks = []
+        for block in text.split("\n\n"):
+            blocks.append((line, block))
+            line += block.count("\n") + 2
+        parts.append((file, blocks))
+    everything = [block for _, blocks in parts for _, block in blocks]
     out: dict[str, str] = {}
-    pattern = rf"rejected ([^\n]*?) \([^\n]*?(?:at|in) {BRIDGE}/{BRIDGE}\.blood:(\d+)"
-    for reason, number in re.findall(pattern, report):
-        at = max(i for i, start in enumerate(starts) if start <= int(number))
-        for binding in bridge.using(blocks[at], blocks):
-            out.setdefault(bridge.key(binding), f"Blood can't bridge it: {reason}")
+    for file, blocks in parts:
+        pattern = rf"rejected ([^\n]*?) \([^\n]*?(?:at|in) {re.escape(file)}:(\d+)"
+        for reason, number in re.findall(pattern, report):
+            before = [block for line, block in blocks if line <= int(number)]
+            for binding in bridge.using(before[-1], everything) if before else ():
+                out.setdefault(bridge.key(binding), f"Blood can't bridge it: {reason}")
     return out
+
+
+def _with_added(
+    files: Mapping[Path, bytes], workspace: Path, added: Mapping[str, str]
+) -> dict[Path, bytes]:
+    return {
+        path: data + added.get(path.relative_to(workspace).as_posix(), "").encode()
+        for path, data in files.items()
+    }
 
 
 def _names_one(dependency: str, names: list[str]) -> bool:

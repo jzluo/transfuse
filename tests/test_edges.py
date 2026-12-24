@@ -85,6 +85,14 @@ def test_a_broken_contract_consumes_nothing():
         ticket.number()
 
 
+def test_requires_and_defaults_can_use_private_names():
+    ticket = edges.Ticket(3)
+    ticket.raise_to()
+    with pytest.raises(ValueError, match=r"requires t.is_below\(n\)"):
+        ticket.raise_to(4)
+    assert ticket.number() == 5
+
+
 def test_threads_that_would_wait_for_each_other(monkeypatch):
     # Slow enough that the calling thread can't do every piece before the other threads start.
     log = logging.getLogger("edges")

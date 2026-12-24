@@ -11,7 +11,7 @@ on:
 permissions:
   contents: read
 env:
-  BLOOD_VERSION: 0.0.21
+  BLOOD_VERSION: 0.0.22
 jobs:
   linux:
     strategy:

@@ -27,10 +27,10 @@ from .build import (
 )
 from .catalog import SCALARS, Catalog
 from .cpu import check_source, current
-from .crossing import Unsupported, indent, raw, raw_path
+from .crossing import Unsupported, indent
 from .manifest import clean
 from .services import HOST_SERVICES, TASKS, default_layers
-from .signature import UNIT, Case, Function, Type, parse_function
+from .signature import UNIT, Case, Function, Type, parse_function, raw, raw_path
 
 PROGRAM = "transfuse_program"
 VERSION = sysconfig.get_config_var("LDVERSION")

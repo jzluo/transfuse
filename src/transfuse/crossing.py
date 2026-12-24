@@ -13,9 +13,10 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 
+from .additions import Additions
 from .catalog import FLOATS, INTS, SCALARS, Catalog
 from .look import Look, LookError
-from .signature import UNIT, Case, Definition, Type
+from .signature import UNIT, Case, Definition, Type, raw, raw_path, raw_type
 
 HOST_ERRORS = {
     "std.sys.IoError": ".Os",
@@ -95,9 +96,8 @@ _WALKED = {
     **{name: "for {e} in {v} {{" for name in ("Vec", "[]", "[;]")},
     "Option": "if {v} is .Some({e}) {{",
     "Set": "for {e} in {v}.items_view() {{",
-    "std.Box": "for {e} in {v}.slot {{",
-    "std.VecDeque": "for i in 0..{v}.len() {{ if {v}.get(i) is .Some({e}) {{",
-    "std.BinaryHeap": "for {e} in {v}.data {{",
+    "std.Box": "for {e} in {v}.view_of() {{",
+    "std.VecDeque": "for tf_i in 0..{v}.len() {{ if {v}.get(tf_i) is .Some({e}) {{",
     "std.BTreeSet": "{v}.for_each({{ {e} => ",
 }
 """The start of a loop over a container's elements."""
@@ -128,12 +128,6 @@ NEEDS = "Py, Grid"
 """Services required by generated bridge functions: runtime APIs and typed array helpers."""
 
 MAX_NESTING = 8
-KEYWORDS = set(
-    "all as assert break buf bundle catch const continue copy default defer dyn else ensures enum "
-    "errdefer extern fail fails false fn for fork from if impl in is layer let linear loop match "
-    "move mut namespace needs priv prop provide pub quote race recur region requires return scope "
-    "self service shareable simd struct test trait true try type view where while".split()
-)
 
 
 _GRIDS = {
@@ -147,23 +141,6 @@ of dimensions."""
 
 class Unsupported(Exception):
     """The reason a function can't be called from Python."""
-
-
-def raw(name: str) -> str:
-    """`name`, escaped if it is a Blood keyword."""
-    return f"r#{name}" if name in KEYWORDS else name
-
-
-def raw_path(name: str) -> str:
-    """`name`, with any Blood keyword segments escaped."""
-    return ".".join(map(raw, name.split(".")))
-
-
-def raw_type(ty: Type) -> str:
-    """`ty` in Blood syntax, with any keyword path segments escaped."""
-    return str(
-        ty.map(lambda part: replace(part, name=raw_path(part.name)) if "." in part.name else part)
-    )
 
 
 USER = "\0"
@@ -255,9 +232,10 @@ class Class:
 
 
 class Crossing:
-    def __init__(self, catalog: Catalog, package: str):
+    def __init__(self, catalog: Catalog, package: str, additions: Additions):
         self.catalog = catalog
         self.package = package
+        self.additions = additions
         self.classes: dict[str, Class] = {}
         self.python = False
         """Whether the function being checked holds the GIL, so that it can use Python objects."""
@@ -323,7 +301,7 @@ class Crossing:
 
     def _defined_kind(self, ty: Type) -> str:
         definition = self.catalog.definition(ty.name)
-        if definition is None or len(definition.generics) != len(ty.args):
+        if definition is None or definition.private or len(definition.generics) != len(ty.args):
             return ""
         look = self.catalog.look(ty.name)
         if look and look.kind == "type":
@@ -411,7 +389,8 @@ class Crossing:
             if kind not in ("record", "enum", "union", "object") or definition is None:
                 raise Unsupported(f"`{path}` isn't a type that can cross to Python")
             if kind == "object":
-                list(self.scan(Type(path), "x"))  # raises if the type can't be scanned
+                if self.keeps(Type(path)):
+                    self._scanner(Type(path))  # raises if the type can't be scanned
             self.classes[path] = self._class(path, kind, definition)
             self._slots += 1 + (len(definition.cases) if kind == "union" else 0)
         return self.classes[path]
@@ -499,38 +478,63 @@ class Crossing:
         definition = self.catalog.definition(ty.name)
         return definition is not None and len(definition.generics) == len(ty.args)
 
-    def scan(self, ty: Type, value: str, around: tuple[Type, ...] = ()) -> Iterator[str]:
-        """Blood statements that report each Python object in `value`. They only name its type if it
-        is recursive, since a private type can't be named here."""
-        ty, e = plain(ty), f"e{len(around)}"
+    def scan(self, ty: Type, value: str) -> list[str]:
+        """Blood statements for the bridge that report each Python object in a struct or enum."""
+        return [
+            "let found: Vec<u64> = []",
+            f"let walked = {user(self._scanner(plain(ty)))}({value}, mut found)",
+            "Py.found(tf, found, walked)",
+        ]
+
+    def _scanner(self, ty: Type, caller: str = "") -> str:
+        """Add a scanner to `ty`'s package and return its name as called from `caller`. The scanner
+        appends each held Python object's id to a list and returns how many elements it walked."""
+        definition = self.catalog.known(ty.name)
+        namespace = definition.namespace
+        home = self.additions.home(ty.name, namespace, ty)
+        if home is None:
+            package = namespace.partition(".")[0]
+            why = ""
+            if package in self.additions.packages:
+                missing = self.additions.missing(package, ty)
+                why = f", because `{package}` doesn't depend on `{'` and `'.join(missing)}`"
+            raise Unsupported(f"Python objects can't be found in the fields of a `{ty}`{why}")
+
+        def short(part: Type) -> Type:
+            # Blood only accepts the full name of a private type in the file that declares it.
+            if part.name.startswith(f"{namespace}."):
+                if self.catalog.known(part.name).namespace == namespace:
+                    return replace(part, name=part.name.removeprefix(f"{namespace}."))
+            return part
+
+        def write(name: str) -> str:
+            access = "priv" if definition.private else "pub"
+            head = f"{access} fn {name}(tf_x: {raw_type(ty.map(short))}, mut tf_found: Vec<u64>)"
+            body = ["let tf_walked: u64 = 0", *self._scan_cases(ty, "tf_x", namespace), "tf_walked"]
+            return "\n".join([f"{head} -> u64 {{", *indent(body), "}"])
+
+        name = self.additions.function(home, ("scan", str(ty)), write)
+        return name if namespace == caller else f"{raw_path(namespace)}.{name}"
+
+    def _scan(
+        self, ty: Type, value: str, namespace: str, around: tuple[Type, ...]
+    ) -> Iterator[str]:
+        """Statements in a scanner that walk `value` (of type `ty`) for Python objects."""
+        ty, e = plain(ty), f"tf_{len(around)}"
         if not self.keeps(ty):
             return
-        if ty in around:
-            if self.catalog.items.get(ty.name, {}).get("visibility", "pub") != "pub":
-                raise Unsupported(
-                    f"a `{ty}` is recursive and contains Python objects, so it has to be `pub`"
-                )
-            name, new = self._helper("scan", ty)
-            if new:
-                self._texts[name] = ""
-                body = "\n".join(indent(self.scan(ty, "x")))
-                head = f"priv fn {name}(tf: u64, x: {raw_type(ty)}) needs {{ {NEEDS} }} {{"
-                self._texts[name] = f"{head}\n{body}\n}}"
-            yield f"{name}(tf, {value})"
-            return
-        inside = (*around, ty)
 
         def walk(opening: str, part: Type) -> Iterator[str]:
             if self.keeps(part):
                 opening = opening.format(e=e, v=value)
                 if ty.name not in ("Option", "[;]", "std.Box"):
-                    yield f"Py.walked(tf, {value}.len())"
+                    yield f"tf_walked += {value}.len()"
                 yield opening
-                yield from indent(self.scan(part, e, inside))
+                yield from indent(self._scan(part, e, namespace, (*around, ty)))
                 yield "})" if opening.endswith("=> ") else "}" * (opening.count(" {") or 1)
 
         if ty.name == KEPT:
-            yield f"Py.found(tf, {value}.id())"
+            yield f"tf_found.push({value}.id())"
         elif ty.name in _WALKED:
             yield from walk(_WALKED[ty.name], ty.args[0])
         elif ty.name in _PAIRS:
@@ -538,22 +542,39 @@ class Crossing:
                 yield from walk(opening, part)
         elif ty.name == "()":
             for i, part in enumerate(ty.args):
-                yield from self.scan(part, f"{value}.{i}", inside)
-        elif not (cases := self.cases(ty))[0].name:
-            for field in cases[0].fields:
-                yield from self.scan(field.type, f"{value}{member(field.name)}", inside)
+                yield from self._scan(part, f"{value}.{i}", namespace, (*around, ty))
+        elif self._is_elsewhere(ty) and ty not in around:
+            yield from self._scan_cases(ty, value, namespace, around)
         else:
-            yield f"match {value} {{"
-            for case in cases:
-                found = [
-                    line
-                    for i, field in enumerate(case.fields)
-                    for line in self.scan(field.type, f"{e}_{i}", inside)
-                ]
-                yield f"    .{raw(case.name)}{_pattern(case, f'{e}_')} => {{"
-                yield from indent(found, 2)
-                yield "    },"
-            yield "}"
+            yield f"tf_walked += {self._scanner(ty, namespace)}({value}, mut tf_found)"
+
+    def _is_elsewhere(self, ty: Type) -> bool:
+        """Whether `ty` has only public fields and can't get a scanner in its package, so the
+        caller can scan its fields inline."""
+        definition = self.catalog.known(ty.name)
+        private = any(f.private for case in definition.cases for f in case.fields)
+        return not private and not self.additions.home(ty.name, definition.namespace, ty)
+
+    def _scan_cases(
+        self, ty: Type, value: str, namespace: str, around: tuple[Type, ...] = ()
+    ) -> Iterator[str]:
+        """Statements that go through the fields of a struct or enum."""
+        e, inside = f"tf_{len(around)}", (*around, ty)
+        if not (cases := self.cases(ty))[0].name:
+            for field in cases[0].fields:
+                yield from self._scan(field.type, f"{value}.{raw(field.name)}", namespace, inside)
+            return
+        yield f"match {value} {{"
+        for case in cases:
+            found = [
+                line
+                for i, field in enumerate(case.fields)
+                for line in self._scan(field.type, f"{e}_{i}", namespace, inside)
+            ]
+            yield f"    .{raw(case.name)}{_pattern(case, f'{e}_')} => {{"
+            yield from indent(found, 2)
+            yield "    },"
+        yield "}"
 
     def _recursive(self, ty: Type) -> bool:
         """Whether a value of this type can contain another one."""
@@ -786,7 +807,7 @@ class Crossing:
         """Like `put`, but stores the constructed value into `self` inside `__init__`."""
         name, new = self._helper("init", ty)
         if new:
-            scan = ["Py.begin_scan(tf)", *self.scan(ty, "x")] if self.keeps(ty) else []
+            scan = self.scan(ty, "x") if self.keeps(ty) else []
             index, room = self.register(ty.name).index, self.room(str(ty))
             body = indent([*scan, f"put_self(tf, {index}, {room}, move x)"])
             head = f"priv fn {name}(tf: u64, move x: {raw_type(ty)}) -> Ref needs {{ {NEEDS} }} {{"
@@ -831,7 +852,6 @@ class Crossing:
                 yield "(move out).done()"
             case "object":
                 if self.keeps(ty):
-                    yield "Py.begin_scan(tf)"
                     yield from self.scan(ty, "x")
                 index, room = self.register(ty.name).index, self.room(str(ty))
                 yield f"put_object(tf, {index}, {room}, move x)"

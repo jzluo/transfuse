@@ -17,12 +17,12 @@ from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
 
+from .additions import Additions
 from .catalog import INTS, SCALARS, Catalog
 from .crossing import (
     ARRAYS,
     ELEMENTS,
     HOST_ERRORS,
-    KEYWORDS,
     NEEDS,
     USER,
     VIEWS,
@@ -37,9 +37,6 @@ from .crossing import (
     member,
     plain,
     python_name,
-    raw,
-    raw_path,
-    raw_type,
     user,
 )
 from .look import Look, LookError
@@ -55,7 +52,20 @@ from .services import (
     default_layers,
     service_of,
 )
-from .signature import UNIT, Case, Field, Function, Param, Type, parse_constant, parse_function
+from .signature import (
+    KEYWORDS,
+    UNIT,
+    Case,
+    Field,
+    Function,
+    Param,
+    Type,
+    parse_constant,
+    parse_function,
+    raw,
+    raw_path,
+    raw_type,
+)
 
 GENERIC_OVER = {
     "nd.Real": ("f64", "f32"),
@@ -68,6 +78,21 @@ OPERATORS = {f"__{prefix}{name}__" for prefix in ("", "r", "i") for name in _ARI
     f"__{name}__" for name in ("eq", "ne", "lt", "le", "gt", "ge")
 }
 MAX_PARAMETERS = 64
+_OWNERS = {
+    "[]": ("Vec", ".to_vec()", ".view_of()"),
+    **{f"nd.View{n}": (f"nd.Array{n}", ".to_array()", ".view()") for n in (1, 2, "N")},
+}
+"""For each type that borrows its elements, the type that owns them, and the calls that turn one
+into the other and back."""
+
+
+@dataclass(frozen=True)
+class Rule:
+    """A Blood function that checks a `requires` clause."""
+
+    path: str
+    params: tuple[int, ...]
+    """Indices of the checked function's parameters that this rule takes."""
 
 
 @dataclass(frozen=True)
@@ -94,6 +119,13 @@ class Binding:
     order: tuple[int, ...] = ()
     """The index in Blood of each parameter that `look` names. Keyword-only parameters can have a
     different order there."""
+    rule: Rule | None = None
+    """What to check before the call."""
+
+    @property
+    def source(self) -> str:
+        """The path of the function, or of the trait that declares it."""
+        return self.trait or f"{self.namespace}.{self.function.name}"
 
     @property
     def name(self) -> str:
@@ -196,17 +228,18 @@ class Bridge:
         excluded: Mapping[str, str] = MappingProxyType({}),
         simple: Collection[str] = (),
         numpy: bool = False,
+        packages: Mapping[str, Collection[str]] = MappingProxyType({}),
     ):
         self.package = package
         self.module = module
         self.docs = docs
         """The doc comment of each namespace."""
         self.catalog = catalog
-        self.crossing = Crossing(catalog, package)
+        self.additions = Additions(catalog, packages)
+        self.crossing = Crossing(catalog, package, self.additions)
         self.services = Services(catalog, self.crossing)
         self.simple = simple
-        """Functions that are bridged without checking `requires` first and without broadcasting,
-        because the compiler rejected the code for that."""
+        """Functions bridged without broadcasting because Blood rejected the broadcast code."""
         self.numpy = numpy
         """Whether type stubs can mention NumPy."""
         self.skipped: dict[str, str] = dict(excluded)
@@ -401,7 +434,8 @@ class Bridge:
         function = binding.function
         if not function.generics:
             self._check(binding)
-            self.bindings.append(replace(binding, index=self._next_index()))
+            rule = self._rule(binding)
+            self.bindings.append(replace(binding, index=self._next_index(), rule=rule))
             return
         (name, bounds), *others = function.generics
         elements = next((GENERIC_OVER[b] for b in GENERIC_OVER if b in bounds), None)
@@ -419,7 +453,8 @@ class Bridge:
             versions.append(replace(binding, function=version))
             self._check(versions[-1])
         self._pick(binding)
-        versions = tuple(replace(v, index=self._next_index() + i) for i, v in enumerate(versions))
+        rule, first = self._rule(binding), self._next_index()
+        versions = tuple(replace(v, index=first + i, rule=rule) for i, v in enumerate(versions))
         self.bindings += versions
         self.bindings.append(replace(binding, index=self._next_index(), versions=versions))
 
@@ -608,38 +643,59 @@ class Bridge:
 
     # Writing Blood code.
 
-    def qualify(self, text: str, namespace: str, values: dict[str, str] | None = None) -> str:
-        """The user's expression with full names, replacing any names in `values`. Everything
-        except the replacements is wrapped in `USER` markers."""
+    def default(self, path: str, namespace: str, name: str, ty: Type, text: str) -> str:
+        """Blood expression for the default value of parameter or field `name` on the item at
+        `path`. Non-literal defaults run in a helper added to `path`'s package, returning the
+        owning type in `_OWNERS` when `ty` borrows. Returns an empty string if a helper is needed
+        but can't be added."""
+        if literal(text):
+            return user(text)
+        home = self.additions.home(path, namespace, ty)
+        if home is None:
+            return ""
+        returns, body = ty, [text]
+        if ty.name in _OWNERS:
+            owner, own, _ = _OWNERS[ty.name]
+            returns = replace(ty, name=owner)
+            body = [f"let tf_it: {raw_type(ty)} = {text}", f"tf_it{own}"]
 
-        def full(match: re.Match) -> str:
-            name = match[0]
-            first, dot, others = name.partition(".")
-            if re.match(r"\s*:", text[match.end() :]):
-                return name  # a field name in a struct literal
-            if values and first.removeprefix("r#") in values:
-                return f"{USER}{values[first.removeprefix('r#')]}{USER}{dot}{others}"
-            if (
-                name[0] == '"'
-                or name in ("true", "false")
-                or match.start()
-                and text[match.start() - 1] == "."
-            ):
-                return name
-            bare = name.replace("r#", "")
-            found = self.catalog.find(name, namespace)
-            if not others:
-                return name if found == bare else raw_path(found)
-            if found == bare:
-                head, _, tail = bare.rpartition(".")
-                owner = self.catalog.find(head, namespace)
-                if owner != head:
-                    return raw_path(f"{owner}.{tail}")
-            return raw_path(found) if found != bare or first in KEYWORDS else name
+        def write(function: str) -> str:
+            return "\n".join([f"pub fn {function}() -> {raw_type(returns)} {{", *indent(body), "}"])
 
-        return user(
-            re.sub(r'"(?:\\.|[^"\\])*"|(?<![\w.#])(?:r#)?[A-Za-z_]\w*(?:\.(?:r#)?\w+)*', full, text)
+        function = self.additions.function(home, ("default", path, name, str(ty)), write)
+        return user(f"{raw_path(namespace)}.{function}()")
+
+    def _default(self, binding: Binding, param: Param) -> str:
+        if not param.default:
+            return ""
+        namespace = binding.trait.rpartition(".")[0] or binding.namespace
+        ty = plain(param.type)
+        return self.default(binding.source, namespace, param.name, ty, param.default)
+
+    def _rule(self, binding: Binding) -> Rule | None:
+        """Add a helper function for `binding`'s `requires` clause, if it has one."""
+        function = binding.function
+        if not function.requires:
+            return None
+        home = self.additions.home(binding.source, binding.namespace)
+        assert home  # only the package's own functions become bindings
+        words = set(re.findall(r"\w+", function.requires))
+        # Generic rules take every non-service parameter so Blood can infer the type arguments.
+        used = tuple(
+            k
+            for k, p in enumerate(function.params)
+            if p.name in words or function.generics and p.type.name != SERVICE
         )
+        generics = ", ".join(f"{name}: {' + '.join(some)}" for name, some in function.generics)
+        params = (function.params[k] for k in used)
+        params = ", ".join(f"{raw(p.name)}: {raw_type(plain(p.type))}" for p in params)
+
+        def write(name: str) -> str:
+            head = f"pub fn {name}{f'<{generics}>' if generics else ''}({params}) -> bool {{"
+            return "\n".join([head, *indent([function.requires]), "}"])
+
+        name = self.additions.function(home, ("rule", binding.source), write)
+        return Rule(user(f"{raw_path(binding.namespace)}.{name}"), used)
 
     def lane(self, binding: Binding, k: int, arrays: int) -> Lane:
         """Build the `Lane` for parameter `k`, given how many `Wanted` array slots precede it."""
@@ -649,7 +705,7 @@ class Bridge:
         name, given = f"a{i}", f"given[{i}]"
         kind = self._param_kind(params, k)
         moving = "move " if param.mode == "move" else ""
-        default = self.qualify(param.default, binding.namespace) if param.default else ""
+        default = self._default(binding, param)
         lane = Lane(f"{moving}v{i}")
 
         def choose(value: str, of: Type = ty) -> None:
@@ -657,7 +713,16 @@ class Bridge:
             if default:
                 lane.passed.append(f"{given} != 0")
                 lane.params.append(f"{name}_given: bool")
-                value = f"if {name}_given {{ {value} }} else {{ {default} }}"
+                if of.name in _OWNERS and not literal(param.default):
+                    owner, _, borrow = _OWNERS[of.name]
+                    lane.before.append(  # an empty list if the default isn't needed
+                        f"let d{i}: Vec<{raw_type(replace(of, name=owner))}> = "
+                        f"if {name}_given {{ [] }} else {{ [{default}] }}"
+                    )
+                    other = f"d{i}[0]{borrow}"
+                else:
+                    other = default
+                value = f"if {name}_given {{ {value} }} else {{ {other} }}"
             lane.before.append(f"let v{i}: {raw_type(of)} = {value}")
 
         match kind:
@@ -940,27 +1005,21 @@ class Bridge:
     ) -> list[str]:
         """Checks the function's `requires` before the call. The function checks it too, but it
         traps, which loses the objects and leaks the memory of the call."""
-        function = binding.function
-        if not function.requires or self.key(binding) in self.simple:
+        if binding.rule is None:
             return []
-        values = {
-            p.name: re.sub(r"^move taken\(mut (o\d+)\)$", r"held(\1)", a)
+        given = [
+            re.sub(r"^move taken\(mut (o\d+)\)$", r"held(\1)", arguments[k])
             .removeprefix("mut ")
             .removeprefix("move ")
-            for p, a in zip(function.params, arguments, strict=False)
-        }
-        rule = self.qualify(function.requires, binding.namespace, values)
+            for k in binding.rule.params
+        ]
         undo = [lane.undo.format(a) for lane, a in zip(lanes, arguments, strict=False) if lane.undo]
         broken = ["Crew.broken_contract(tf)", *undo, f"return{result}"]
-        return [f"if !({rule}) {{", *indent(broken), "}"]
+        return [f"if !{binding.rule.path}({', '.join(given)}) {{", *indent(broken), "}"]
 
     def can_be_simple(self, key: str) -> bool:
         """Whether adding this key to `simple` would change its binding."""
-        return key not in self.simple and any(
-            self.spreads(b) or b.function.requires
-            for b in self.bindings
-            if self.key(b) == key and not b.versions
-        )
+        return any(self.spreads(b) for b in self.bindings if self.key(b) == key and not b.versions)
 
     def spreads(self, binding: Binding) -> bool:
         """Whether the function broadcasts over arrays. It then runs on all cores, so the only
@@ -1004,7 +1063,7 @@ class Bridge:
             fill = f"gather(a{i}, a{i}_at, a{i}_steps, index, n, mut x{i})"
             if param.default:
                 params.append(f"a{i}_given: bool")
-                default = self.qualify(param.default, binding.namespace)
+                default = self._default(binding, param)
                 zero = f"if a{i}_given {{ {zero} }} else {{ {default} }}"
                 fill = f"if a{i}_given {{ {fill} }}"
             takes += params

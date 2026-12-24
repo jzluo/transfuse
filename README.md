@@ -9,7 +9,7 @@ Blood is pre-alpha without backward compatibility before 1.0.
 
 Requires Python 3.11+, [Blood](https://github.com/anomalyco/blood#get-started), and Clang. Part of
 transfuse is Blood code compiled into every extension, so builds default to a
-[tested version](docs/packaging.md#blood-version) (0.0.21), which Blood downloads on the first build
+[tested version](docs/packaging.md#blood-version) (0.0.22), which Blood downloads on the first build
 if another version is installed. You can override that per project or with `BLOOD_TOOLCHAIN`.
 
 Supported platforms are macOS 15+ on Apple silicon, and Linux on x86-64 and arm64. On Linux systems
@@ -115,9 +115,10 @@ See [Python from Blood](docs/python.md) for callbacks and keeping Python objects
 ## How it works
 
 transfuse queries the Blood compiler for a package's public signatures, then generates a Blood
-bridge package of wrapper functions that convert arguments and results for Python. Blood compiles
-both packages into a static library, and Clang links it with a small C runtime into a single
-extension module.
+bridge package of wrapper functions that convert arguments and results for Python. Code that needs
+private fields or names, such as `requires` checks, is added to a cached copy of your package.
+Blood compiles both packages into a static library, and Clang links it with a small C runtime into a
+single extension module.
 
 Builds are cached in `~/Library/Caches/transfuse` on macOS and `~/.cache/transfuse` on Linux. Run
 `transfuse clean` to delete them, or set `TRANSFUSE_CACHE` to change the cache directory.

@@ -61,6 +61,10 @@ def dependencies(manifest: str) -> list[str]:
     return blocks(list_field(manifest, "deps"), "Dep")
 
 
+def dependency_names(manifest: str) -> set[str]:
+    return set(re.findall(r'\bname:\s*"([^"]+)"', " ".join(dependencies(manifest))))
+
+
 def native_paths(manifest: str) -> list[str]:
     """The C files, header folders and library folders that a package lists, for all platforms."""
     return [

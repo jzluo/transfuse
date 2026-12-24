@@ -56,6 +56,9 @@ pub struct Ticket { priv number: u64 }
 pub fn Ticket.new(number: u64) -> Ticket { Ticket { number } }
 pub fn Ticket.number(t: Ticket) -> u64 { t.number }
 pub fn Ticket.add(mut t: Ticket, move xs: Vec<u64>) requires xs.len() > 0 { for x in xs { t.number += x } }
+priv const FIRST: u64 = 5
+priv fn Ticket.is_below(t: Ticket, n: u64) -> bool { t.number < n }
+pub fn Ticket.raise_to(mut t: Ticket, n: u64 = FIRST) requires t.is_below(n) { t.number = n }
 pub fn redeem(move t: Ticket, below: u64) -> u64 requires t.number < below { t.number }
 
 /// Logs from several threads while Python waits.

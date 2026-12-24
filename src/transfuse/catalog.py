@@ -22,7 +22,7 @@ from .signature import (
 INTS = ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
 FLOATS = ("f16", "f32", "f64")
 SCALARS = {*INTS, *FLOATS, "bool"}
-_TYPES = ("struct", "enum", "refined")
+TYPES = ("struct", "enum", "refined")
 _LAYER = re.compile(
     r"^[ \t]*pub[ \t]+(?:shareable[ \t]+)?layer\b[^{=\n]*?(?:\bneeds\s*\{([^}]*)\}|\{|$)",
     re.MULTILINE,
@@ -68,7 +68,7 @@ class Catalog:
             texts = self._show(possible) if possible else {}
             for path in wanted:
                 text, item = texts.get(path, ""), self.items.get(path)
-                is_type = item is None or item["kind"] in _TYPES
+                is_type = item is None or item["kind"] in TYPES
                 self._known[path] = _parse(text) if is_type else None
                 if item and item["kind"] == "trait" and item["visibility"] == "pub":
                     self.traits[path] = parse_trait(text) if "<" not in item["sig"] else []
@@ -89,7 +89,7 @@ class Catalog:
 
     def load_all(self) -> None:
         """Read every type, trait and service here, and everything here with a doc comment."""
-        kinds = (*_TYPES, "trait", "service")
+        kinds = (*TYPES, "trait", "service")
         self.load(p for p, item in self.items.items() if item["kind"] in kinds or item.get("doc"))
 
     def implementations(self, package: str) -> Iterator[tuple[str, str]]:

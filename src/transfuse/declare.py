@@ -307,8 +307,9 @@ def _defaults(bridge: Bridge, cls: Class, case: Case) -> list[tuple[Field, str]]
         elif bridge.crossing.moves(f.type):
             default = ""
         else:
-            value = bridge.value(f.type, bridge.qualify(f.default, cls.definition.namespace))
-            default = f" = _late({value})"
+            namespace = cls.definition.namespace
+            made = bridge.default(cls.path, namespace, f.name, f.type, f.default)
+            default = f" = _late({bridge.value(f.type, made)})" if made else ""
         seen |= bool(f.default)
         out.append((f, default))
     return out

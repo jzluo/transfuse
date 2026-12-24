@@ -1285,6 +1285,8 @@ class Bridge:
         drops = ["\n".join(['@export("tf_values")', head, *indent(body), "}"])]
         served = self.services.source(self.error_cases)
         helpers = self.crossing.helpers()
+        # Building the tables can add to `crossing.rooms`, so do it before the `drop_` loop.
+        tables = self._tables(prelude, epilogue)
         drops += [
             f'@export("tf_drop_{i}")\n'
             f"pub fn drop_{i}(page: u64, at: u64) {{ drop_place<{raw_path(ty)}>(page, at) }}"
@@ -1301,7 +1303,7 @@ class Bridge:
         # The complex element types are in the `nd` package, which might not be a dependency.
         elements = [e for e in ELEMENTS if not e.startswith("nd.") or f"_{ELEMENTS[e]}(" in text]
         parts = [f"namespace {namespace}", _grid_service(elements)]
-        parts += [*self._tables(prelude, epilogue), *self._services(wrappers), *code]
+        parts += [*tables, *self._services(wrappers), *code]
         source = "\n\n".join("\n".join(line.rstrip() for line in p.split("\n")) for p in parts)
         return _renamed(source, self.catalog.items) + "\n"
 

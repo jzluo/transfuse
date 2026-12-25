@@ -918,7 +918,8 @@ class Bridge:
         after = [line for lane in lanes for line in lane.after]
         if binding.kind == "getter" and binding.expression:
             # The type is a `view` because the field is borrowed, but the field itself isn't a view.
-            result = self._result(binding, plain(function.returns), call)
+            field = plain(function.returns)
+            result = self.crossing.put(field, call, lender=self._lender(binding))
             body = ["Py.lock(tf)"]
         else:
             result = self._result(binding, function.returns, "r")

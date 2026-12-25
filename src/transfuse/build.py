@@ -816,7 +816,10 @@ def _refused(report: str, generated: list[tuple[str, int, str]], bridge: Bridge)
     everything = [block for _, blocks in parts for _, block in blocks]
     out: dict[str, str] = {}
     for file, blocks in parts:
-        pattern = rf"rejected ([^\n]*?) \([^\n]*?(?:at|in) {re.escape(file)}:(\d+)"
+        pattern = (
+            r"(?:rejected|unsupported(?: link:)?) ([^\n]*?) "
+            rf"\([^\n]*?(?:at|in) {re.escape(file)}:(\d+)"
+        )
         for reason, number in re.findall(pattern, report):
             before = [block for line, block in blocks if line <= int(number)]
             for binding in bridge.using(before[-1], everything) if before else ():

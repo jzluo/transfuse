@@ -88,7 +88,7 @@ LARGE = 1 << 15
 """The size in bytes from which a returned array keeps its memory. Smaller ones are copied, which is
 faster than tracking the memory."""
 
-_STUCK = ("std.BTreeMap", "std.BTreeSet", "std.VecDeque", "std.Box")
+_STUCK = ("std.BTreeMap", "std.BTreeSet", "std.Box")
 """Containers whose elements are copied to Python, not moved."""
 
 KEPT = "python.Kept"
@@ -717,23 +717,13 @@ class Crossing:
 
     # Writing values to Python.
 
-    def put(
-        self, ty: Type, value: str, owned: bool = False, depth: int = 0, lender: int = -1
-    ) -> str:
+    def put(self, ty: Type, value: str, owned: bool = False, lender: int = -1) -> str:
         """Blood expression producing a `Ref` for `value`, which may be moved if `owned` is true.
         `lender` is the argument index whose memory a returned array may borrow, or negative to
         copy."""
         copied = "to_owned" if ty.name == "view" else "clone"
         ty = plain(ty)
-        moving = owned and ty.name not in _STUCK and (self.moves(ty) or self._gives(ty))
-        take, make = ("move ", "take") if moving else ("", "put")
-        e = f"e{depth}"
-
-        def each(part: Type, owned: bool = owned, moving: bool = moving) -> str:
-            """A closure that converts one element."""
-            inside = self.put(part, e, owned, depth + 1)
-            return f"{{ {'move ' if moving else ''}{e} => {inside} }}"
-
+        moving = owned and self._can_move(ty)
         match self.kind(ty):
             case "scalar":
                 return _put_scalar(ty.name, value)
@@ -760,30 +750,20 @@ class Crossing:
                 return f"Ref {{ at: Py.held({value}.id()) }}"
             case "kept":
                 return f"Ref {{ at: Py.kept_object({value}.id()) }}"
-            case "option":
-                return f"{make}_option({take}{value}, {each(ty.args[0])})"
             case "fixed" if ty.args[0].name == "u8":
                 return f"put_bytes({value})"
-            case "list" if ty.name == "std.VecDeque":
-                given = f"move {value}" if owned else f"{value}.clone()"
-                return f"take_deque({given}, {each(ty.args[0], True, True)})"
-            case "list":
-                return f"{make}_list({take}{value}, {each(ty.args[0])})"
-            case "fixed":
-                return f"put_list({value}[..], {each(ty.args[0])})"
-            case "map":
-                kinds = {"Map": "map", "std.OrderedMap": "ordered", "std.BTreeMap": "btree"}
-                make = f"{make}_{kinds[ty.name]}"
-                return f"{make}({take}{value}, {each(ty.args[0])}, {each(ty.args[1])})"
-            case "set":
-                make = "put_set" if ty.name == "Set" else "put_btree_set"
-                return f"{make}({value}, {each(ty.args[0])})"
             case "object" if not moving:
                 return f"{self._putter(ty, True)}(tf, {value}.{copied}())"
             case "view" | "array" if not moving:
                 return f"{self._putter(ty, moving)}(tf, {lender}, {value})"
             case _:
-                return f"{self._putter(ty, moving)}(tf, {take}{value})"
+                return f"{self._putter(ty, moving)}(tf, {'move ' if moving else ''}{value})"
+
+    def _can_move(self, ty: Type) -> bool:
+        """Whether `put` should move a `ty` value instead of borrowing it."""
+        if ty.name == "std.VecDeque":
+            return True
+        return ty.name not in ("[]", *_STUCK) and (self.moves(ty) or self._gives(ty))
 
     def _helper(self, prefix: str, ty: Type) -> tuple[str, bool]:
         """The name of a generated function, and whether it still has to be generated."""
@@ -828,9 +808,28 @@ class Crossing:
 
     def _put_parts(self, ty: Type, moving: bool) -> Iterator[str]:
         """Body statements for a helper that converts `x` into a Python `Ref`."""
-        take = "move " if moving else ""
+        take, make = ("move ", "take") if moving else ("", "put")
         kind = self.kind(ty)
+
+        def each(i: int = 0, take: str = take) -> str:
+            """Closure that converts one element of a container. Each container uses a separate
+            helper because Blood rejects some nested closures."""
+            return f"{{ {take}e => {self.put(ty.args[i], 'e', bool(take))} }}"
+
         match kind:
+            case "option":
+                yield f"{make}_option({take}x, {each()})"
+            case "list" if ty.name == "std.VecDeque":
+                yield f"take_deque({'move x' if moving else 'x.clone()'}, {each(take='move ')})"
+            case "list":
+                yield f"{make}_list({take}x, {each()})"
+            case "fixed":
+                yield f"put_list(x[..], {each()})"
+            case "map":
+                kinds = {"Map": "map", "std.OrderedMap": "ordered", "std.BTreeMap": "btree"}
+                yield f"{make}_{kinds[ty.name]}({take}x, {each(0)}, {each(1)})"
+            case "set":
+                yield f"{'put_set' if ty.name == 'Set' else 'put_btree_set'}(x, {each()})"
             case "view" | "array":
                 yield from self._put_grid(ty, moving)
             case "refined":

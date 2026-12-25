@@ -99,6 +99,40 @@ impl Sized2 for Place {
     fn grown(p: Place, by: u64) -> Place { Place { x: p.x + by.to_i64(), y: p.y + by.to_i64() } }
 }
 
+/// The lowest and the highest value.
+/// @python class Range(NamedTuple)
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Span { pub low: f64, pub high: f64 = 1.0 }
+pub const Span.UNIT: Span = Span { low: 0.0 }
+pub fn span(xs: [f64]) -> Span {
+    let s = Span { low: xs[0], high: xs[0] }
+    for x in xs { s = Span { low: std.num.min(s.low, x), high: std.num.max(s.high, x) } }
+    s
+}
+pub fn numbered(spans: Vec<Span>) -> Map<Span, u64> {
+    let out: Map<Span, u64> = Map.new()
+    for i in 0..spans.len() { out.insert(spans[i], i) }
+    out
+}
+/// @python @property def width(self)
+pub fn Span.width(s: Span) -> f64 { s.high - s.low }
+/// @python @classmethod def upto(cls, high)
+pub fn Span.to(high: f64) -> Span { Span { low: 0.0, high } }
+pub fn widen(mut s: Span) { s.high += 1.0 }
+
+/// @python class Part(NamedTuple)
+pub struct Section { pub class: str, pub within: Span = Span { low: -1.0 }, pub parts: Vec<Section> = [] }
+pub fn count(s: Section) -> u64 {
+    let n: u64 = 1
+    for part in s.parts { n += count(part) }
+    n
+}
+pub fn sections(depth: u64) -> Section {
+    let s = Section { class: "leaf" }
+    for i in 0..depth { s = Section { class: "s$i", parts: [move s] } }
+    s
+}
+
 /// @python class Level(IntEnum)
 pub enum Level { Low, High }
 pub fn other(l: Level) -> Level { match l { .Low => .High, .High => .Low } }
@@ -132,6 +166,11 @@ pub fn sum(d: Data) -> f64 {
         .Raw(b) => b.len().to_f64(),
         .At(p) => (p.x + p.y).to_f64(),
     }
+}
+/// @python type Where = list[float] | Range | int | Level
+pub enum Anywhere { Listed(Vec<f64>), Between(Span), Number(i64), Leveled(Level) }
+pub fn kind_of(a: Anywhere) -> str {
+    match a { .Listed(_) => "list", .Between(_) => "range", .Number(_) => "number", .Leveled(_) => "level" }
 }
 /// @python type Metres = float
 pub struct Metres { pub value: f64 }

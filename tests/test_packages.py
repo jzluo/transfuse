@@ -24,6 +24,9 @@ PLACE = """\
 pub struct Place { pub x: f64, pub tags: Vec<str> = [] }
 pub enum Side { Left, Right }
 pub struct Lost { pub at: f64 }
+/// @python class Found(NamedTuple)
+pub struct Found { pub at: f64, pub near: Vec<Place> = [] }
+pub fn Found.nearest(f: Found) -> Place { f.near[0].clone() }
 pub fn Place.moved(p: Place, by: f64) -> Place { Place { x: p.x + by, tags: p.tags.clone() } }
 pub fn find(x: f64) -> Place fails { Lost } {
     if x < 0.0 { fail Lost { at: x } }
@@ -37,6 +40,8 @@ def test_packages_that_depend_on_a_neighbour(folder):
     path = ', deps: [Dep { name: "place", source: .Path { path: "../work/lib/place" } }]'
     walk = (
         "pub fn step(p: place.Place) -> place.Place fails { place.Lost } { place.find(p.x + 1.0)? }"
+        "\npub fn look(p: place.Place) -> place.Found "
+        "{ place.Found { at: p.x, near: [p.clone()] } }"
     )
     _package(folder / "walk", "walk", walk, path)
     turn = (
@@ -49,12 +54,14 @@ def test_packages_that_depend_on_a_neighbour(folder):
         import turn
         import walk
 
-        early = walk.Spot(1)
+        early, (at, near) = walk.Spot(1), walk.look(walk.Spot(1))
         import place
 
         # Both extensions use the same class, with the methods from the package that defines it.
         assert walk.Spot is place.Spot and early.moved(2) == place.Spot(3)
         assert walk.step(place.find(1)) == place.Spot(2)
+        assert place.Found(at, near).nearest() == walk.look(early).nearest() == early
+        assert walk.Found(1) == place.Found(1) == (1, [])
         with pytest.raises(place.Lost):
             walk.step(place.Spot(-9))
         assert turn.turn(place.Side.Left) is place.Side.Right

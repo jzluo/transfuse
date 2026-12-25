@@ -231,8 +231,8 @@ class Class:
 
     path: str
     kind: str
-    """`record` (a dataclass), `enum`, `union` (an enum whose variants hold values), or `object`
-    (a value that stays in Blood)."""
+    """`record` (a dataclass or a `NamedTuple`), `enum`, `union` (an enum whose variants hold
+    values), `object` (a value that stays in Blood) or `error` (an exception class)."""
     definition: Definition
     index: int
     """Its index in the class table. Union variants follow immediately after."""
@@ -246,6 +246,11 @@ class Class:
             return self.look.name
         parts = self.path.removeprefix(f"{self.definition.namespace}.").split(".")
         return "".join(part for part in parts if part[0].isupper()) or parts[-1]
+
+    @property
+    def is_tuple(self) -> bool:
+        """Whether this class is a `NamedTuple`."""
+        return self.look is not None and "NamedTuple" in self.look.bases
 
 
 class Crossing:
@@ -336,7 +341,8 @@ class Crossing:
         return "record" if self._is_record(ty, definition) else "object"
 
     def _is_record(self, ty: Type, definition: Definition) -> bool:
-        """Whether a struct crosses as a dataclass: its fields are all public and can all cross."""
+        """Whether a struct is copied to Python: non-linear, with only public fields that can
+        cross."""
         if definition.linear or any(f.private for f in definition.cases[0].fields):
             return False
         python, self.python = self.python, True
@@ -476,8 +482,13 @@ class Crossing:
             raise Unsupported(f"`{path}` is marked `@python skip`")
         if look and look.kind != "class":
             raise LookError(f"{path}: `@python {look.source}` can't describe this type")
-        if look and look.frozen and kind != "record":
-            raise LookError(f"{path}: only a struct whose fields are all public can be frozen")
+        named = look is not None and "NamedTuple" in look.bases
+        if look and (look.frozen or named) and kind != "record":
+            only = "only a struct with public fields that can all cross can be"
+            why = "an error can't be" if kind == "error" else only
+            raise LookError(f"{path}: {why} {'a `NamedTuple`' if named else 'frozen'}")
+        if look and named and (look.frozen or len(look.bases) > 1):
+            raise LookError(f"{path}: a `NamedTuple` can't be a dataclass or have other bases")
         own = definition.namespace.split(".")[0] == self.package
         namespace = definition.namespace if own else self.package
         return Class(path, kind, definition, self._slots, namespace, self.catalog.doc(path), look)
@@ -938,15 +949,20 @@ class Crossing:
                 yield "}"
                 yield f"put_member({self.register(ty).index}, i)"
             case "record":
-                case = self.cases(ty)[0]
-                yield f"let out = Record.new(tf, {self.register(ty).index})"
+                case, cls = self.cases(ty)[0], self.register(ty)
+                if cls.is_tuple:
+                    yield f"let kind = Py.maker(tf, {cls.index})"
+                    yield f"let out = Items.tuple({len(case.fields)})"
+                else:
+                    yield f"let out = Record.new(tf, {cls.index})"
                 if moving:
                     names = ", ".join(f"{raw(f.name)}: v{i}" for i, f in enumerate(case.fields))
                     yield f"let {raw_path(ty.name)} {{ {names} }} = move x"
                 for i, field in enumerate(case.fields):
                     value = f"v{i}" if moving else f"x{member(field.name)}"
                     yield f"out.add({self.put(field.type, value, moving)})"
-                yield "(move out).done()"
+                done = "(move out).done()"
+                yield f"named_tuple(kind, {done})" if cls.is_tuple else done
             case "either" if not self.cases(ty)[0].name:
                 (field,) = self.cases(ty)[0].fields
                 yield f"let {raw_path(ty.name)} {{ {raw(field.name)}: v0 }} = {take}x"

@@ -376,6 +376,8 @@ fn has(o: u64, name: std.ffi.CStr) -> bool needs { Py } {
 
 /// Returns the index of the first matching `Form` (trying exact matches before loose ones).
 fn which(tf: u64, o: u64, forms: [Form]) -> u64 needs { Py } fails { Stop } {
+    // Check package classes first: a `NamedTuple` is also a tuple and an `IntEnum` is also an int.
+    for i in 0..forms.len { if forms[i] is .Class(_) && forms[i].fits(o, false) { return i } }
     for loose in [false, true] {
         for i in 0..forms.len { if forms[i].fits(o, loose) { return i } }
     }

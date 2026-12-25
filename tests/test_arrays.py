@@ -274,6 +274,15 @@ def test_arrays_inside_other_values():
     assert arrays.sizes([np.ones((2, 3))]) == [(2, 3)]
 
 
+def test_arrays_inside_a_named_tuple():
+    for size in (3, 100_000):
+        samples, count = batch = arrays.batch(np.arange(size, dtype=np.float32))
+        assert (samples.dtype, count, batch.count) == (np.float32, size, size)
+        assert samples[-1] == size - 1 and batch.samples is samples
+    assert not samples.flags.owndata  # backed by Blood's buffer, not copied
+    assert arrays.last(arrays.batch([1.0, 2.0])) == 2.0 == arrays.last(arrays.Batch([2, 3], 1))
+
+
 def test_arrays_that_stay_in_blood():
     points = np.array([[0.0, 1.0], [1.0, 3.0], [4.0, 0.0]])
     curve = arrays.Curve(points)

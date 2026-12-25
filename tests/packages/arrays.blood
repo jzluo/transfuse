@@ -179,6 +179,12 @@ pub fn unsaid_call<T: Titled<N> + nd.Scalar + std.Copy, N>(f: T -> T, title: N) 
 /// Only the callback uses `T`, so it defaults to `f64`.
 pub fn called<T: nd.Scalar + std.Copy>(f: T -> T) -> nd.Array1<T> { nd.Array1.from_vec([f(nd.Scalar.from_f64(1.0))]) }
 
+/// Samples, and how many there are.
+/// @python class Batch(NamedTuple)
+pub struct Batch<T> { pub samples: nd.Array1<T>, pub count: u64 }
+pub fn batch<T: nd.Scalar + std.Copy>(a: nd.View1<T>) -> Batch<T> { Batch { samples: a.to_array(), count: a.len() } }
+pub fn last(b: Batch<f64>) -> f64 { b.samples.at(b.count - 1) }
+
 // Arrays inside other values.
 
 pub struct Split { pub low: nd.Array1<f64>, pub high: nd.Array1<f64>, pub at: f64 }

@@ -382,6 +382,14 @@ fn Record.done(move r: Record) -> Ref needs { Py } {
     finished(at, ok)
 }
 
+/// Creates an instance of `NamedTuple` class `kind` from a tuple of its fields, bypassing
+/// `__new__` (like `_make`).
+fn named_tuple(kind: u64, move fields: Ref) -> Ref needs { Py } {
+    let make = Py.slot(SLOT_NEW_TUPLE)
+    if make == 0 && fields.ok() { make = settled(SLOT_NEW_TUPLE, Ref { at: Py.get_named(Py.type_of(fields.at), c"__new__") }) }
+    call2(make, Ref.to(kind), move fields)
+}
+
 /// Calls `f` with tuple `args`, returning 0 without calling if `f` or `args` is null.
 fn call(f: u64, move args: Ref) -> Ref needs { Py } {
     let at = if f != 0 && args.ok() { Py.call(f, args.at) } else { 0 }
@@ -431,6 +439,7 @@ const SLOT_TIMEDELTA64: u32 = 4
 const SLOT_LOGGER: u32 = 5
 const SLOT_HOME: u32 = 6 // extension module name
 const SLOT_PLACES: u32 = 7 // module's `__blood_source__` mapping
+const SLOT_NEW_TUPLE: u32 = 8 // `tuple.__new__`
 const SLOT_TEXTS: u32 = 64
 
 /// Stores `made` in `slot` once, returning the winning object if another thread raced ahead.

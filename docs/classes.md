@@ -153,13 +153,14 @@ s[3]  # raises IndexError
 |---|---|---|
 | `def name(a, /, b, *, c)` | a function | renames the function and its parameters, and marks positional-only and keyword-only parameters |
 | `def name(*args, **kwargs)` | a function | collects extra positional arguments into a `Vec` and extra keyword arguments into a `Map` |
-| `async def name(...)` | a function | runs on a thread, and is awaited |
-| `@property`, `@name.setter` before a `def` | a method | what they mean in Python |
-| `@classmethod`, `@staticmethod` before a `def` | a static method | what they mean in Python |
+| `async def name(...)` | a function | makes an async function that runs on a thread |
+| `@property`, `@name.setter` before a `def` | a method | makes a property or its setter |
+| `@classmethod`, `@staticmethod` before a `def` | a static method | makes a class method or static method |
 | `class Name(Base)` | a struct or enum | renames it and registers it with an abstract base class, adding its mixin methods |
 | `class Name(ValueError)` | an error | its base classes, which can be other errors in the package |
 | `class Name(IntEnum)` | an enum without values | `IntEnum` or `StrEnum` in place of `Enum` |
 | `@dataclass(frozen=True) class Name` | a struct with only public fields | makes it immutable |
+| `class Name(NamedTuple)` | a struct with only public fields | makes it a tuple with named fields instead of a dataclass |
 | `type Name = A \| B` | an enum with at most one value per variant | maps directly to those Python types instead of creating a class |
 | `text module.Class` | a type with a `parse` function and an `impl Show` | crosses as text to and from that Python class |
 | `skip` | anything | leaves it out |
@@ -167,6 +168,28 @@ s[3]  # raises IndexError
 A parameter's or result's type hint goes into the stubs, as in
 `def pick(way: Literal["up", "down"])`. Without one, the stub uses the Python type for the Blood
 type.
+
+A `NamedTuple` works well for returning multiple values, since Python callers can unpack it:
+
+```blood
+/// The lowest and the highest reading.
+/// @python class Range(NamedTuple)
+pub struct Span { pub low: f64, pub high: f64 }
+pub fn Readings.range(r: Readings) -> Span {
+    let span = Span { low: r.xs[0], high: r.xs[0] }
+    for x in r.xs { span = Span { low: std.num.min(span.low, x), high: std.num.max(span.high, x) } }
+    span
+}
+```
+
+```python
+low, high = s.range()
+high - low  # 4.0
+s.range().high  # 5.0
+```
+
+In a `NamedTuple`, fields with defaults must come last and field names can't start with `_`. A
+function can't take a `NamedTuple` as `mut`, since it isn't mutable.
 
 ## Traits
 

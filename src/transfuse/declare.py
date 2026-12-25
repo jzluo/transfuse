@@ -63,8 +63,23 @@ def prelude(bridge: Bridge) -> str:
         "from __future__ import annotations",
         "import builtins as _b, dataclasses as _d, enum as _e",
         "def _late(i, **options): return _d.field(default_factory=lambda: _value(i), **options)",
+        *([_TUPLES] if any(cls.is_tuple for cls in bridge.crossing.classes.values()) else []),
     ]
     return "\n".join([*head, *parts]) + "\n"
+
+
+_TUPLES = """\
+import functools as _f, typing as _t
+def _fresh(cls, late):
+    make = cls.__new__
+    @_f.wraps(make)
+    def __new__(cls, /, *args, **fields):
+        for name in cls._fields[len(args):]:
+            if name in late and name not in fields:
+                fields[name] = _value(late[name])
+        return make(cls, *args, **fields)
+    cls.__new__ = staticmethod(__new__)"""
+"""`_fresh` gives the fields in `late` a new default value for each instance."""
 
 
 def epilogue(bridge: Bridge) -> str:
@@ -86,7 +101,7 @@ def epilogue(bridge: Bridge) -> str:
             cls = bridge.crossing.classes[binding.owner]
             lines.append(f"_array(_modules[{namespaces.index(cls.namespace)}].{cls.name})")
     for cls in bridge.crossing.classes.values():
-        if cls.look and cls.look.bases and cls.kind != "enum":
+        if cls.look and cls.look.bases and cls.kind != "enum" and not cls.is_tuple:
             place = f"_modules[{namespaces.index(cls.namespace)}].{cls.name}"
             for base in cls.look.bases:
                 _check_base(bridge, cls, base)
@@ -238,6 +253,8 @@ def _class_source(bridge: Bridge, cls: Class, names: _Names) -> list[str]:
             lines = [f"class {name}({bases}):", *(doc or [f"    {f'Blood error {cls.path}'!r}"])]
             if any(case.name or case.fields for case in cls.definition.cases):
                 lines += _ERROR_INIT
+        case "record" if cls.is_tuple:
+            lines = _named_tuple(bridge, cls, names, doc)
         case "record":
             lines = _dataclass(bridge, cls, cls.definition.cases[0], names, doc)
         case _:
@@ -284,10 +301,15 @@ def _dataclass(bridge: Bridge, cls: Class, case: Case, names: _Names, doc: list[
     else:
         head = f"class {cls.name}:"
     lines = [f"@_d.dataclass({', '.join(options)})", head, *doc]
-    lines += [
-        f"    {field_name(f.name)}: {names.hint(f.type)}{default}"
-        for f, default in _defaults(bridge, cls, case)
-    ]
+    seen = False
+    for f, default in _defaults(bridge, cls, case):
+        if default is None:
+            # A dataclass field without a default must be keyword-only after one with a default.
+            text = " = _d.field(kw_only=True)" if seen else ""
+        else:
+            text = f" = _late({default})" if isinstance(default, int) else f" = {default}"
+        seen |= bool(f.default)
+        lines.append(f"    {field_name(f.name)}: {names.hint(f.type)}{text}")
     if len(lines) == 2:
         lines.append("    pass")
     if case.name:
@@ -295,23 +317,40 @@ def _dataclass(bridge: Bridge, cls: Class, case: Case, names: _Names, doc: list[
     return lines
 
 
-def _defaults(bridge: Bridge, cls: Class, case: Case) -> list[tuple[Field, str]]:
-    """Each field with its default, in dataclass syntax."""
-    out, seen = [], False
+def _named_tuple(bridge: Bridge, cls: Class, names: _Names, doc: list[str]) -> list[str]:
+    lines = [f"class {cls.name}(_t.NamedTuple):", *(doc or ["    pass"])]
+    late, before = {}, ""
+    for f, default in _defaults(bridge, cls, cls.definition.cases[0]):
+        name, text = field_name(f.name), ""
+        if name.startswith("_"):
+            raise LookError(
+                f"{cls.path}: a field of a `NamedTuple` can't start with `_`: `{f.name}`"
+            )
+        if default is not None:
+            text, before = f" = {default}", f.name
+        elif before:
+            raise LookError(
+                f"{cls.path}: in a `NamedTuple`, `{f.name}` has to come before `{before}`, "
+                f"because only `{before}` has a default value in Python"
+            )
+        if isinstance(default, int):
+            text, late[name] = " = ...", default
+        lines.append(f"    {name}: {names.hint(f.type)}{text}")
+    return [*lines, f"_fresh({cls.name}, {late})"] if late else lines
+
+
+def _defaults(bridge: Bridge, cls: Class, case: Case) -> list[tuple[Field, str | int | None]]:
+    """Pairs each field with its default: a Python literal, the index of a value in the extension,
+    or None if no Python default can be provided."""
+    out = []
     for f in case.fields:
-        text = literal(f.default)
-        if not f.default:
-            # A dataclass field without a default must be keyword-only after one with a default.
-            default = " = _d.field(kw_only=True)" if seen else ""
-        elif text and text != "[]":
-            default = f" = {text}"
-        elif bridge.crossing.moves(f.type):
-            default = ""
-        else:
-            namespace = cls.definition.namespace
-            made = bridge.default(cls.path, namespace, f.name, f.type, f.default)
-            default = f" = _late({bridge.value(f.type, made)})" if made else ""
-        seen |= bool(f.default)
+        default = literal(f.default)
+        if not default or default == "[]":
+            default = None
+            if f.default and not bridge.crossing.moves(f.type):
+                namespace = cls.definition.namespace
+                made = bridge.default(cls.path, namespace, f.name, f.type, f.default)
+                default = bridge.value(f.type, made) if made else None
         out.append((f, default))
     return out
 
@@ -687,6 +726,10 @@ def _class_stub(bridge: Bridge, cls: Class, names: _Names) -> list[str]:
             ]
         case "record":
             lines = [*_record_stub(cls, cls.definition.cases[0], names, 0)]
+            if cls.is_tuple and any(constant.owner is cls for constant in bridge.constants):
+                # Type checkers count a `ClassVar` in a `NamedTuple` as a field.
+                lines[0] = f"class _{cls.name}(NamedTuple):"
+                lines += ["", f"class {cls.name}(_{cls.name}):", *_doc(cls.doc)]
         case "union":
             lines = [f"class {cls.name}:", *_doc(cls.doc)]
             for case in cls.definition.cases:
@@ -735,10 +778,9 @@ def _record_stub(cls: Class, case: Case, names: _Names, level: int) -> list[str]
         name, doc, bases = _member(case), "", (cls.name,)
     else:
         name, doc, bases = cls.name, cls.doc, look.bases if look else ()
-    lines = [
-        f"{pad}@dataclass{'(frozen=True)' if look and look.frozen else ''}",
-        f"{pad}class {name}{f'({chr(44).join(bases)})' if bases else ''}:",
-    ]
+    lines = [f"{pad}class {name}{f'({chr(44).join(bases)})' if bases else ''}:"]
+    if not cls.is_tuple:
+        lines.insert(0, f"{pad}@dataclass{'(frozen=True)' if look and look.frozen else ''}")
     lines += _doc(doc, level + 1)
     seen = False
     for f in case.fields:
@@ -750,5 +792,5 @@ def _record_stub(cls: Class, case: Case, names: _Names, level: int) -> list[str]
         seen |= bool(f.default)
         lines.append(f"{pad}    {field_name(f.name)}: {names.hint(f.type)}{default}")
     if not case.fields and not doc:
-        lines[-1] += " ..."
+        lines.append(f"{pad}    ...")
     return lines

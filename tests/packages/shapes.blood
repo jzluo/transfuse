@@ -79,9 +79,16 @@ pub fn doubled(s: Shape) -> Shape {
     }
 }
 
-pub struct Pair<T> { pub first: T, pub second: T }
+/// Two values, and some more.
+pub struct Pair<
+    T, // shared field type
+> { pub first: T, pub second: T, pub more: Vec<T> = [] }
 pub fn swap_floats(p: Pair<f64>) -> Pair<f64> { Pair { first: p.second, second: p.first } }
+pub fn bytes() -> Pair<u8> { Pair { first: 1, second: 2, more: [3, 4] } }
 pub fn swap_words(p: Pair<str>) -> Pair<str> { Pair { first: p.second.clone(), second: p.first.clone() } }
+/// Has fields named after Python builtins.
+pub struct Tagged<T> { pub reading: T, pub r#type: str = "plain", pub classmethod: bool = true, pub list: i64 = 1 }
+pub fn tagged(x: f64) -> Tagged<f64> { Tagged { reading: x } }
 
 pub type Percent = u64 where self <= 100
 pub fn remaining(p: Percent) -> Percent {
@@ -168,13 +175,19 @@ pub fn Counter.break_down(mut c: Counter) { c.n = [c.n][5] }
 pub fn Counter.look_down(c: Counter) -> i64 { [c.n][5] }
 pub fn Counter.finish(move c: Counter) -> str { "${c.label}:${c.n}" }
 pub fn Counter.absorb(mut c: Counter, other: Counter) { c.n += other.n }
+pub fn Counter.joined(move c: Counter, other: Counter) -> Counter {
+    c.n += other.n
+    c
+}
 pub fn Counter.name(c: Counter) -> view str { c.label }
-pub fn sum(a: Counter, b: Counter) -> i64 { a.n + b.n }
+pub fn sum(a: Counter, b: Counter = Counter.at(5)) -> i64 { a.n + b.n }
+pub fn finish_at(least: i64, move c: Counter = Counter.at(5)) -> str requires c.n >= least { (move c).finish() }
 pub fn counters(n: i64) -> Vec<Counter> { [Counter { n: i, step: 1, label: "c$i" } for i in 0..n] }
 pub fn labelled(n: i64) -> Option<(str, Counter)> { if n > 0 { .Some(("n", Counter.at(n))) } else { .None } }
 
-pub struct Report { pub counter: Counter, pub note: str }
-pub fn report(n: i64) -> Report { Report { counter: Counter.at(n), note: "done" } }
+/// Python always has to pass the counter.
+pub struct Report { pub counter: Counter = Counter.at(0), pub note: str = "done" }
+pub fn report(n: i64) -> Report { Report { counter: Counter.at(n) } }
 
 /// A list with Python's protocols.
 pub struct Bag { priv items: Vec<i64>, priv next: u64 }
@@ -206,3 +219,7 @@ pub fn apply(f: (mut Vec<i64>) -> ()) {}
 pub fn by_place(xs: Vec<Point>) -> Map<Point, u64> { Map.new() }
 pub fn borrow_out(c: Counter) -> view Counter { c }
 pub fn set_scalar(mut x: i64) { x += 1 }
+pub trait Follows<T> { fn follows(a: Self, b: T) -> bool }
+pub struct Kind { pub class: str, pub class_: str }
+pub fn kind() -> Kind { Kind { class: "a", class_: "b" } }
+pub fn in_order<T: ?Discard + Follows<U>, U>(xs: [T], ys: [U]) -> bool { xs[0].follows(ys[0]) }

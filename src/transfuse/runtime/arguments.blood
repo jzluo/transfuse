@@ -63,12 +63,34 @@ fn has_axes(o: u64) -> bool needs { Py } {
 fn is_array(o: u64) -> bool needs { Py } {
     if has_axes(o) { return true }
     if is_float(o) || is_kind(o, IS_INT) || has(o, c"ndim") { return false }
-    has(o, c"__dlpack__") || has(o, c"__arrow_c_array__") || has(o, c"__arrow_c_stream__")
+    Py.tensor_at(o) != 0 || has(o, c"__dlpack__") || has(o, c"__arrow_c_array__") || has(o, c"__arrow_c_stream__")
+}
+
+/// Whether scalar/0-D `o` is a complex number or a 0-D NumPy complex array. Python would otherwise
+/// convert NumPy complex scalars to floats by dropping their imaginary part.
+fn is_complex_number(o: u64) -> bool needs { Py } {
+    if is_kind(o, IS_INT) { return false }
+    let kind = Py.slot(SLOT_COMPLEX)
+    if kind == 0 && is_numpy_loaded() {
+        kind = numpy(SLOT_COMPLEX, c"complexfloating")
+        Py.clear() // `sys.modules` can have None for NumPy
+    }
+    if kind == 0 { return is_a(o, Py.known(COMPLEX)) }
+    if !is_a(o, numpy(SLOT_NDARRAY, c"ndarray")) { return is_a(o, Py.known(COMPLEX)) || is_a(o, kind) }
+    let dtype = kind_of(o)
+    Py.clear() // a subclass may override `dtype`
+    if dtype != "O" { return dtype == "c" }
+    let item = ask(o, c"item", empty_tuple())
+    let found = item.ok() && (is_a(item.at, Py.known(COMPLEX)) || is_a(item.at, kind))
+    (move item).drop()
+    Py.clear() // a subclass may override `item`
+    found
 }
 
 fn get_f64(tf: u64, o: u64) -> f64 needs { Py } fails { Stop } {
-    if Py.type_of(o) == Py.known(FLOAT) { return Py.float_of(o) }
-    if has_axes(o) { fail wrong_type(tf, "a float", o) }
+    // Comparing the type first is faster for a plain float.
+    if Py.type_of(o) == Py.known(FLOAT) || is_float(o) { return Py.float_of(o) }
+    if has_axes(o) || is_complex_number(o) { fail wrong_type(tf, "a float", o) }
     let x = Py.float_of(o)
     if x == -1.0 && Py.occurred() != 0 { fail mistaken(tf, "a float", o) }
     x
@@ -148,19 +170,41 @@ fn get_parts(tf: u64, o: u64, what: u32, mut parts: [i64]) needs { Py } fails { 
 
 /// Reads a NumPy `datetime64` or `timedelta64` as nanoseconds.
 fn get_moment(tf: u64, o: u64, date: bool) -> i64 needs { Py } fails { Stop } {
-    let expected = if date { "a datetime64" } else { "a timedelta64" }
-    if is_kind(o, IS_INT) || is_float(o) || has_axes(o) { fail wrong_type(tf, expected, o) }
+    let name = if date { "datetime64" } else { "timedelta64" }
+    if is_kind(o, IS_INT) || is_float(o) || has_axes(o) { fail wrong_type(tf, "a $name", o) }
     let made = call2(moment_type(date), Ref.to(o), put_str("ns"))
     let count = ask(made.at, c"astype", tuple1(put_str("int64")))
     let overflow: i32 = 0
     let ns = if count.ok() { Py.int_of(count.at, mut overflow) } else { 0 }
+    let fits = count.ok() && is_same_moment(made.at, o, date)
     (move count).drop()
     (move made).drop()
     if Py.occurred() != 0 {
+        let large = Py.matches(Py.known(OVERFLOW_ERROR)) != 0
         Py.clear()
-        fail wrong_type(tf, expected, o)
+        if !large { fail wrong_type(tf, "a $name", o) }
     }
+    if !fits { fail refuse(tf, OVERFLOW_ERROR, "${shown(o)} is out of range for ${name}[ns]") }
     ns
+}
+
+/// Whether `made` equals `o` when cast back to `o`'s unit. Converting out-of-range or
+/// sub-nanosecond values to nanoseconds can wrap around, truncate, or become NaT.
+fn is_same_moment(made: u64, o: u64, date: bool) -> bool needs { Py } {
+    let given = call1(moment_type(date), Ref.to(o))
+    let unit = Ref { at: if given.ok() { Py.get_named(given.at, c"dtype") } else { 0 } }
+    let ns = Ref { at: if unit.ok() { Py.get_named(made, c"dtype") } else { 0 } }
+    let same = ns.ok() && Py.compare(unit.at, ns.at, EQUAL) == 1
+    (move ns).drop()
+    if same {
+        (move unit).drop()
+    } else {
+        let back = ask(made, c"astype", tuple1(move unit))
+        same = back.ok() && (Py.compare(given.at, back.at, EQUAL) == 1 || shown(given.at) == "NaT")
+        (move back).drop()
+    }
+    (move given).drop()
+    same
 }
 
 /// Checks that `o` is an instance of text class `what` and returns `str(o)`.
@@ -239,7 +283,7 @@ fn get_pairs(tf: u64, o: u64) -> Held needs { Py } fails { Stop } {
 
 /// Reads a record's fields into a held tuple in field order.
 fn get_fields(tf: u64, o: u64, cls: u32) -> Held needs { Py } fails { Stop } {
-    if !is_a(o, Py.class(cls)) { fail not_a(tf, cls, o) }
+    if !is_a(o, Py.class(cls)) { fail not_a(tf, [cls], o) }
     let names = Py.fields(cls)
     let out = Items.tuple(Py.tuple_len(names).to_u64())
     for i in 0..Py.tuple_len(names) { out.add(Ref { at: Py.get(o, Py.tuple_at(names, i)) }) }
@@ -250,19 +294,22 @@ fn get_fields(tf: u64, o: u64, cls: u32) -> Held needs { Py } fails { Stop } {
 fn get_member(tf: u64, o: u64, cls: u32) -> i64 needs { Py } fails { Stop } {
     let members = Py.fields(cls)
     for i in 0..Py.tuple_len(members) { if Py.tuple_at(members, i) == o { return i } }
-    fail not_a(tf, cls, o)
+    fail not_a(tf, [cls], o)
 }
 
 /// Returns the variant index of `o` in union `cls` (variant classes follow `cls` immediately).
 fn get_variant(tf: u64, o: u64, cls: u32, count: u32) -> u32 needs { Py } fails { Stop } {
     for i in 0..count { if is_a(o, Py.class(cls + 1 + i)) { return i } }
-    fail not_a(tf, cls, o)
+    fail not_a(tf, [cls], o)
 }
 
-fn not_a(tf: u64, cls: u32, got: u64) -> Stop needs { Py } {
-    let name = class_def(cls).name
-    let article = if "AEIOU".contains(std.text.from_scalar(name.byte(0).to_u32())) { "an" } else { "a" }
-    wrong_type(tf, "${article} ${name}", got)
+/// Raises TypeError when `got` isn't an instance of any class in `classes`.
+fn not_a(tf: u64, classes: [u32], got: u64) -> Stop needs { Py } {
+    let expected = std.text.join([class_def(cls).title.clone() for cls in classes], " or ")
+    let article = if "AEIOUaeiou".contains(std.text.from_scalar(expected.byte(0).to_u32())) { "an" } else { "a" }
+    let name = type_name(got)
+    for cls in 0..CLASSES { if Py.class(cls) == Py.type_of(got) { name = class_def(cls).title } }
+    refuse(tf, TYPE_ERROR, "expected ${article} ${expected}, got ${name}")
 }
 
 /// Runtime tag distinguishing alternatives in an `either` union (such as `int | str`).
@@ -275,7 +322,7 @@ fn Form.fits(form: Form, o: u64, loose: bool) -> bool needs { Py } {
         .None => o == Py.known(NONE),
         .Bool => is_bool(o),
         .Int => !is_bool(o) && if loose { Py.is_index(o) != 0 && !has_axes(o) } else { is_kind(o, IS_INT) },
-        .Float => !is_bool(o) && if loose { is_plain_number(o) && !is_a(o, Py.known(COMPLEX)) } else { is_float(o) },
+        .Float => !is_bool(o) && if loose { is_plain_number(o) && !is_complex_number(o) } else { is_float(o) },
         .Complex => !is_bool(o) && if loose { is_plain_number(o) } else { is_a(o, Py.known(COMPLEX)) },
         .Str => is_kind(o, IS_STR),
         .Bytes => is_kind(o, IS_BYTES) || is_a(o, Py.known(BYTEARRAY)) || loose && Py.is_buffer(o) != 0,
@@ -313,7 +360,7 @@ fn Form.name(form: Form) -> str {
         .Path => "path", .Array => "array",
         .Parts(what) => ["date", "time", "datetime", "datetime", "timedelta", "UUID", "IPv4Address", "IPv6Address", "slice"][what.to_u64()],
         .Text(what) => text_name(what),
-        .Class(cls) => class_def(cls).name,
+        .Class(cls) => class_def(cls).title,
     }
 }
 
@@ -329,6 +376,8 @@ fn has(o: u64, name: std.ffi.CStr) -> bool needs { Py } {
 
 /// Returns the index of the first matching `Form` (trying exact matches before loose ones).
 fn which(tf: u64, o: u64, forms: [Form]) -> u64 needs { Py } fails { Stop } {
+    // Check package classes first: a `NamedTuple` is also a tuple and an `IntEnum` is also an int.
+    for i in 0..forms.len { if forms[i] is .Class(_) && forms[i].fits(o, false) { return i } }
     for loose in [false, true] {
         for i in 0..forms.len { if forms[i].fits(o, loose) { return i } }
     }
@@ -362,7 +411,7 @@ fn take_stand_in(tf: u64, i: u64, optional: bool, methods: [std.ffi.CStr]) -> bo
     let o = Py.arg(tf, i)
     if o == 0 { return true }
     if optional && o == Py.known(NONE) {
-        Py.leave_out(tf, i)
+        Py.set_arg(tf, i, 0)
         return true
     }
     for method in methods {

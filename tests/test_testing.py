@@ -41,6 +41,7 @@ def test_every_mistake_is_found_with_a_simple_example(report):
     example, error = found.pop("depth")
     assert example.startswith("tried.depth(n=") and "ended the process" in error
     assert found == {}  # in particular, no function rejects its generated arguments
+    assert {"Pile.size", "Pile.plus", "Pile.flags"} <= {*report.checked}
     assert "tried.third(xs=[])\n      IndexError" in str(report)
 
 
@@ -49,6 +50,7 @@ def test_what_could_touch_something_outside_is_not_called(report):
         "sample": "can use the clock",
         "size": "can use files",
         "price": "needs an object for `prices`",
+        "Pile.trues": "a `tried.Pile<bool>` has no constructor",
     }
     assert "squares" in report.checked
     # Functions whose arguments set how much time or memory they use are retried with small ones.

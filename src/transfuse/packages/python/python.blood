@@ -99,6 +99,7 @@ pub extern service Python {
     priv fn known(which: u32) -> u64 = "tfpy_known"
     priv fn type_of(o: u64) -> u64 = "tfpy_type_of"
     priv fn flags_of(o: u64) -> u64 = "tfpy_flags_of"
+    priv fn is_float(o: u64) -> bool = "tfpy_is_float"
     priv fn format_of(mut view: Buffer) -> std.ffi.CStr = "tfpy_format_of"
 
     // Python's C API (raw `PyObject*` pointers cast to u64, with 0 for NULL).
@@ -675,7 +676,38 @@ priv fn Object.numbers<T>(o: Object, read: u64 -> T fails E) -> Vec<T> needs { P
     out
 }
 
+/// Whether `o` is a buffer of complex numbers, such as a NumPy complex scalar, or a 0-D array of
+/// objects that holds one. `PyFloat_AsDouble` would silently discard the imaginary part.
+priv fn is_complex(o: u64) -> bool needs { Python } {
+    let kind = kind_of(o)
+    if kind != 'O' { return kind == 'Z' }
+    let nothing = Python.new_tuple(0)
+    let item = if nothing != 0 { Python.item(o, nothing) } else { 0 }
+    let found = item != 0 && kind_of(item) == 'Z'
+    Python.decref(item)
+    Python.decref(nothing)
+    Python.clear()
+    found
+}
+
+/// Returns `'Z'` for a complex-number buffer, `'O'` for an object buffer, and 0 otherwise.
+priv fn kind_of(o: u64) -> u8 needs { Python } {
+    if Python.is_buffer(o) == 0 { return 0 }
+    let view = Buffer.empty()
+    if Python.get_buffer(o, mut view, FULL_READABLE) < 0 {
+        Python.clear()
+        return 0
+    }
+    let kind: u8 = try {
+        let format = Python.format_of(mut view).to_str()?
+        if format.ends_with("O") { 'O' } else if format.contains("Z") { 'Z' } else { 0 }
+    } catch { std.Malformed { .. } => 0 }
+    Python.release_buffer(mut view)
+    kind
+}
+
 priv fn float_of(o: u64) -> f64 needs { Python } fails { Error } {
+    if !Python.is_float(o) && is_complex(o) { fail wrong(TYPE_ERROR, "expected a real number, got ${text(Python.name_of(Python.type_of(o)))?}") }
     let x = Python.float_of(o)
     if x == -1.0 && Python.occurred() != 0 { fail raised() }
     x

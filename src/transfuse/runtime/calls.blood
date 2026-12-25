@@ -51,6 +51,8 @@ const OF_CLASS: i32 = 256
 const SHAPED: i32 = 512
 /// Calls an extern C service (disables parallel trap retry).
 const CALLS_C: i32 = 1024
+/// An operator Python can fall back from (such as `==`, `!=`, or `a += b` -> `a + b`).
+const REPLACEABLE: i32 = 2048
 
 /// Opaque stack buffer for `tf_call` (defined in runtime.c).
 @repr(C)
@@ -92,10 +94,9 @@ extern service Slow {
     fn failed(tf: u64, why: i32) = "tf_failed"
     fn raise_trap(message: [u8], function: u32) = "tf_raise_trap"
     fn has_arrays(tf: u64, count: u64, numbers: u64) -> bool = "tf_has_arrays"
-    fn refuse_object(tf: u64, i: u64, cls: u32, why: i32) = "tf_refuse_object"
+    fn refuse_object(tf: u64, i: u64, classes: [u32], rooms: [u32], left: u64, why: i32) = "tf_refuse_object"
     fn spread_over(tf: u64, first: u64, mut arrays: [Array], wanted: [Wanted], code: u32, mut spread: [Spread]) -> bool = "tf_spread_over"
     fn end_spread(mut arrays: [Array], mut spread: [Spread], ok: bool) -> u64 = "tf_end_spread"
-    fn pick(@ptr args: [u64], count: u64, positional: u64, keywords: u64, at: u64, name: std.ffi.CStr, codes: [u32]) -> u32 = "tf_pick"
     fn values(tf: u64, i: u64) -> u64 = "tf_values"
     fn set_up(root: u64) -> bool = "tf_set_up"
 }
@@ -260,15 +261,38 @@ fn spread_out(tf: u64, mut arrays: [Array], wanted: [Wanted], code: u32, mut spr
 }
 
 /// Borrows a Blood-backed object argument for a broadcast call.
-fn use_object(tf: u64, i: u64, cls: u32, mut page: u64, mut at: u64) -> bool needs { Py, Slow } {
-    let why = Py.take_object(tf, i, cls, READ, mut page, mut at)
-    if why != 0 { Slow.refuse_object(tf, i, cls, why) }
+fn use_object(tf: u64, i: u64, cls: u32, room: u32, mut page: u64, mut at: u64) -> bool needs { Py, Slow } {
+    let why = Py.take_object(tf, i, cls, room, READ, mut page, mut at)
+    if why != 0 { Slow.refuse_object(tf, i, [cls], [room], 1, why) }
     why == 0
 }
 
-/// Selects the concrete overload index for a generic function.
-fn picked(args: [u64], keywords: u64, at: u64, name: std.ffi.CStr, codes: [u32]) -> u32 needs { Py, Slow } {
-    Slow.pick(args, args.len + count_named(keywords), args.len, keywords, at, name, codes)
+// Candidate versions of a generic function are tracked as a bit mask, `left`.
+
+/// Borrows object argument `i` and narrows `left` to versions whose expected room in `rooms`
+/// matches the object's room. `classes` lists every class accepted by at least one version.
+fn narrow(tf: u64, i: u64, classes: [u32], mode: u32, rooms: [u32], mut left: u64) -> bool needs { Py, Slow } {
+    let room: u32 = 0
+    let why = Py.find_room(tf, i, class_among(Py.arg(tf, i), classes), mode, mut room)
+    let some = left & places_of(room, rooms)
+    if why == 0 && some != 0 {
+        left = some
+        return true
+    }
+    Slow.refuse_object(tf, i, classes, rooms, left, if why == 0 { IN_OTHER_ROOM + room.to_i32() } else { why })
+    false
+}
+
+/// Returns the class index in `classes` matching `o`, or `classes[0]` if none match.
+fn class_among(o: u64, classes: [u32]) -> u32 needs { Py } {
+    for i in 1..classes.len { if is_a(o, Py.class(classes[i])) { return classes[i] } }
+    classes[0]
+}
+
+/// Returns `version` from `tf_pick_*`, reporting the trap if selection trapped and returned 0.
+fn picked(tf: u64, version: u64) -> u64 needs { Py, Frame, Slow } {
+    let _ = checked(tf, version != 0)
+    version
 }
 
 /// Finishes a property setter call, converting a Python result to CPython's 0/-1 convention.

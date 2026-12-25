@@ -42,6 +42,30 @@ pub fn named(rows: Map<str, Row>, pick: (str, Row) -> bool) -> Vec<str> {
     [k.clone() for k in rows.keys_view() if pick(k, rows.get(k) ?? Row { xs: [] })]
 }
 
+// Containers of objects, as fields and as results.
+
+pub struct Shelf { priv limit: u64, pub first: Row, pub best: Option<Row>, pub tables: Map<str, Vec<Table>> }
+pub fn Shelf.new(tables: Vec<Table>) -> Shelf requires tables.len() > 0 && tables[0].rows.len() > 0 {
+    let named: Map<str, Vec<Table>> = Map.new()
+    for t in tables { named.insert(t.name.clone(), [t.clone()]) }
+    Shelf { limit: 9, first: tables[0].rows[0].clone(), best: longest(tables[0]), tables: move named }
+}
+/// One shelf for each table.
+pub fn Shelf.split(s: Shelf) -> Vec<Shelf> {
+    let out: Vec<Shelf> = []
+    for tables in s.tables.values_view() { out.push(Shelf.new(tables)) }
+    out
+}
+pub fn queues(n: i64) -> Vec<std.VecDeque<i64>> {
+    let out: Vec<std.VecDeque<i64>> = []
+    for i in 0..n {
+        let queue: std.VecDeque<i64> = std.VecDeque.new()
+        queue.push_back(i)
+        out.push(move queue)
+    }
+    out
+}
+
 /// Holds a Python object.
 pub struct Label { priv on: python.Kept }
 pub fn Label.new(on: python.Kept) -> Label { Label { on } }

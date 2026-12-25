@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
+from functools import cached_property
 
 from .look import Look, LookError, split_doc
 from .signature import (
     Case,
     Definition,
     Function,
+    Generics,
+    Impl,
     Service,
     Type,
     doc_comment,
     parse_definition,
+    parse_impl,
     parse_service,
     parse_trait,
 )
@@ -23,6 +27,8 @@ INTS = ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
 FLOATS = ("f16", "f32", "f64")
 SCALARS = {*INTS, *FLOATS, "bool"}
 TYPES = ("struct", "enum", "refined")
+_LISTED = ("Eq", "Ord", "Hash", "Show")
+"""Built-in Blood traits whose `impl`s appear in a package's item list."""
 _LAYER = re.compile(
     r"^[ \t]*pub[ \t]+(?:shareable[ \t]+)?layer\b[^{=\n]*?(?:\bneeds\s*\{([^}]*)\}|\{|$)",
     re.MULTILINE,
@@ -43,9 +49,16 @@ _SPECIAL = {
 class Catalog:
     """The definitions that a package can use, read from the compiler on demand."""
 
-    def __init__(self, items: Iterable[dict], show: Callable[[list[str]], dict[str, str]]):
+    def __init__(
+        self,
+        items: Iterable[dict],
+        show: Callable[[list[str]], dict[str, str]],
+        others: Callable[[], Iterable[dict]] = tuple,
+    ):
         self.items = {item["name"]: item for item in items}
         self._show = show
+        self._read_others = others
+        self._impls: dict[str, list[Impl]] = {}
         self._packages = {name.partition(".")[0] for name in self.items}
         """The packages whose definitions are all in `items`."""
         self._known: dict[str, Definition | None] = {}
@@ -93,28 +106,99 @@ class Catalog:
         self.load(p for p, item in self.items.items() if item["kind"] in kinds or item.get("doc"))
 
     def implementations(self, package: str) -> Iterator[tuple[str, str]]:
-        """Each trait of a package, with a type from any package that implements it."""
+        """Each non-generic public trait of `package` paired with each defined type that implements
+        it (including generic types that implement it for at least one set of type arguments)."""
+        found = {}
         for path, item in self.items.items():
-            if path.partition(".")[0] != package:
-                continue
-            found = re.fullmatch(r"impl ([\w.#]+) for ([\w.#]+)", item["sig"])
-            if item["kind"] == "impl" and found:
-                namespace = path.rpartition(".")[0]
-                trait, owner = (self.find(name, namespace) for name in found.groups())
-                if trait in self.traits:
-                    yield trait, owner
+            if item["kind"] == "impl" and path.partition(".")[0] == package:
+                impl, namespace = parse_impl(item["sig"]), path.rpartition(".")[0]
+                trait = self.find(impl.trait.name, namespace)
+                names = [name for name, _ in impl.generics]
+                owner = self.resolve(impl.owner, namespace, names).name
+                if trait in self.traits and not impl.trait.args and self.definition(owner):
+                    found[trait, owner] = None
+        yield from found
+
+    @cached_property
+    def _everything(self) -> dict[str, dict]:
+        """`items` merged with external dependencies loaded lazily via `_read_others`."""
+        return self.items | {item["name"]: item for item in self._read_others()}
+
+    def _trait(self, name: str, namespace: str, items: Mapping[str, dict]) -> str:
+        """Full path of a trait referenced in `namespace`. Traits not in `items` (such as `Copy`)
+        keep their name with any leading `std.` stripped."""
+        name = name.replace("r#", "")
+        paths = _paths(name, namespace)
+        found = (path for path in paths if items.get(path, {}).get("kind") == "trait")
+        return next(found, name.removeprefix("std."))
+
+    def bounds(self, generics: Generics, namespace: str) -> Generics:
+        """Returns `generics` with the full paths of all trait and type names."""
+        names = [name for name, _ in generics]
+
+        def full(ty: Type) -> Type:
+            args = tuple(self.resolve(arg, namespace, names) for arg in ty.args)
+            items = self._items_for(f"{namespace}.{ty.name}")
+            return Type(self._trait(ty.name, namespace, items), args)
+
+        return tuple((name, tuple(map(full, some))) for name, some in generics)
+
+    def impls(self, trait: str) -> list[Impl]:
+        """Every known `impl` of `trait` (including external dependencies for external traits),
+        with resolved names."""
+        if trait not in self._impls:
+            items, name = self._items_for(trait), trait.rpartition(".")[2]
+            self._impls[trait] = []
+            for path, item in items.items():
+                if item["kind"] != "impl" or name not in item["sig"]:
+                    continue
+                impl, namespace = parse_impl(item["sig"]), path.rpartition(".")[0]
+                if self._trait(impl.trait.name, namespace, items) == trait:
+                    self._impls[trait].append(self._full_impl(impl, trait, namespace))
+        return self._impls[trait]
+
+    def _items_for(self, trait: str) -> dict[str, dict]:
+        """Returns `self.items` for local traits, or `self._everything` for external traits."""
+        package, dot, _ = trait.partition(".")
+        return self._everything if dot and package not in self._packages else self.items
+
+    def _full_impl(self, impl: Impl, trait: str, namespace: str) -> Impl:
+        names = [name for name, _ in impl.generics]
+        args = tuple(self.resolve(arg, namespace, names) for arg in impl.trait.args)
+        owner = self.resolve(impl.owner, namespace, names)
+        generics = self.bounds(impl.generics, namespace)
+        definition = self.definition(owner.name)
+        if definition and trait in definition.derives:
+            generics = tuple((name, (*some, Type(trait))) for name, some in generics)
+        return Impl(Type(trait, args), owner, generics)
+
+    def lists_impls(self, trait: str, ty: Type) -> bool:
+        """Whether `impls(trait)` is complete for `ty` (so a missing `impl` means `ty` doesn't
+        implement `trait`)."""
+        if self._items_for(trait).get(trait, {}).get("kind") == "trait":
+            return True
+        return trait in _LISTED and ty.name.partition(".")[0] in self._packages
+
+    def can_implement(self, ty: Type, trait: str) -> bool:
+        """Whether `ty` might implement an unlisted trait. Returns True whenever the definition
+        alone isn't enough to rule it out, leaving the final check to the Blood compiler."""
+        definition = self.definition(ty.name)
+        if trait != "Copy":
+            return True
+        if definition:
+            return "Copy" in definition.derives
+        return ty.name not in ("str", "Vec", "Map", "Set")
 
     def find(self, name: str, namespace: str) -> str:
         """The full path of a name used in `namespace`."""
         name = name.replace("r#", "")
         if _is_special(name):
             return name
-        scopes = namespace.split(".")
-        paths = [".".join([*scopes[:i], name]) for i in range(len(scopes), 0, -1)]
+        paths = _paths(name, namespace)
         for path in paths:
             if path in self.items:
                 return path
-        paths += [name, f"std.{name}"]
+        paths.append(f"std.{name}")
         if special := next(filter(_is_special, paths), None):
             return special
         self.load(paths)
@@ -123,8 +207,7 @@ class Catalog:
     def service(self, name: str, namespace: str) -> str:
         """The full path of a service named in `namespace`."""
         name = name.replace("r#", "")
-        scopes = namespace.split(".")
-        paths = [".".join([*scopes[:i], name]) for i in range(len(scopes), -1, -1)]
+        paths = _paths(name, namespace)
         self.load(paths)
         known = self.services.keys() | self.externs.keys()
         return next((path for path in paths if path in known), name)
@@ -138,8 +221,7 @@ class Catalog:
 
     def _find_layer(self, name: str, namespace: str) -> tuple[str, list[str]] | None:
         name = name.replace("r#", "")
-        scopes = namespace.split(".")
-        paths = [".".join([*scopes[:i], name]) for i in range(len(scopes), -1, -1)]
+        paths = _paths(name, namespace)
         texts = {path: self.items[path]["sig"] for path in paths if path in self.items}
         for path, text in (texts or self._show(paths)).items():
             if found := _LAYER.search(text):
@@ -184,6 +266,12 @@ class Catalog:
             self._resolved[path] = replace(found, cases=cases, base=base)
         return self._resolved[path]
 
+    def is_private(self, ty: Type) -> bool:
+        """Whether a type or one of its arguments is private, so the bridge can't name it."""
+        definition = self.definition(ty.name)
+        private = definition is not None and definition.private
+        return private or any(map(self.is_private, ty.args))
+
     def implements(self, path: str, trait: str) -> bool:
         """Whether a type implements `Eq`, `Ord`, `Hash` or `Show`."""
         namespace, _, name = path.rpartition(".")
@@ -207,6 +295,12 @@ def _parse(text: str) -> Definition | None:
         return parse_definition(text)
     except ValueError:
         return None
+
+
+def _paths(name: str, namespace: str) -> list[str]:
+    """Candidate full paths for `name` referenced in `namespace`, from innermost scope outward."""
+    scopes = namespace.split(".")
+    return [".".join([*scopes[:i], name]) for i in range(len(scopes), -1, -1)]
 
 
 def _is_special(path: str) -> bool:

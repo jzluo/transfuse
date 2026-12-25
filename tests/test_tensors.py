@@ -5,6 +5,7 @@ releases.
 """
 
 import ctypes
+import re
 import subprocess
 import sys
 from ctypes import POINTER, c_char_p, c_int, c_int64, c_uint32, c_uint64, c_void_p
@@ -119,6 +120,19 @@ class Lent:
 
     def __dlpack__(self, **options):
         return self.array.__dlpack__(**options)
+
+
+class Read:
+    """Wrapper exposing only `__array__`; counts calls and raises `error` if set."""
+
+    def __init__(self, array, error=None):
+        self.array, self.error, self.count = array, error, 0
+
+    def __array__(self, dtype=None, copy=None):
+        self.count += 1
+        if self.error:
+            raise self.error
+        return self.array
 
 
 class ArrowSchema(ctypes.Structure):
@@ -347,13 +361,34 @@ def test_a_tensor_that_is_refused_is_given_back(call, given, error, message):
     assert given.lent == 0
 
 
-def test_an_error_of_the_library_names_the_argument():
+B = np.ones(2, "f4")
+
+
+@pytest.mark.parametrize(
+    ("call", "argument"),
+    [
+        (tensors.total1, "total1() argument 'a'"),
+        (tensors.total, "total() argument 'a'"),
+        (lambda given: tensors.weighted(B, given), "weighted() argument 'b'"),
+        (lambda given: tensors.preferred(B, given), "preferred() argument 'b'"),
+        (lambda given: tensors.larger(B, given), "larger() argument 'y'"),
+    ],
+)
+def test_dlpack_error_includes_argument_name(call, argument):
     class Bound:
+        count = 0
+
         def __dlpack__(self, **options):
+            self.count += 1
             raise BufferError("call detach() first")
 
-    with pytest.raises(BufferError, match=r"total1\(\) argument 'a': call detach\(\) first"):
-        tensors.total1(Bound())
+        def __array__(self, dtype=None, copy=None):
+            return B
+
+    given = Bound()
+    with pytest.raises(BufferError, match=re.escape(f"{argument}: call detach() first")):
+        call(given)
+    assert given.count == 1
 
 
 # Arrow.
@@ -441,6 +476,58 @@ def test_arrow_is_tried_when_dlpack_refuses():
     assert tensors.bools(Both("b", [True, False])).tolist() == [True, False]
 
 
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+def test_an_array_is_opened_once(dtype):
+    """Generic dispatch opens each array once, since opening it can be expensive or stateful."""
+    a = np.ones(2, dtype)
+    calls = [
+        tensors.total,
+        lambda given: tensors.weighted(given, B),
+        lambda given: tensors.weighted(B, given),
+        lambda given: tensors.preferred(B, given).sum(),
+    ]
+    for call in calls:
+        tensor, read = Tensor(a), Read(a)
+        assert call(tensor) == call(read) == 2
+        assert (len(tensor.kept), tensor.lent, read.count) == (1, 0, 1)
+    tensor = Tensor(a)
+    assert tensors.larger(B, tensor).dtype == dtype and len(tensor.kept) == 1
+    for call in calls:
+        with pytest.raises(ValueError, match="^not ready$"):
+            call(Read(a, ValueError("not ready")))
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+def test_mut_array_is_opened_once(dtype):
+    pen = tensors.Pen(np.dtype(dtype).type(0))
+    for change in tensors.clear, lambda given: tensors.fill(given, 0.0), pen.fill:
+        a = np.ones(2, dtype)
+        tensor = Tensor(a)
+        change(tensor)
+        assert a.tolist() == [0, 0] and (len(tensor.kept), tensor.lent) == (1, 0)
+        for given, error, message in [
+            (Tensor(a, flags=1), ValueError, "the array is read-only"),
+            (OldTensor(a), ValueError, "library doesn't report whether it is writable"),
+            (Tensor(a, device=2), ValueError, "the array is on cuda:0"),
+            (Read(a), TypeError, f"expected an array or list of {a.dtype}, got Read"),
+        ]:
+            with pytest.raises(error, match=message):
+                change(given)
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+@pytest.mark.parametrize("function, kind", [("last", list), ("last", tuple), ("second", list)])
+def test_nested_arrays_in_sequence_are_opened_once(function, kind, dtype):
+    call, a = getattr(tensors, function), np.ones(2, dtype)
+    given = Tensor(a), Read(a)
+    arrays = kind(given)
+    assert call(arrays).dtype == dtype
+    assert tuple(arrays) == given
+    assert (len(given[0].kept), given[0].lent, given[1].count) == (1, 0, 1)
+    with pytest.raises(ValueError, match="the array is on cuda:0"):
+        call(kind([Tensor(a, device=2), a]))
+
+
 def test_a_byte_swapped_numpy_array_is_still_converted():
     assert tensors.total1(np.array([1.5, 2.5], ">f8")) == 4.0
 
@@ -448,7 +535,7 @@ def test_a_byte_swapped_numpy_array_is_still_converted():
 def test_numpy_is_not_needed_to_read():
     """In a process where NumPy can't be imported."""
     code = f"""
-import ctypes, sys
+import array, ctypes, fractions, sys
 sys.modules["numpy"] = None
 sys.path.insert(0, {str(Path(__file__).parent / "packages")!r})
 import transfuse, tensors
@@ -471,6 +558,13 @@ class Producer:
         return new(ctypes.addressof(t), b"dltensor", None)
 
 assert tensors.mean(Producer()) == 3.0
+assert tensors.total(Producer()) == 9.0 == tensors.total([1, 2.0, 6])
+assert tensors.total(array.array("f", [0.1])) != 0.1 == tensors.total([0.1])
+assert tensors.total([1, 2j]) == 1 + 2j
+assert tensors.weighted(array.array("f", [1, 2]), [3.0, 4]) == 11.0
+two = array.array("f", [2])
+assert tensors.first(two, [3.0]) == tensors.first([3.0], two) == 6
+assert tensors.wave(fractions.Fraction(0)) == 0.0
 try:
     tensors.total2(Producer())
 except TypeError as error:

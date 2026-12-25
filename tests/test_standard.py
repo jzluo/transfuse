@@ -47,6 +47,20 @@ def test_moments_keep_their_place_in_time():
         (lambda: standard.gaps(np.arange(3)), TypeError, r"of datetime64\[ns\], got an array of"),
         (lambda: standard.shift(np.zeros(1, "M8[s]"), 1), TypeError, r"got an array of datetime64"),
         (lambda: standard.gaps(np.array(["9999-01-01"], "M8[D]")), OverflowError, "out of range"),
+        (lambda: standard.weekday(np.datetime64("9999-01-01")), OverflowError, "out of range"),
+        # NumPy turns this into NaT when converting to ns.
+        (lambda: standard.weekday(np.datetime64(2**54, "s")), OverflowError, "out of range"),
+        (lambda: standard.gaps([dt.date(9999, 1, 1)]), OverflowError, "9999-01-01 is out of range"),
+        (
+            lambda: standard.shift(np.zeros(1, "M8[ns]"), np.timedelta64(1500, "ps")),
+            OverflowError,
+            r"out of range for timedelta64\[ns\]",
+        ),
+        (
+            lambda: standard.shift(np.zeros(1, "M8[ns]"), np.timedelta64(2**54, "s")),
+            OverflowError,
+            r"out of range for timedelta64\[ns\]",
+        ),
     ],
 )
 def test_what_does_not_fit(call, error, message):
@@ -95,4 +109,6 @@ def test_arrays_of_times():
     standard.shift(exact, np.timedelta64(1, "D"))
     assert exact[0] == np.datetime64("2024-01-02")
     assert standard.first(exact) == exact[0] and standard.first([]) is None
+    for unit in "D", "s", "ns", "ps":
+        assert standard.weekday(np.datetime64("NaT", unit)) == -1
     assert standard.first([dt.datetime(2024, 1, 1)]) == np.datetime64("2024-01-01")

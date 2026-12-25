@@ -22,6 +22,11 @@ test "an array of three dimensions" {
     assert v.sub(1).sub(2).to_vec() == [120, 121, 122, 123]
     assert v.sub(1).to_array().as_slice() == v.sub(1).to_vec()
     assert v.sub(1).as_view2().is_some()
+    let b = ArrayN.from_columns<i64>([2, 3, 4], [i.to_i64() for i in 0..24])
+    b.set([1, 2, 3], -1)
+    assert b.at([1, 0, 0]) == 1 && b.at([0, 1, 0]) == 2 && b.at([0, 0, 1]) == 6
+    assert b.view().at([0, 2, 3]) == 22 && b.view().at([1, 2, 3]) == -1
+    assert b.view().sub(1).sub(2).to_array().as_slice() == [5, 11, 17, -1]
 }
 
 test "complex arithmetic" {

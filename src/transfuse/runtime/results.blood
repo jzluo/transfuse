@@ -148,15 +148,15 @@ fn put_btree_set<T: std.Ord>(s: std.BTreeSet<T>, f: T -> Ref from {}) -> Ref nee
 /// Stores `x` in `room` and wraps it in a new Python object of class `cls`.
 fn put_object<T: std.Portable + std.Shareable + std.Storable>(tf: u64, cls: u32, room: u32, move x: T) -> Ref needs { Py } {
     let (page, at) = store(room, move x)
-    Ref { at: Py.wrap(tf, cls, page, at) }
+    Ref { at: Py.wrap(tf, cls, room, page, at) }
 }
 
 /// Stores `x` in `room` and binds it to `self` inside `__init__`.
 fn put_self<T: std.Portable + std.Shareable + std.Storable>(tf: u64, cls: u32, room: u32, move x: T) -> Ref needs { Py } {
     let (page, at) = store(room, move x)
     if page == 0 { return Ref { at: 0 } }
-    if Py.wrap_self(tf, cls, page, at) == 0 { return Ref.none() }
-    raise(RUNTIME_ERROR, "${class_def(cls).name} is in use")
+    if Py.wrap_self(tf, room, page, at) == 0 { return Ref.none() }
+    raise(RUNTIME_ERROR, "${class_def(cls).title} is in use")
     Ref { at: 0 }
 }
 

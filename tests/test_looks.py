@@ -5,6 +5,7 @@ import collections.abc
 import dataclasses
 import enum
 import inspect
+import pickle
 
 import looks
 import pytest
@@ -19,6 +20,9 @@ def test_signatures():
     assert looks.area(2.0) == 2.0 and looks.area(2, height=3, scale=2) == 12.0
     assert str(inspect.signature(looks.area)) == "(width, /, height=1.0, *, scale=1.0)"
     assert str(inspect.signature(looks.tally)) == "(first, *rest, times=1, **named)"
+    # Python's `None` for `other` would be `.None`, so its default isn't shown as `None`.
+    assert str(inspect.signature(looks.labelled)) == "(k='it', digits=2, other=Ellipsis)"
+    assert looks.labelled() == looks.labelled("it", 2) == "name it, 2 digits, nothing"
     assert looks.join.__doc__.startswith("Joins the parts.\n\npub fn join_all(")
     assert not hasattr(looks, "join_all") and "hidden" not in dir(looks)
 
@@ -121,6 +125,69 @@ def test_frozen_records_and_numbered_enums():
     assert issubclass(looks.Level, enum.IntEnum) and looks.other(looks.Level.Low) == 1
 
 
+def test_named_tuple_struct():
+    low, high = found = looks.span([3, 1, 2])
+    assert (low, high) == (1.0, 3.0) == found and found.high == 3.0
+    assert repr(found) == "Range(low=1.0, high=3.0)" and "Span" in str(found)
+    assert looks.Range.__doc__ == "The lowest and the highest value."
+    assert found.width == 2.0 and looks.Range.UNIT == looks.Range(0) == (0, 1)
+    assert looks.numbered([found, (again := looks.Range(1, 5))]) == {found: 0, again: 1}
+    assert pickle.loads(pickle.dumps(found)) == found < again
+    with pytest.raises(TypeError, match="expected a Range, got tuple"):
+        looks.numbered([(1.0, 2.0)])
+
+    class Wide(looks.Range):
+        pass
+
+    assert type(Wide.upto(2)) is Wide and Wide.upto(2).width == 2
+
+
+@pytest.mark.parametrize("name", ["shift", "widen"])
+def test_mut_parameter_rejects_frozen_dataclass_and_named_tuple(name):
+    with pytest.raises(AttributeError, match="can't see a change to it; return the new value"):
+        getattr(looks, name)
+
+
+def test_named_tuple_defaults_and_nesting():
+    assert [*inspect.signature(looks.Part).parameters] == ["class_", "within", "parts"]
+    first, second = looks.Part("a"), looks.Part(class_="b")
+    first.parts.append(second)
+    assert second == ("b", (-1.0, 1.0), []) and type(second.within) is looks.Range
+    assert looks.Part("a", looks.Range(0), [second]).within.low == 0
+    assert looks.Part("a", parts=[second])._replace(class_="c").parts == [second]
+    with pytest.raises(TypeError, match="takes from 2 to 4 positional arguments but 5 were given"):
+        looks.Part("a", looks.Range(0), [], 1)
+    assert looks.count(first) == 2 and looks.sections(1).parts == [looks.Part("leaf")]
+    first.parts.append(first)
+    with pytest.raises(RecursionError, match="nests too deeply"):
+        looks.count(first)
+
+
+@pytest.mark.parametrize(
+    ("bases", "code", "message"),
+    [
+        ("NamedTuple", "struct Odd { priv n: i64 }", "only a struct with public fields"),
+        ("NamedTuple", "enum Odd { A, B(i64) }", "only a struct with public fields"),
+        ("NamedTuple", "struct Odd { pub at: i64 }", "an error can't be a `NamedTuple`"),
+        ("NamedTuple, Sized", "struct Odd { pub n: i64 }", "or have other bases"),
+        ("NamedTuple", "struct Odd { pub _n: i64 }", "can't start with `_`: `_n`"),
+        (
+            "NamedTuple",
+            "struct Odd { pub a: i64, pub b: Vec<i64> = [], pub c: i64 }",
+            "`c` has to come before `b`",
+        ),
+    ],
+)
+def test_invalid_named_tuple_directives_fail_build(tmp_path, bases, code, message):
+    file = tmp_path / "odd.blood"
+    use = "fails { Odd } { fail Odd { at: 1 } }" if "at:" in code else "-> Option<Odd> { .None }"
+    line = f"/// @python class T({bases})"
+    file.write_text(f"namespace odd\n\n{line}\npub {code}\npub fn f() {use}\n")
+    with pytest.raises(transfuse.build.BuildError) as raised:
+        transfuse.build.build(transfuse.build.Source.read(file))
+    assert message in str(raised.value) and "odd.Odd" in str(raised.value)
+
+
 def test_choices_of_types():
     given = [1, "a", None, True.__index__()]
     assert looks.swapped(given) == {"number 1": 1, "name a": "a", "nothing": None}
@@ -130,6 +197,8 @@ def test_choices_of_types():
     assert looks.sum(2) == looks.sum(2.0) == looks.sum([0.5, 1.5]) == looks.sum(b"ab") == 2.0
     assert looks.sum(Spot(3, 4)) == 7.0
     assert looks.twice(1.5) == 3.0
+    assert [*map(looks.kind_of, ([1.0], (1.0, 2.0), 1))] == ["list", "list", "number"]
+    assert [*map(looks.kind_of, (looks.Range(1), looks.Level.High))] == ["range", "level"]
 
 
 @pytest.mark.parametrize(

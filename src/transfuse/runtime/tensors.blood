@@ -484,11 +484,24 @@ fn from_arrow_stream(method: u64, wanted: u32) -> Ref needs { Py, std.Unsafe, Li
 
 // Protocol dispatch.
 
-/// Whether NumPy is loaded and `o.dtype` is a NumPy dtype (e.g. most pandas Series).
-fn is_in_numpy(o: u64) -> bool needs { Py } {
+/// NumPy, if it has been imported.
+fn loaded_numpy() -> Ref needs { Py } {
     let name = put_str("numpy")
     let numpy = Ref { at: if name.ok() { Py.loaded(name.at) } else { 0 } }
     (move name).drop()
+    numpy
+}
+
+fn is_numpy_loaded() -> bool needs { Py } {
+    let numpy = loaded_numpy()
+    let found = numpy.ok()
+    (move numpy).drop()
+    found
+}
+
+/// Whether NumPy is loaded and `o.dtype` is a NumPy dtype (e.g. most pandas Series).
+fn is_in_numpy(o: u64) -> bool needs { Py } {
+    let numpy = loaded_numpy()
     let kind = Ref { at: if numpy.ok() { Py.get_named(numpy.at, c"dtype") } else { 0 } }
     (move numpy).drop()
     let dtype = Ref { at: if kind.ok() { Py.get_named(o, c"dtype") } else { 0 } }
@@ -540,7 +553,7 @@ fn open_tensor(o: u64, code: u32, ndim: i32) -> Ref needs { Py, std.Unsafe, Libr
 pub fn assignable(o: u64) -> u64 {
     provide { Py, std.Unsafe } {
         provide { Library } {
-            let tensor = if Py.is_buffer(o) != 0 { Ref { at: 0 } } else { open_tensor(o, FLOAT64, -1) }
+            let tensor = if Py.tensor_at(o) != 0 { Ref.to(o) } else if Py.is_buffer(o) != 0 { Ref { at: 0 } } else { open_tensor(o, FLOAT64, -1) }
             let seen = if tensor.ok() { asarray(tensor.at) } else if Py.occurred() != 0 { Ref { at: 0 } } else { Ref.to(o) }
             (move tensor).drop()
             (move seen).give()

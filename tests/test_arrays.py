@@ -2,8 +2,10 @@
 
 import os
 import resource
+import subprocess
 import sys
 import time
+from pathlib import Path
 
 import arrays
 import numpy as np
@@ -145,6 +147,123 @@ def test_a_generic_function_picks_a_version():
         arrays.scaled(1.0, np.ones(2, complex))
 
 
+DTYPES = "? b h i q B H I Q e f d F D".split()
+
+
+def chosen(*given):
+    """Returns the expected dtype for a generic `nd.Scalar` function called with `given`."""
+    plain = (bool, int, float, complex)
+    typed = {np.result_type(x).char for x in given if type(x) not in plain}
+    return np.result_type(*given, *([] if typed & {*"fdFD"} else [np.float64]))
+
+
+@pytest.mark.parametrize("first", DTYPES)
+def test_generic_dtype_follows_result_type(first):
+    a = np.ones(2, first)
+    for second in DTYPES:
+        one = np.dtype(second).type(1)
+        for b in (one, np.array(one)):
+            assert arrays.raised(a, b).dtype == chosen(first, second), second
+        assert arrays.raised([a[0], a[1]], one).dtype == chosen(first, second), second
+        for third in "h", "f", "D":
+            made = arrays.raised(a, one, np.dtype(third).type(1))
+            assert made.dtype == chosen(first, second, third), (second, third)
+        for number in (True, 2, 2.0, 2j):
+            made = arrays.raised(a, number, c=one)
+            assert made.dtype == chosen(first, number, second), (number, second)
+            np.testing.assert_array_equal(made, [number + 2] * 2)
+    for number in (True, 2, 2.0, 2j):
+        assert arrays.raised(a, number).dtype == chosen(first, number), number
+    assert arrays.raised(a, 1, None).dtype == chosen(first)
+    assert arrays.raised(a.astype(a.dtype.newbyteorder()), 1).dtype == chosen(first)
+
+
+def test_list_argument_uses_asarray_dtype():
+    small = np.float32(1)
+    for a in [1.0, 2.0], [1, 2], (True,), [], [small, small], [small, 2.0], [1, 2j], [1e300]:
+        for b in 1, 2j, small, np.complex64(1), np.float64(1):
+            assert arrays.raised(a, b).dtype == chosen(np.asarray(a), b), (a, b)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_mut_array_fixes_generic_dtype(dtype):
+    a = np.ones(3, dtype)
+    arrays.raise_all(a, np.ones(3, np.float32))
+    arrays.raise_all(a[:2], [1, 2])
+    np.testing.assert_array_equal(a, np.array([3, 4, 2], dtype))
+    if dtype != np.complex128:
+        with pytest.raises(TypeError, match=f"expected .* of {dtype.__name__}, got .*complex128"):
+            arrays.raise_all(a, np.ones(3, complex))
+    with pytest.raises(TypeError, match="got an array of int64"):
+        arrays.raise_all(np.ones(3, int), a)
+    # Pinning `T` via mut `a` overrides the float64 list without narrowing independent `U`.
+    large = 1 + 2**-30
+    for other in [large], np.array([large]):
+        assert arrays.raise_apart(a, [1, 2, 3.0], other).tolist() == [large]
+
+
+def test_generic_dtype_selected_from_nested_values():
+    def lowest(row=1.0, named=1, low=1, high=1.0, level=1):
+        lists = [[np.float32(2)], [np.float32(row)]] if row == 1.0 else [[np.float32(2)], [row]]
+        band = arrays.Band("some", (low, high))
+        return arrays.lowest(lists, {"a": 1, "b": named}, band, arrays.Level.At(level))
+
+    large = np.float64(3)
+    made = lowest()
+    assert made.dtype == np.float32 and made.tolist() == [2, 1, 1, 1, 1, 1]
+    assert lowest(row=large).tolist() == [2, 3, 1, 1, 1, 1]
+    for part in "row", "named", "low", "high", "level":
+        assert lowest(**{part: large}).dtype == np.float64, part
+    assert arrays.lowest([], {}, None, arrays.Level.Off()).dtype == np.float64
+    between = arrays.Level.Between(1, np.float32(2))
+    assert arrays.lowest([], {}, None, between).dtype == np.float32
+
+
+def test_type_parameter_inferred_from_trait_bounds():
+    a = np.array([3 + 4j, -1])
+    for dtype in "FD":
+        made = arrays.magnitudes(a.astype(dtype))
+        assert made.tolist() == [5, 1] and made.dtype.char == dtype.lower()
+        assert arrays.magnitudes(a.real.astype(dtype.lower())).dtype.char == dtype.lower()
+        assert arrays.louder(a.astype(dtype), 2).tolist() == [True, False]
+    # As a float32, the number would be 1.
+    assert arrays.louder(np.ones(1, "F"), np.float64(1 - 2**-30)).tolist() == [True]
+    with pytest.raises(ValueError, match=r"requires a.len\(\) <= most"):
+        arrays.louder(a, 2, most=1)
+    with pytest.raises(TypeError, match="expected a float, got complex"):
+        arrays.louder(a, 2j)
+    assert arrays.called(lambda x: x / 3).tolist() == [1 / 3]
+    assert arrays.rarely(lambda x: x / 3).dtype == arrays.rare(1).dtype == np.complex128
+    for name, unknown in ("unsaid", "T"), ("unsaid_title", "T"), ("unsaid_call", "N"):
+        with pytest.raises(AttributeError, match=f"type parameter `{unknown}` can't be inferred"):
+            getattr(arrays, name)
+
+
+def test_private_type_argument_in_a_trait_bound():
+    exact = [1 + 2**-30]
+    assert arrays.remade(exact).tolist() == exact == arrays.remade(np.array(exact)).tolist()
+    assert arrays.remade(np.ones(1, "f")).dtype == np.float32
+    with pytest.raises(ValueError, match="requires times > 0"):
+        arrays.remade(exact, 0)
+    # Skipped entirely because keeping only the float32 version would silently narrow float64.
+    with pytest.raises(AttributeError, match=r"a `arrays.Large` can't cross to Python"):
+        arrays.parts(exact)
+
+
+def test_types_are_chosen_independently():
+    small, large = np.float32(1), 1 + 2**-30
+    for pair in (small, large), (large, small), (small, small), (large, large):
+        made = arrays.apart(pair)
+        assert [x.tolist() for x in made] == [[x] for x in pair]
+        assert [x.dtype for x in made] == [np.asarray(x).dtype for x in pair]
+
+
+def test_unsupported_dtype_widens_to_matching_impl():
+    for dtype, wide in ("f", "d"), ("d", "d"), ("F", "D"), ("D", "D"), ("l", "d"):
+        made = arrays.cumulative(np.arange(4, dtype=dtype))
+        assert made.tolist() == [0, 1, 3, 6] and made.dtype.char == wide
+
+
 def test_arrays_inside_other_values():
     parts = arrays.split(np.array([1.0, 5.0, 2.0]), 3.0)
     assert (parts.low.tolist(), parts.high.tolist(), parts.at) == ([1.0, 2.0], [5.0], 3.0)
@@ -156,6 +275,30 @@ def test_arrays_inside_other_values():
         arrays.sizes([small, large])
     assert sys.getrefcount(small) == users
     assert arrays.sizes([np.ones((2, 3))]) == [(2, 3)]
+
+
+def test_dataclass_repr_formats_arrays_in_fresh_process():
+    """Checks a dataclass's `repr()` in a process where NumPy hasn't formatted an array before."""
+    path = str(Path(__file__).parent / "packages")
+    code = f"import sys; sys.path.insert(0, {path!r}); import transfuse, arrays; "
+    code += "print(arrays.split([1.0, 2.0], at=2.0))"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.stdout == "Split(low=array([1.]), high=array([2.]), at=2.0)\n", done.stderr
+
+
+def test_error_can_subclass_external_exception():
+    with pytest.raises(np.exceptions.AxisError, match="there is no axis 2") as caught:
+        arrays.length(np.ones((2, 3)), 2)
+    assert type(caught.value) is arrays.NoAxis
+
+
+def test_arrays_inside_a_named_tuple():
+    for size in (3, 100_000):
+        samples, count = batch = arrays.batch(np.arange(size, dtype=np.float32))
+        assert (samples.dtype, count, batch.count) == (np.float32, size, size)
+        assert samples[-1] == size - 1 and batch.samples is samples
+    assert not samples.flags.owndata  # backed by Blood's buffer, not copied
+    assert arrays.last(arrays.batch([1.0, 2.0])) == 2.0 == arrays.last(arrays.Batch([2, 3], 1))
 
 
 def test_arrays_that_stay_in_blood():
@@ -200,6 +343,17 @@ def test_a_returned_array_belongs_to_python(shape):
     np.testing.assert_array_equal(arrays.copy3(n), n)
 
 
+@pytest.mark.parametrize("shape", [(), (3,), (0, 3), (3, 4), (2, 0, 4), (2, 3, 4), (30, 40, 5)])
+def test_a_returned_array_in_column_major_order(shape):
+    expected = np.arange(float(np.prod(shape))).reshape(shape, order="F")
+    a = arrays.counted(shape)
+    np.testing.assert_array_equal(a, expected, strict=True)
+    assert a.flags.f_contiguous and a.flags.owndata == (a.size < 1000)  # a large one isn't copied
+    changed = np.zeros(shape)
+    arrays.recount(changed)
+    np.testing.assert_array_equal(changed, expected)
+
+
 def test_a_returned_array_is_freed():
     a = np.ones((1000, 1000))
     unit = 1 if sys.platform == "darwin" else 1024
@@ -218,8 +372,14 @@ def test_an_array_inside_an_object_that_never_changes_is_seen_in_place():
         points[0, 0] = 5.0
     with pytest.raises(ValueError, match="WRITEABLE"):
         points.flags.writeable = True
+    assert np.shares_memory(points, arrays.points_of(curve))
     del curve
     assert points.tolist() == [[0.0, 1.0], [1.0, 3.0]]
+
+
+def test_an_array_inside_a_default_value_is_copied():
+    made = [arrays.points_of() for _ in range(20)]
+    assert all(points.shape == (5000, 2) and (points == 1).all() for points in made)
 
 
 def test_an_array_inside_an_object_that_changes_is_copied():
@@ -286,6 +446,16 @@ def test_a_method_takes_arrays():
     assert curve.height(0.5) == 1.0
 
 
+def test_a_function_with_an_optional_object_takes_arrays():
+    x = np.linspace(0, 1, 5)
+    curve = arrays.Curve([[0.0, 0.0], [1.0, 2.0]])
+    np.testing.assert_allclose(arrays.eased(x), x)
+    np.testing.assert_allclose(arrays.eased(x, curve), 2 * x)
+    assert (arrays.eased(0.5), arrays.eased(0.5, curve)) == (0.5, 1.0)
+    with pytest.raises(TypeError, match="'c': expected a Curve, got int"):
+        arrays.eased(x, 1)
+
+
 def test_elements_that_a_function_refuses():
     x = np.ones(2_000_000)
     with pytest.raises(ValueError, match=r"root\(\) requires x >= 0.0"):
@@ -308,6 +478,7 @@ def test_elements_that_a_function_refuses():
         (lambda: arrays.wave(np.array(["a"])), TypeError, "got an array of <U1"),
         (lambda: arrays.wave(np.ones(3), "a"), TypeError, "'k': expected a float, got str"),
         (lambda: arrays.wave(np.ones(3), 1, 2, 3), TypeError, "takes 3 arguments but 4 were"),
+        (lambda: arrays.wave(np.ones(3), by=2), TypeError, "unexpected keyword argument 'by'"),
         (lambda: arrays.is_even(np.array([2, -1])), OverflowError, "out of range for uint32"),
         (lambda: arrays.is_even(np.ones(2)), TypeError, "expected an array of uint32"),
     ],
@@ -315,6 +486,51 @@ def test_elements_that_a_function_refuses():
 def test_arrays_that_do_not_fit(call, error, message):
     with pytest.raises(error, match=message):
         call()
+
+
+@pytest.mark.parametrize(
+    "z",
+    [1 + 2j, np.complex64(1 + 2j), np.complex128(1 + 2j), np.array(np.complex64(1 + 2j), object)],
+    ids=["complex", "complex64", "complex128", "object"],
+)
+def test_a_complex_number_is_not_a_float(z):
+    for call in (
+        lambda: arrays.wave(z),
+        lambda: arrays.wave(np.array(z)),
+        lambda: arrays.wave(np.ones(3), z),
+        lambda: arrays.clamped(1.0, z),
+        lambda: arrays.scaled(z, np.ones(3, np.float32)),
+        lambda: arrays.at1([1.0, z], 1),
+        lambda: arrays.moved(arrays.Body([1, 2, z], b"ab"), [1, 2, 3]),
+        lambda: arrays.joined(arrays.Split([], [], z)),
+    ):
+        with pytest.raises(TypeError, match="expected a float, got"):
+            call()
+    assert arrays.negated(z) == arrays.negated(np.array(z)) == -1 - 2j
+    assert arrays.negated(np.float32(1)) == arrays.negated(np.array(1.0)) == -1.0
+
+
+class NoItem(np.ndarray):
+    def item(self):
+        raise TypeError("it has a unit")
+
+
+class NoDtype(np.ndarray):
+    @property
+    def dtype(self):
+        raise ValueError("it has a unit")
+
+
+class NamedDtype(np.ndarray):
+    dtype = "float64"
+
+
+@pytest.mark.parametrize("dtype", [float, object])
+@pytest.mark.parametrize("cls", [NoItem, NoDtype, NamedDtype])
+def test_0d_ndarray_subclass_with_custom_dtype_or_item_converts(cls, dtype):
+    a = np.array(0.0, dtype).view(cls)
+    assert arrays.wave(a) == 0.0
+    assert arrays.raised(np.ones(1, np.float32), a).tolist() == [1.0]
 
 
 def test_costly_functions_use_every_core():

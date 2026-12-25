@@ -39,10 +39,12 @@ dice.roll()  # 2
 - `T.new` is the constructor. A function whose first parameter is a `T` is a method, any other
   `T.name` is a static method, and `pub const T.NAME` is a class attribute.
 - `Eq`, `Ord`, `Hash` and `Show` give `==`, `<`, `hash()` and `str()`.
-- A method named like `__getitem__`, `__next__`, `__add__`, `__call__` or `__exit__` does what it
-  does in Python. An operator that receives an incompatible type returns `NotImplemented`.
+- Special methods such as `__getitem__`, `__next__`, `__add__`, `__call__`, and `__exit__`
+  implement Python's protocols. An operator returns `NotImplemented` for an operand of the wrong
+  type. If both operands have the same generic class but their type arguments don't match, it raises
+  a `TypeError`. The exceptions are `==`, `!=` and the in-place operators.
 - An enum without values is an `enum.Enum`.
-- Python classes can inherit from one that stays in Blood.
+- Python classes can inherit from a class that stays in Blood.
 - A child namespace, such as `shapes.solid`, becomes a submodule.
 
 An object that stays in Blood can be used from several threads: calls that only read it can overlap,
@@ -51,6 +53,39 @@ and one that would conflict with a change raises a `RuntimeError`. A function th
 
 Inside another value, such as a list, a dataclass or a dict, these objects are copied, and so are
 the ones that Blood lends out with `-> view T`.
+
+## Generic structs
+
+A generic struct with a private field becomes a single Python class. Each instance keeps its
+concrete type argument, which doesn't have to be a number.
+
+```blood
+/// Values in order.
+pub struct Track<T> { priv xs: Vec<T> }
+pub fn Track.new<T: nd.Scalar + std.Copy>(xs: nd.View1<T>) -> Track<T> { Track { xs: xs.to_vec() } }
+pub fn Track.scaled<T: nd.Scalar + std.Copy>(t: Track<T>, by: T) -> nd.Array1<T> {
+    nd.Array1.from_vec([x.mul(by) for x in t.xs])
+}
+pub fn Track.add<T: std.Copy>(mut t: Track<T>, other: Track<T>) {
+    for x in other.xs { t.xs.push(x.clone()) }
+}
+pub fn Track.__len__<T>(t: Track<T>) -> u64 { t.xs.len() }
+pub fn labels() -> Track<str> { Track { xs: ["start", "end"] } }
+```
+
+```python
+import numpy as np
+from shapes import Track, labels
+
+small, large = Track(np.ones(2, "f4")), Track(np.ones(2, "f8"))
+small.scaled(2).dtype.name  # 'float32'
+small.add(large)  # raises TypeError
+len(labels())  # 2
+```
+
+An instance is never converted to a different type argument; the remaining arguments in a call are
+converted to match it, or rejected. In type hints, array element types become NumPy scalar types
+(such as `Track[np.float32]`), and other types use their Python type (such as `Track[str]`).
 
 ## Saying how something looks
 
@@ -119,13 +154,14 @@ s[3]  # raises IndexError
 |---|---|---|
 | `def name(a, /, b, *, c)` | a function | renames the function and its parameters, and marks positional-only and keyword-only parameters |
 | `def name(*args, **kwargs)` | a function | collects extra positional arguments into a `Vec` and extra keyword arguments into a `Map` |
-| `async def name(...)` | a function | runs on a thread, and is awaited |
-| `@property`, `@name.setter` before a `def` | a method | what they mean in Python |
-| `@classmethod`, `@staticmethod` before a `def` | a static method | what they mean in Python |
+| `async def name(...)` | a function | makes an async function that runs on a thread |
+| `@property`, `@name.setter` before a `def` | a method | makes a property or its setter |
+| `@classmethod`, `@staticmethod` before a `def` | a static method | makes a class method or static method |
 | `class Name(Base)` | a struct or enum | renames it and registers it with an abstract base class, adding its mixin methods |
 | `class Name(ValueError)` | an error | its base classes, which can be other errors in the package |
 | `class Name(IntEnum)` | an enum without values | `IntEnum` or `StrEnum` in place of `Enum` |
 | `@dataclass(frozen=True) class Name` | a struct with only public fields | makes it immutable |
+| `class Name(NamedTuple)` | a struct with only public fields | makes it a tuple with named fields instead of a dataclass |
 | `type Name = A \| B` | an enum with at most one value per variant | maps directly to those Python types instead of creating a class |
 | `text module.Class` | a type with a `parse` function and an `impl Show` | crosses as text to and from that Python class |
 | `skip` | anything | leaves it out |
@@ -134,9 +170,32 @@ A parameter's or result's type hint goes into the stubs, as in
 `def pick(way: Literal["up", "down"])`. Without one, the stub uses the Python type for the Blood
 type.
 
+A `NamedTuple` works well for returning multiple values, since Python callers can unpack it:
+
+```blood
+/// The lowest and the highest reading.
+/// @python class Range(NamedTuple)
+pub struct Span { pub low: f64, pub high: f64 }
+pub fn Readings.range(r: Readings) -> Span {
+    let span = Span { low: r.xs[0], high: r.xs[0] }
+    for x in r.xs { span = Span { low: std.num.min(span.low, x), high: std.num.max(span.high, x) } }
+    span
+}
+```
+
+```python
+low, high = s.range()
+high - low  # 4.0
+s.range().high  # 5.0
+```
+
+In a `NamedTuple`, fields with defaults must come last and field names can't start with `_`. A
+function can't take a `NamedTuple` or a frozen dataclass as `mut`, since neither is mutable.
+
 ## Traits
 
-A public trait is a `typing.Protocol`, and its functions are methods of the types that have it.
+A public trait without type parameters becomes a `typing.Protocol`, and its functions become
+methods on the types that implement it.
 
 ```blood
 /// Something with a surface.

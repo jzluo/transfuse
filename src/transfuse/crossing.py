@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import keyword
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import chain
 
 from .additions import Additions
 from .catalog import FLOATS, INTS, SCALARS, Catalog
 from .look import Look, LookError
-from .signature import UNIT, Case, Definition, Type, raw, raw_path, raw_type
+from .signature import UNIT, Case, Definition, Param, Type, raw, raw_path, raw_type
 
 HOST_ERRORS = {
     "std.sys.IoError": ".Os",
@@ -88,7 +89,7 @@ LARGE = 1 << 15
 """The size in bytes from which a returned array keeps its memory. Smaller ones are copied, which is
 faster than tracking the memory."""
 
-_STUCK = ("std.BTreeMap", "std.BTreeSet", "std.VecDeque", "std.Box")
+_STUCK = ("std.BTreeMap", "std.BTreeSet", "std.Box")
 """Containers whose elements are copied to Python, not moved."""
 
 KEPT = "python.Kept"
@@ -127,7 +128,17 @@ _FORMS = {
 NEEDS = "Py, Grid"
 """Services required by generated bridge functions: runtime APIs and typed array helpers."""
 
+LOOKS = "Py, std.Unsafe, Library"
+"""Services required by generated helpers that inspect arguments to choose a generic version."""
+
 MAX_NESTING = 8
+MAX_VERSIONS = 64
+"""Maximum versions for one generic function (tracked in a 64-bit mask at runtime)."""
+_MAX_KINDS = 32
+"""Maximum versions of one Blood-backed generic class."""
+_MAX_WRAPPING = 4
+"""Maximum type-argument nesting depth for a Blood-backed generic class; prevents a function
+returning `Signal<Vec<N>>` for `Signal<N>` from generating versions without end."""
 
 
 _GRIDS = {
@@ -181,6 +192,12 @@ def plain(ty: Type) -> Type:
     return plain(ty.args[0]) if ty.name in ("view", "move") else ty
 
 
+def is_layout(params: Sequence[Param], k: int) -> bool:
+    """Whether `params[k]` is a hidden `nd.Layout1`/`nd.Layout2` for the preceding slice."""
+    ty = plain(params[k].type).name
+    return ty in ("nd.Layout1", "nd.Layout2") and k > 0 and plain(params[k - 1].type).name == "[]"
+
+
 def is_bytes(ty: Type) -> bool:
     return ty.name == "std.bytes.Bytes" or (
         ty.name in ("Vec", "[]") and plain(ty.args[0]).name == "u8"
@@ -214,8 +231,8 @@ class Class:
 
     path: str
     kind: str
-    """`record` (a dataclass), `enum`, `union` (an enum whose variants hold values), or `object`
-    (a value that stays in Blood)."""
+    """`record` (a dataclass or a `NamedTuple`), `enum`, `union` (an enum whose variants hold
+    values), `object` (a value that stays in Blood) or `error` (an exception class)."""
     definition: Definition
     index: int
     """Its index in the class table. Union variants follow immediately after."""
@@ -230,6 +247,16 @@ class Class:
         parts = self.path.removeprefix(f"{self.definition.namespace}.").split(".")
         return "".join(part for part in parts if part[0].isupper()) or parts[-1]
 
+    @property
+    def is_tuple(self) -> bool:
+        """Whether this class is a `NamedTuple`."""
+        return self.look is not None and "NamedTuple" in self.look.bases
+
+    @property
+    def is_frozen(self) -> bool:
+        """Whether instances are immutable (`NamedTuple` or frozen dataclass)."""
+        return self.is_tuple or self.look is not None and self.look.frozen
+
 
 class Crossing:
     def __init__(self, catalog: Catalog, package: str, additions: Additions):
@@ -242,8 +269,10 @@ class Crossing:
         self.errors: dict[str, Class] = {}
         self.texts: list[str] = []
         """The Python classes of values that cross as text."""
-        self.rooms: list[str] = []
+        self.rooms: list[Type] = []
         """The types of values that Blood stores for Python."""
+        self.made: dict[Type, None] = {}
+        """Reachable versions of Blood-backed generic classes, in discovery order."""
         self._kinds: dict[str, str] = {}
         self._slots = 0
         self._checking: set[tuple[str, str]] = set()
@@ -301,7 +330,9 @@ class Crossing:
 
     def _defined_kind(self, ty: Type) -> str:
         definition = self.catalog.definition(ty.name)
-        if definition is None or definition.private or len(definition.generics) != len(ty.args):
+        if definition is None or len(definition.generics) != len(ty.args):
+            return ""
+        if self.catalog.is_private(ty):
             return ""
         look = self.catalog.look(ty.name)
         if look and look.kind == "type":
@@ -315,16 +346,18 @@ class Crossing:
         return "record" if self._is_record(ty, definition) else "object"
 
     def _is_record(self, ty: Type, definition: Definition) -> bool:
-        """Whether a struct crosses as a dataclass: its fields are all public and can all cross."""
+        """Whether a struct is copied to Python: non-linear, with only public fields that can
+        cross."""
         if definition.linear or any(f.private for f in definition.cases[0].fields):
             return False
         python, self.python = self.python, True
+        made = dict(self.made)
         try:
             self._each_field(ty, "record", self.check_out)
         except Unsupported:
             return False
         finally:
-            self.python = python
+            self.python, self.made = python, made
         return True
 
     def _each_field(self, ty: Type, direction: str, visit) -> None:
@@ -374,26 +407,79 @@ class Crossing:
             self.texts.append(name)
         return self.texts.index(name)
 
-    def register(self, path: str) -> Class:
-        """The Python class for a struct or enum."""
-        if path not in self.classes:
-            if self.kind(Type(path)) == "text":
-                raise Unsupported(f"in Python a `{path}` is a `{self.text_class(Type(path))}`")
-            definition = self.catalog.definition(path)
-            kind = self.kind(Type(path)) if definition and not definition.generics else ""
-            if definition and definition.generics:
-                blank = Type(path, tuple(Type("f64") for _ in definition.generics))
-                kind = self.kind(blank)
-                if kind == "object":
-                    raise Unsupported(f"`{path}` is generic and has private fields")
-            if kind not in ("record", "enum", "union", "object") or definition is None:
-                raise Unsupported(f"`{path}` isn't a type that can cross to Python")
-            if kind == "object":
-                if self.keeps(Type(path)):
-                    self._scanner(Type(path))  # raises if the type can't be scanned
-            self.classes[path] = self._class(path, kind, definition)
-            self._slots += 1 + (len(definition.cases) if kind == "union" else 0)
+    def class_kind(self, path: str) -> str:
+        """Python class kind for a struct or enum (generic types share one class across all type
+        arguments)."""
+        definition = self.catalog.definition(path)
+        generics = definition.generics if definition else ()
+        return self.kind(Type(path, tuple(Type("f64") for _ in generics)))
+
+    def register(self, ty: Type) -> Class:
+        """Registers and returns the Python class for a struct or enum (`ty.args` may be empty)."""
+        path = ty.name
+        known = self.classes.get(path)
+        kind = known.kind if known else self.class_kind(path)
+        if kind == "text":
+            raise Unsupported(f"in Python a `{path}` is a `{self.text_class(ty)}`")
+        if kind not in ("record", "enum", "union", "object"):
+            raise Unsupported(f"`{path}` isn't a type that can cross to Python")
+        if ty.args and self.kind(ty) != kind:
+            raise Unsupported(f"`{ty}` can't share a Python class with other versions of `{path}`")
+        if kind == "object" and self.keeps(ty):
+            self._scanner(ty)  # raises if the type can't be scanned
+        if known:
+            return known
+        definition = self.catalog.known(path)
+        self.classes[path] = self._class(path, kind, definition)
+        self._slots += 1 + (len(definition.cases) if kind == "union" else 0)
         return self.classes[path]
+
+    def _make(self, ty: Type) -> None:
+        """Records `ty` in `self.made`, enforcing nesting-depth and version-count limits."""
+        if ty in self.made:
+            return
+        if _nesting(ty) > _MAX_WRAPPING:
+            raise Unsupported(f"its type arguments nest more than {_MAX_WRAPPING} deep")
+        if sum(other.name == ty.name for other in self.made) == _MAX_KINDS:
+            raise Unsupported(f"`{ty.name}` already has {_MAX_KINDS} versions in Python")
+        self.made[ty] = None
+
+    def objects_in(
+        self, ty: Type, seen: tuple[Type, ...] = (), always: bool = False
+    ) -> Iterator[Type]:
+        """Blood-backed object types appearing in `ty`. When `always` is true, skip types outside
+        tuples and records (such as lists or `Option`) where an argument might contain no
+        instance."""
+        ty = plain(ty)
+        if ty in seen or ty.name == "->":
+            return
+        parts: Iterable[Type] = ty.args
+        if self.catalog.definition(ty.name):
+            if self.class_kind(ty.name) == "object":
+                yield ty
+                return
+            parts = [field.type for case in self.cases(ty) for field in case.fields]
+        if always and self.kind(ty) not in ("tuple", "record"):
+            return
+        for part in parts:
+            yield from self.objects_in(part, (*seen, ty), always)
+
+    def title(self, ty: Type) -> str:
+        """The name of a type in error messages, such as `Signal<f64>`."""
+
+        def short(part: Type) -> Type:
+            cls = self.classes.get(part.name)
+            name = self.shown(cls) if cls else part.name.removeprefix(f"{self.package}.")
+            return replace(part, name=name)
+
+        return str(ty.map(short))
+
+    def shown(self, cls: Class) -> str:
+        """Class name used in error messages; uses the full path when another class shares the name
+        and this one isn't in the package's root namespace."""
+        others = (other for other in self.classes.values() if other is not cls)
+        same = any(other.name == cls.name for other in others)
+        return cls.path if same and cls.definition.namespace != self.package else cls.name
 
     def _class(self, path: str, kind: str, definition: Definition) -> Class:
         look = self.catalog.look(path)
@@ -401,8 +487,18 @@ class Crossing:
             raise Unsupported(f"`{path}` is marked `@python skip`")
         if look and look.kind != "class":
             raise LookError(f"{path}: `@python {look.source}` can't describe this type")
-        if look and look.frozen and kind != "record":
-            raise LookError(f"{path}: only a struct whose fields are all public can be frozen")
+        for case in definition.cases:
+            names = [f.name for f in case.fields if not f.private]
+            for name, other in zip(names, map(field_name, names), strict=True):
+                if name != other and other in names:
+                    raise Unsupported(f"Python would call both `{name}` and `{other}` `{other}`")
+        named = look is not None and "NamedTuple" in look.bases
+        if look and (look.frozen or named) and kind != "record":
+            only = "only a struct with public fields that can all cross can be"
+            why = "an error can't be" if kind == "error" else only
+            raise LookError(f"{path}: {why} {'a `NamedTuple`' if named else 'frozen'}")
+        if look and named and (look.frozen or len(look.bases) > 1):
+            raise LookError(f"{path}: a `NamedTuple` can't be a dataclass or have other bases")
         own = definition.namespace.split(".")[0] == self.package
         namespace = definition.namespace if own else self.package
         return Class(path, kind, definition, self._slots, namespace, self.catalog.doc(path), look)
@@ -429,7 +525,7 @@ class Crossing:
         """Number of entries in the class table."""
         return self._slots
 
-    def room(self, ty: str) -> int:
+    def room(self, ty: Type) -> int:
         """The index in `rooms` of a type, which is added if needed."""
         if ty not in self.rooms:
             self.rooms.append(ty)
@@ -616,13 +712,15 @@ class Crossing:
                 definition = self.catalog.definition(ty.name)
                 if borrowed and (definition is None or definition.linear):
                     raise Unsupported(f"it lends out a `{ty}`, which can't be copied")
-                self.register(ty.name)
+                self.register(ty)
+                if ty.args:
+                    self._make(ty)
             case "either":
                 self.forms(ty)
                 self._each_field(ty, "out", lambda field: self.check_out(field, borrowed))
             case "record" | "union" | "enum":
                 self._each_field(ty, "out", lambda field: self.check_out(field, borrowed))
-                self.register(ty.name)
+                self.register(ty)
 
     def check_in(self, ty: Type) -> None:
         """Raise `Unsupported` unless a `ty` can cross from Python to Blood by value."""
@@ -636,7 +734,7 @@ class Crossing:
                 definition = self.catalog.definition(ty.name)
                 if definition is None or definition.linear:
                     raise Unsupported(f"a `{ty}` can't be copied out of another value")
-                self.register(ty.name)
+                self.register(ty)
             case "python":
                 self._need_python()
             case "array" | "fixed":
@@ -654,7 +752,7 @@ class Crossing:
                 if definition is None or definition.linear:
                     raise Unsupported(f"a `{ty}` can't be constructed from Python")
                 self._each_field(ty, "in", self.check_in)
-                self.register(ty.name)
+                self.register(ty)
 
     def forms(self, ty: Type) -> list[str]:
         """`Form` variants that distinguish each arm of an `either` enum, in order."""
@@ -679,7 +777,7 @@ class Crossing:
             elif kind == "text":
                 form = f".Text({self._text(holds)})"
             elif kind in ("record", "enum", "union", "object"):
-                form = f".Class({self.register(holds.name).index})"
+                form = f".Class({self.register(holds).index})"
             else:
                 form = _FORMS.get(kind, "")
             if not form or form in out:
@@ -717,23 +815,13 @@ class Crossing:
 
     # Writing values to Python.
 
-    def put(
-        self, ty: Type, value: str, owned: bool = False, depth: int = 0, lender: int = -1
-    ) -> str:
+    def put(self, ty: Type, value: str, owned: bool = False, lender: str = "-1") -> str:
         """Blood expression producing a `Ref` for `value`, which may be moved if `owned` is true.
-        `lender` is the argument index whose memory a returned array may borrow, or negative to
-        copy."""
+        `lender` is an expression for the index of the argument whose memory a returned array may
+        borrow, or -1 to copy it."""
         copied = "to_owned" if ty.name == "view" else "clone"
         ty = plain(ty)
-        moving = owned and ty.name not in _STUCK and (self.moves(ty) or self._gives(ty))
-        take, make = ("move ", "take") if moving else ("", "put")
-        e = f"e{depth}"
-
-        def each(part: Type, owned: bool = owned, moving: bool = moving) -> str:
-            """A closure that converts one element."""
-            inside = self.put(part, e, owned, depth + 1)
-            return f"{{ {'move ' if moving else ''}{e} => {inside} }}"
-
+        moving = owned and self._can_move(ty)
         match self.kind(ty):
             case "scalar":
                 return _put_scalar(ty.name, value)
@@ -760,34 +848,24 @@ class Crossing:
                 return f"Ref {{ at: Py.held({value}.id()) }}"
             case "kept":
                 return f"Ref {{ at: Py.kept_object({value}.id()) }}"
-            case "option":
-                return f"{make}_option({take}{value}, {each(ty.args[0])})"
             case "fixed" if ty.args[0].name == "u8":
                 return f"put_bytes({value})"
-            case "list" if ty.name == "std.VecDeque":
-                given = f"move {value}" if owned else f"{value}.clone()"
-                return f"take_deque({given}, {each(ty.args[0], True, True)})"
-            case "list":
-                return f"{make}_list({take}{value}, {each(ty.args[0])})"
-            case "fixed":
-                return f"put_list({value}[..], {each(ty.args[0])})"
-            case "map":
-                kinds = {"Map": "map", "std.OrderedMap": "ordered", "std.BTreeMap": "btree"}
-                make = f"{make}_{kinds[ty.name]}"
-                return f"{make}({take}{value}, {each(ty.args[0])}, {each(ty.args[1])})"
-            case "set":
-                make = "put_set" if ty.name == "Set" else "put_btree_set"
-                return f"{make}({value}, {each(ty.args[0])})"
             case "object" if not moving:
                 return f"{self._putter(ty, True)}(tf, {value}.{copied}())"
             case "view" | "array" if not moving:
                 return f"{self._putter(ty, moving)}(tf, {lender}, {value})"
             case _:
-                return f"{self._putter(ty, moving)}(tf, {take}{value})"
+                return f"{self._putter(ty, moving)}(tf, {'move ' if moving else ''}{value})"
 
-    def _helper(self, prefix: str, ty: Type) -> tuple[str, bool]:
+    def _can_move(self, ty: Type) -> bool:
+        """Whether `put` should move a `ty` value instead of borrowing it."""
+        if ty.name == "std.VecDeque":
+            return True
+        return ty.name not in ("[]", *_STUCK) and (self.moves(ty) or self._gives(ty))
+
+    def _helper(self, prefix: str, of: Type | str) -> tuple[str, bool]:
         """The name of a generated function, and whether it still has to be generated."""
-        key = (prefix, str(ty))
+        key = (prefix, str(of))
         new = key not in self._helpers
         name = self._helpers.setdefault(key, f"{prefix}_{len(self._helpers)}")
         return name, new
@@ -808,7 +886,7 @@ class Crossing:
         name, new = self._helper("init", ty)
         if new:
             scan = self.scan(ty, "x") if self.keeps(ty) else []
-            index, room = self.register(ty.name).index, self.room(str(ty))
+            index, room = self.register(ty).index, self.room(ty)
             body = indent([*scan, f"put_self(tf, {index}, {room}, move x)"])
             head = f"priv fn {name}(tf: u64, move x: {raw_type(ty)}) -> Ref needs {{ {NEEDS} }} {{"
             self._texts[name] = "\n".join([head, *body, "}"])
@@ -828,9 +906,28 @@ class Crossing:
 
     def _put_parts(self, ty: Type, moving: bool) -> Iterator[str]:
         """Body statements for a helper that converts `x` into a Python `Ref`."""
-        take = "move " if moving else ""
+        take, make = ("move ", "take") if moving else ("", "put")
         kind = self.kind(ty)
+
+        def each(i: int = 0, take: str = take) -> str:
+            """Closure that converts one element of a container. Each container uses a separate
+            helper because Blood rejects some nested closures."""
+            return f"{{ {take}e => {self.put(ty.args[i], 'e', bool(take))} }}"
+
         match kind:
+            case "option":
+                yield f"{make}_option({take}x, {each()})"
+            case "list" if ty.name == "std.VecDeque":
+                yield f"take_deque({'move x' if moving else 'x.clone()'}, {each(take='move ')})"
+            case "list":
+                yield f"{make}_list({take}x, {each()})"
+            case "fixed":
+                yield f"put_list(x[..], {each()})"
+            case "map":
+                kinds = {"Map": "map", "std.OrderedMap": "ordered", "std.BTreeMap": "btree"}
+                yield f"{make}_{kinds[ty.name]}({take}x, {each(0)}, {each(1)})"
+            case "set":
+                yield f"{'put_set' if ty.name == 'Set' else 'put_btree_set'}(x, {each()})"
             case "view" | "array":
                 yield from self._put_grid(ty, moving)
             case "refined":
@@ -853,24 +950,29 @@ class Crossing:
             case "object":
                 if self.keeps(ty):
                     yield from self.scan(ty, "x")
-                index, room = self.register(ty.name).index, self.room(str(ty))
+                index, room = self.register(ty).index, self.room(ty)
                 yield f"put_object(tf, {index}, {room}, move x)"
             case "enum":
                 yield "let i: u64 = match x {"
                 for i, case in enumerate(self.cases(ty)):
                     yield f"    .{raw(case.name)} => {i},"
                 yield "}"
-                yield f"put_member({self.register(ty.name).index}, i)"
+                yield f"put_member({self.register(ty).index}, i)"
             case "record":
-                case = self.cases(ty)[0]
-                yield f"let out = Record.new(tf, {self.register(ty.name).index})"
+                case, cls = self.cases(ty)[0], self.register(ty)
+                if cls.is_tuple:
+                    yield f"let kind = Py.maker(tf, {cls.index})"
+                    yield f"let out = Items.tuple({len(case.fields)})"
+                else:
+                    yield f"let out = Record.new(tf, {cls.index})"
                 if moving:
                     names = ", ".join(f"{raw(f.name)}: v{i}" for i, f in enumerate(case.fields))
                     yield f"let {raw_path(ty.name)} {{ {names} }} = move x"
                 for i, field in enumerate(case.fields):
                     value = f"v{i}" if moving else f"x{member(field.name)}"
                     yield f"out.add({self.put(field.type, value, moving)})"
-                yield "(move out).done()"
+                done = "(move out).done()"
+                yield f"named_tuple(kind, {done})" if cls.is_tuple else done
             case "either" if not self.cases(ty)[0].name:
                 (field,) = self.cases(ty)[0].fields
                 yield f"let {raw_path(ty.name)} {{ {raw(field.name)}: v0 }} = {take}x"
@@ -884,7 +986,7 @@ class Crossing:
                     arms.append(f"    .{raw(case.name)}{_pattern(case)} => {value},")
                 yield "\n".join([*arms, "}"])
             case "union":
-                index = self.register(ty.name).index
+                index = self.register(ty).index
                 arms = [f"match {take}x {{"]
                 for i, case in enumerate(self.cases(ty)):
                     arms.append(f"    .{raw(case.name)}{_pattern(case)} => {{")
@@ -910,7 +1012,7 @@ class Crossing:
             yield f"let l = {view}.layout()"
         code = [*ELEMENTS.values()].index(element)
         if moving:
-            room = self.room(f"Vec<{item}>")
+            room = self.room(Type("Vec", (item,)))
             copy = "" if ndim else ".to_vec()"
             yield f"let n = {view}.len()"
             yield f"if n * std.mem.size_of<{item}>() >= {LARGE} {{"
@@ -1019,8 +1121,8 @@ class Crossing:
             case "object":
                 yield "let page: u64 = 0"
                 yield "let at: u64 = 0"
-                yield f"let cls: u32 = {self.register(ty.name).index}"
-                yield "borrow_object(tf, o, cls, mut page, mut at)?"
+                index, room = self.register(ty).index, self.room(ty)
+                yield f"borrow_object(tf, o, {index}, {room}, mut page, mut at)?"
                 yield f"let copy = with_ref(page, at, {{ x: {raw_type(ty)} => x.clone() }})"
                 yield "Py.return_object(tf, o)"
                 yield "copy"
@@ -1062,14 +1164,14 @@ class Crossing:
                 yield "}"
                 yield "x"
             case "enum":
-                yield f"match get_member(tf, o, {self.register(ty.name).index})? {{"
+                yield f"match get_member(tf, o, {self.register(ty).index})? {{"
                 for i, case in enumerate(self.cases(ty)):
                     yield f"    {i} => .{raw(case.name)},"
                 yield "    _ => { fail Stop {} },"
                 yield "}"
             case "record":
                 case = self.cases(ty)[0]
-                yield from self._get_fields(ty, case, self.register(ty.name).index)
+                yield from self._get_fields(ty, case, self.register(ty).index)
                 values = ", ".join(f"{raw(f.name)}: move v{i}" for i, f in enumerate(case.fields))
                 name = raw_path(ty.name)
                 yield f"{name} {{ {values} }}" if values else f"{name} {{}}"
@@ -1092,7 +1194,7 @@ class Crossing:
                 yield "    _ => { fail Stop {} }"
                 yield "}"
             case "union":
-                index = self.register(ty.name).index
+                index = self.register(ty).index
                 yield f"match get_variant(tf, o, {index}, {len(self.cases(ty))})? {{"
                 for i, case in enumerate(self.cases(ty)):
                     yield f"    {i} => {{"
@@ -1129,7 +1231,7 @@ class Crossing:
         if ndim == 0:
             yield "let shape = shape_at(from)"
         yield f"let out: Vec<{element}> = Vec.filled(count_of(shape), {_zero(element)})"
-        yield f"if !Grid.copy_{ELEMENTS[element.name]}(from, mut out) {{ fail Stop {{}} }}"
+        yield f"if !Grid.copy_{ELEMENTS[element.name]}(from, 1, mut out) {{ fail Stop {{}} }}"
         match ty.name:
             case "nd.Array1":
                 yield "nd.Array1.from_vec(move out)"
@@ -1140,9 +1242,143 @@ class Crossing:
             case _:
                 yield "out"
 
+    # Choosing a version of a generic function.
+
+    def classes_of(self, types: Iterable[Type]) -> list[int]:
+        """Unique class-table indices for `types`, preserving order."""
+        return [*dict.fromkeys(self.register(ty).index for ty in types)]
+
+    def telling(
+        self, types: Sequence[Type], around: tuple[Type, ...] = ()
+    ) -> list[tuple[Type, ...]]:
+        """Parts of each type in `types` that `weigh` can inspect to distinguish versions. `around`
+        tracks enclosing types to stop recursion on cyclic definitions."""
+        types = [plain(ty) for ty in types]
+        first, kind = types[0], self.kind(types[0])
+        if all(ty == first for ty in types):
+            return [()] * len(types)
+        if all(innermost(ty).name in ELEMENTS for ty in types):
+            return [(innermost(ty),) for ty in types]
+        if all(self.kind(ty) == "object" for ty in types):
+            return [(ty,) for ty in types]
+        inside: Iterable[Sequence[Type]] = ()
+        if first in around or len({(ty.name, len(ty.args)) for ty in types}) > 1:
+            pass
+        elif kind in ("record", "union", "either"):
+            cases = zip(*map(self.cases, types), strict=True)
+            fields = (zip(*(case.fields for case in same), strict=True) for same in cases)
+            inside = ([f.type for f in same] for same in chain(*fields))
+        elif kind in ("option", "box", "tuple", "map", "list", "set", "fixed"):
+            inside = zip(*(ty.args for ty in types), strict=True)
+        parts = [self.telling(some, (*around, first)) for some in inside]
+        return [tuple(chain(*(part[i] for part in parts))) for i in range(len(types))]
+
+    def weigh(
+        self,
+        types: Sequence[Type],
+        o: str,
+        by: Type,
+        linked: Mapping[str, int],
+        changes: bool = False,
+        depth: int = 0,
+    ) -> list[str]:
+        """Blood statements that update `Choice` `c` for Python value `o`, whose concrete type per
+        version is in `types`. `by` is the uninstantiated parameter type, `linked` maps type
+        parameters to numeric bit masks, and `changes` is true for `mut` parameters."""
+        types, by = [plain(ty) for ty in types], plain(by)
+        first = types[0]
+        if len({*self.telling(types)}) == 1:
+            return []
+        numbers = [innermost(ty) for ty in types]
+        if all(ty.name in ELEMENTS for ty in numbers):
+            codes = ", ".join(str([*ELEMENTS].index(ty.name)) for ty in numbers)
+            i, name = next((i, name) for i, name in enumerate(linked) if name in by.names)
+            see = "pin" if changes else "see"
+            return [f"c.{see}(mut known[{i}], {o}, [{codes}], {i}, {linked[name]})"]
+        kind, items = self.kind(first), f"items{depth}"
+        if kind == "object":
+            rooms = [self.room(ty) for ty in types]
+            return [f"c.peek({o}, {self.classes_of(types)}, {rooms})"]
+        if kind in ("record", "union", "either"):
+            return [f"{self._weigher(types, by, linked)}(mut c, mut known, {o})"]
+        item = f"{items}.item(i{depth})"
+        each = {
+            "option": [o],
+            "box": [o],
+            "tuple": [f"{items}.item({i})" for i in range(len(first.args))],
+            "map": [f"Py.tuple_at({item}, {i})" for i in range(2)],
+            **dict.fromkeys(("list", "set", "fixed"), [item]),
+        }.get(kind)
+        if each is None:
+            return []
+        inside = []
+        # A type parameter can stand for the whole container, not just its element.
+        inner = by.args if by.name == first.name else [by] * len(first.args)
+        for e, one, *parts in zip(each, inner, *(ty.args for ty in types), strict=True):
+            inside += self.weigh(parts, e, one, linked, depth=depth + 1)
+        match kind:
+            case _ if not inside:
+                return []
+            case "option":
+                return [f"if {o} != Py.known(NONE) {{", *indent(inside), "}"]
+            case "box":
+                return inside
+            case "tuple":
+                return _weigh_items(depth, f"items_in({o})", len(first.args), inside)
+            case "map":
+                return _weigh_items(depth, f"pairs_in({o})", -1, inside)
+        return _weigh_items(depth, f"items_in({o})", -1, inside)
+
+    def _weigher(self, types: Sequence[Type], by: Type, linked: Mapping[str, int]) -> str:
+        """Generates a helper that runs `weigh` over a struct's or enum's fields, and returns its
+        name."""
+        bits = {(i, name): linked[name] for i, name in enumerate(linked) if name in by.names}
+        name, new = self._helper("weigh", f"{', '.join(map(str, types))} by {by} {bits}")
+        if new:
+            first, body = types[0], []
+            kind, whole = self.kind(first), by.name != first.name
+            opened = self.cases(first if whole else by)
+            for i, (one, *cases) in enumerate(zip(opened, *map(self.cases, types), strict=True)):
+                inside = []
+                for k, (f, *fields) in enumerate(
+                    zip(one.fields, *(case.fields for case in cases), strict=True)
+                ):
+                    e = "o" if kind == "either" else f"items0.item({k})"
+                    of = by if whole else f.type
+                    inside += self.weigh([f.type for f in fields], e, of, linked, depth=1)
+                if inside and kind != "either":
+                    cls = self.register(first).index + (1 + i if kind == "union" else 0)
+                    inside = _weigh_items(0, f"fields_in(o, {cls})", len(cases[0].fields), inside)
+                body += inside
+            takes = "mut c: Choice, mut known: [Known], o: u64"
+            head = f"priv fn {name}({takes}) needs {{ {LOOKS} }} {{"
+            self._texts[name] = "\n".join([head, *indent(body), "}"])
+        return name
+
     def helpers(self) -> list[str]:
         """The generated functions, to call after everything that uses them has been generated."""
         return list(self._texts.values())
+
+
+def _nesting(ty: Type) -> int:
+    return max((1 + _nesting(arg) for arg in ty.args), default=0)
+
+
+def innermost(ty: Type) -> Type:
+    """Returns the element type of an array, slice, `Vec` or nested fixed-size array, or `ty`
+    itself."""
+    if ty.name == "[;]":
+        return innermost(ty.args[0])
+    return plain(ty.args[0]) if ty.name in ("Vec", "[]", *VIEWS, *ARRAYS) else ty
+
+
+def _weigh_items(depth: int, source: str, count: int, inside: list[str]) -> list[str]:
+    """Emits code running `inside` over each item of `source`, or once when `count >= 0` matches
+    its length."""
+    items, i = f"items{depth}", f"i{depth}"
+    head = f"if {items}.len() == {count} {{" if count >= 0 else f"for {i} in 0..{items}.len() {{"
+    drop = f"(move {items}).drop()"
+    return [f"let {items} = {source}", head, *indent(inside), "}", drop]
 
 
 def _put_scalar(ty: str, value: str) -> str:

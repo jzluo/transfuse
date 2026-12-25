@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from itertools import takewhile
 
@@ -54,6 +54,17 @@ class Type:
         """This type with `rename` applied to it and its arguments, innermost first."""
         return rename(replace(self, args=tuple(arg.map(rename) for arg in self.args)))
 
+    def parts(self) -> Iterator[Type]:
+        """This type, and every type inside it."""
+        yield self
+        for arg in self.args:
+            yield from arg.parts()
+
+    @property
+    def names(self) -> set[str]:
+        """The names of this type and of every type inside it."""
+        return {part.name for part in self.parts()}
+
     def substitute(self, values: Mapping[str, Type]) -> Type:
         return self.map(lambda ty: values.get(ty.name, ty)) if values else self
 
@@ -94,6 +105,10 @@ class Param:
     """The source text of the default value, or empty."""
 
 
+Generics = tuple[tuple[str, tuple[Type, ...]], ...]
+"""Type parameters, each with its bounds."""
+
+
 @dataclass(frozen=True)
 class Function:
     name: str
@@ -103,8 +118,7 @@ class Function:
     needs: tuple[str, ...] = ()
     fails: tuple[str, ...] = ()
     requires: str = ""
-    generics: tuple[tuple[str, tuple[str, ...]], ...] = ()
-    """Each type parameter and its bounds."""
+    generics: Generics = ()
     text: str = ""
 
 
@@ -255,11 +269,14 @@ def _type_atom(tokens: _Tokens) -> Type:
 
 def _list(tokens: _Tokens, closer: str, item) -> list:
     out = []
+    tokens.skip_newlines()
     while not tokens.take(closer):
         out.append(item(tokens))
+        tokens.skip_newlines()
         if not tokens.take(","):
             tokens.expect(closer)
             break
+        tokens.skip_newlines()
     return out
 
 
@@ -272,14 +289,14 @@ def _param(tokens: _Tokens) -> Param:
     return Param(name.removeprefix("r#"), ty, mode, default)
 
 
-def _bounded(tokens: _Tokens) -> tuple[str, tuple[str, ...]]:
+def _bounded(tokens: _Tokens) -> tuple[str, tuple[Type, ...]]:
     name = tokens.next()
     bounds = []
-    if tokens.take(":"):
-        bounds.append(tokens.next())
-        while tokens.take("+"):
-            tokens.take("?")
-            bounds.append(tokens.next())
+    while tokens.take("+" if bounds else ":"):
+        tokens.skip_newlines()
+        tokens.take("?")
+        bounds.append(_type_atom(tokens))
+        tokens.skip_newlines()
     return name, tuple(bounds)
 
 
@@ -351,6 +368,24 @@ def parse_trait(text: str) -> list[tuple[Function, str]]:
                 at = body.index("}", at) + 1
         out.append((parse_function(f"fn{body[found.end() : at]}"), doc_comment(found[1])))
     return out
+
+
+@dataclass(frozen=True)
+class Impl:
+    """An `impl<T: Bound> Trait<A> for Owner`."""
+
+    trait: Type
+    owner: Type
+    generics: Generics = ()
+
+
+def parse_impl(text: str) -> Impl:
+    tokens = _Tokens(text)
+    tokens.expect("impl")
+    generics = tuple(_list(tokens, ">", _bounded)) if tokens.take("<") else ()
+    trait = _type_atom(tokens)
+    tokens.expect("for")
+    return Impl(trait, _type(tokens), generics)
 
 
 def parse_constant(text: str) -> Type:

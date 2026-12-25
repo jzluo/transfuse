@@ -14,24 +14,32 @@ import importlib
 import json
 import re
 import typing
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import replace
+from functools import cached_property
+from itertools import count
 
 from .bridge import Binding, Bridge, literal
 from .catalog import FLOATS, INTS
 from .crossing import (
+    ARRAYS,
     ELEMENTS,
     PARTS,
+    VIEWS,
     Class,
     element_of,
     error_field,
     field_name,
+    innermost,
     member_name,
     plain,
     python_name,
 )
 from .look import Look, LookError
+from .overloads import ANYTHING, OPEN, Overload, overloads, single, unmarked
 from .services import SERVICE, service_of
 from .signature import Case, Field, Function, Param, Type
+from .versions import bounded, deciders
 
 _BASES = (("_b", builtins), ("_c", collections.abc), ("_e", enum))
 """The modules to search for a base class, and their names in the generated Python."""
@@ -48,7 +56,7 @@ _DTYPES = {
 def prelude(bridge: Bridge) -> str:
     """Python source that defines every non-object class, in class-index order."""
     parts, namespace = [], None
-    names = _Names(bridge)
+    names = Names(bridge)
     for cls, case in bridge.class_rows():
         if case or cls.kind == "object":
             continue
@@ -62,9 +70,25 @@ def prelude(bridge: Bridge) -> str:
     head = [
         "from __future__ import annotations",
         "import builtins as _b, dataclasses as _d, enum as _e",
-        "def _late(i, **options): return _d.field(default_factory=lambda: _value(i), **options)",
+        "def _late(i): return lambda: _value(i)",
+        *([_TUPLES] if any(cls.is_tuple for cls in bridge.crossing.classes.values()) else []),
+        *(["import importlib as _i"] if any("_i.import_module(" in part for part in parts) else []),
     ]
     return "\n".join([*head, *parts]) + "\n"
+
+
+_TUPLES = """\
+import functools as _f, typing as _t
+def _fresh(cls, late):
+    make = cls.__new__
+    @_f.wraps(make)
+    def __new__(cls, /, *args, **fields):
+        for name in cls._fields[len(args):]:
+            if name in late and name not in fields:
+                fields[name] = late[name]()
+        return make(cls, *args, **fields)
+    cls.__new__ = staticmethod(__new__)"""
+"""`_fresh` gives the fields in `late` a new default value for each instance."""
 
 
 def epilogue(bridge: Bridge) -> str:
@@ -79,18 +103,19 @@ def epilogue(bridge: Bridge) -> str:
             lines.append(f"_wait({place}, {python_name(binding.name)!r})")
     if lines:
         lines.insert(0, _WAIT)
-    if arrays := [b for b in bridge.bindings if _is_array(bridge, b)]:
+    whole = [b for b in bridge.bindings if b.index not in bridge.versions]
+    if arrays := [b for b in whole if _is_array(bridge, b)]:
         lines.append(_ARRAY)
         for binding in arrays:
             cls = bridge.crossing.classes[binding.owner]
             lines.append(f"_array(_modules[{namespaces.index(cls.namespace)}].{cls.name})")
     for cls in bridge.crossing.classes.values():
-        if cls.look and cls.look.bases and cls.kind != "enum":
+        if cls.look and cls.look.bases and cls.kind != "enum" and not cls.is_tuple:
             place = f"_modules[{namespaces.index(cls.namespace)}].{cls.name}"
             for base in cls.look.bases:
                 _check_base(bridge, cls, base)
                 lines.append(f"_mix({_base(cls, base)[0]}, {place})")
-    names = _Names(bridge)
+    names = Names(bridge)
     if any(line.startswith("_mix") for line in lines):
         lines.insert(0, _MIX)
     for path, look in bridge.aliases():
@@ -220,7 +245,7 @@ def _error_bases(bridge: Bridge, cls: Class) -> list[tuple[str, str]]:
     return out
 
 
-def _class_source(bridge: Bridge, cls: Class, names: _Names) -> list[str]:
+def _class_source(bridge: Bridge, cls: Class, names: Names) -> list[str]:
     doc = [f"    {json.dumps(cls.doc)}"] if cls.doc else []
     name = cls.name
     match cls.kind:
@@ -237,6 +262,8 @@ def _class_source(bridge: Bridge, cls: Class, names: _Names) -> list[str]:
             lines = [f"class {name}({bases}):", *(doc or [f"    {f'Blood error {cls.path}'!r}"])]
             if any(case.name or case.fields for case in cls.definition.cases):
                 lines += _ERROR_INIT
+        case "record" if cls.is_tuple:
+            lines = _named_tuple(bridge, cls, names, doc)
         case "record":
             lines = _dataclass(bridge, cls, cls.definition.cases[0], names, doc)
         case _:
@@ -266,7 +293,7 @@ def _enum_base(cls: Class) -> str:
     return bases[0] if bases else "Enum"
 
 
-def _dataclass(bridge: Bridge, cls: Class, case: Case, names: _Names, doc: list[str]) -> list[str]:
+def _dataclass(bridge: Bridge, cls: Class, case: Case, names: Names, doc: list[str]) -> list[str]:
     options = ["slots=True", "weakref_slot=True"]
     implements = bridge.catalog.implements
     generic = cls.definition.generics
@@ -276,43 +303,68 @@ def _dataclass(bridge: Bridge, cls: Class, case: Case, names: _Names, doc: list[
         options.append("order=True")
     if cls.look and cls.look.frozen:
         options.append("frozen=True")
+    name, base = ("_v", f"({cls.name})") if case.name else (cls.name, "")
     if case.name:
-        head = f"class _v({cls.name}):"
-        own = _member(case)
-        doc = [f"    __qualname__ = {f'{cls.name}.{own}'!r}"]
-    else:
-        head = f"class {cls.name}:"
-    lines = [f"@_d.dataclass({', '.join(options)})", head, *doc]
-    lines += [
-        f"    {field_name(f.name)}: {names.hint(f.type)}{default}"
-        for f, default in _defaults(bridge, cls, case)
-    ]
-    if len(lines) == 2:
+        doc = [f"    __qualname__ = {f'{cls.name}.{_member(case)}'!r}"]
+    lines, values = [f"class {name}{base}:", *doc], []
+    for f, default, late in _defaults(bridge, cls, case):
+        lines.append(f"    {field_name(f.name)}: {names.hint(f.type)}")
+        if default:
+            values.append((f, f"_d.field(default_factory={default})" if late else default))
+        elif values:
+            # A dataclass field without a default must be keyword-only after one with a default.
+            values.append((f, "_d.field(kw_only=True)"))
+    if len(lines) == 1:
         lines.append("    pass")
+    # Set outside the class, so that a field name can't shadow a name that a default uses.
+    lines += [f"{name}.{field_name(f.name)} = {value}" for f, value in values]
+    lines.append(f"{name} = _d.dataclass({', '.join(options)})({name})")
+    if cls.kind == "record" and cls.definition.generics:
+        lines.append(f"{name}.__class_getitem__ = _b.classmethod(_b.type(_b.list[_b.int]))")
     if case.name:
         lines.append(f"_v.__name__ = {_member(case)!r}")
     return lines
 
 
-def _defaults(bridge: Bridge, cls: Class, case: Case) -> list[tuple[Field, str]]:
-    """Each field with its default, in dataclass syntax."""
-    out, seen = [], False
+def _named_tuple(bridge: Bridge, cls: Class, names: Names, doc: list[str]) -> list[str]:
+    lines = [f"class {cls.name}(_t.NamedTuple):", *(doc or ["    pass"])]
+    made, before = [], ""
+    for f, default, late in _defaults(bridge, cls, cls.definition.cases[0]):
+        name, text = field_name(f.name), ""
+        if name.startswith("_"):
+            raise LookError(
+                f"{cls.path}: a field of a `NamedTuple` can't start with `_`: `{f.name}`"
+            )
+        if default:
+            text, before = f" = {default}", f.name
+        elif before:
+            raise LookError(
+                f"{cls.path}: in a `NamedTuple`, `{f.name}` has to come before `{before}`, "
+                f"because only `{before}` has a default value in Python"
+            )
+        if late:
+            made.append(f"{name!r}: {default}")
+        lines.append(f"    {name}: {names.hint(f.type)}{' = ...' if late else text}")
+    return [*lines, f"_fresh({cls.name}, {{{', '.join(made)}}})"] if made else lines
+
+
+def _defaults(bridge: Bridge, cls: Class, case: Case) -> Iterator[tuple[Field, str, bool]]:
+    """Yields `(field, default, late)` for each field: a Python literal (`late=False`), a factory
+    callable (`late=True`), or an empty string if no Python default can be provided."""
     for f in case.fields:
-        text = literal(f.default)
-        if not f.default:
-            # A dataclass field without a default must be keyword-only after one with a default.
-            default = " = _d.field(kw_only=True)" if seen else ""
-        elif text and text != "[]":
-            default = f" = {text}"
-        elif bridge.crossing.moves(f.type):
-            default = ""
-        else:
-            namespace = cls.definition.namespace
-            made = bridge.default(cls.path, namespace, f.name, f.type, f.default)
-            default = f" = _late({bridge.value(f.type, made)})" if made else ""
-        seen |= bool(f.default)
-        out.append((f, default))
-    return out
+        text, made = literal(f.default), ""
+        if text and text != "[]":
+            yield f, text, False
+            continue
+        words = re.findall(r"\w+", f"{f.type} {f.default}")
+        if text and bridge.crossing.kind(f.type) == "list":
+            made = "_b.list"
+        elif f.default and {*cls.definition.generics}.isdisjoint(words):
+            if not bridge.crossing.moves(f.type):
+                namespace = cls.definition.namespace
+                value = bridge.default(cls.path, namespace, f.name, f.type, f.default)
+                made = f"_late({bridge.value(f.type, value)})" if value else ""
+        yield f, made, bool(made)
 
 
 def _member(case: Case) -> str:
@@ -324,19 +376,37 @@ def _is_builtin_exception(name: str) -> bool:
     return isinstance(known, type) and issubclass(known, Exception)
 
 
-class _Names:
-    """Spells Blood types as Python type hints."""
+class Names:
+    """Formats Blood types as Python type hints; when `stub` is true, includes generic class type
+    arguments."""
 
-    def __init__(self, bridge: Bridge):
+    def __init__(self, bridge: Bridge, stub: bool = False):
         self.bridge = bridge
+        self.stub = stub
+        self.variables: dict[str, str] = {}
+        """Maps each `TypeVar` name to its other arguments, such as constraints or a bound."""
+        self._places: dict[tuple[str, int], set[str]] = {}
+        self._arguments: dict[Type, str] = {}
+        if stub:
+            self._partners = self._find_partners()
+            self._name_arguments()
 
-    def hint(self, ty: Type) -> str:
-        """The type hint for a value that Blood returns, or for one inside an argument."""
+    def hint(self, ty: Type, loose: bool = False) -> str:
+        """Type hint for a return value or nested type. When `loose` is true, `Any` replaces open
+        array dtypes and the type arguments of records that can be converted."""
+        return self._spell(ty, lambda arg: self.hint(arg, loose), loose)
+
+    def _spell(self, ty: Type, inner: Callable[[Type], str], loose: bool = False) -> str:
+        """Formats `ty` as a type hint, calling `inner` to format nested types."""
         ty = plain(ty)
+        if ty.name == OPEN:
+            own = inner(ty.args[0]) if ty.args else ty.source
+            return ty.source if own == unmarked(ty.source) else own
         if ty.name == SERVICE:
             return service_of(ty).rpartition(".")[2]
-        kind = self.bridge.crossing.kind(ty)
-        args = [self.hint(arg) for arg in ty.args] if kind != "closure" else []
+        closed = _closed(ty)
+        kind = self.bridge.crossing.kind(closed)
+        args = [inner(arg) for arg in ty.args] if kind != "closure" else []
         match kind:
             case "scalar" if ty.name in INTS:
                 return "int"
@@ -356,10 +426,11 @@ class _Names:
                 return "Path"
             case "python" | "kept":
                 return "Any"
-            case "fixed" if ty.args[0].name == "u8":
+            case "fixed" if closed.args[0].name == "u8":
                 return "bytes"
             case "list" | "fixed":
-                return f"list[{args[0]}]"
+                unknown = closed.args[0].name in (OPEN, "?")
+                return "Any" if unknown and self._has_bytes else f"list[{args[0]}]"
             case "option":
                 return f"{args[0]} | None"
             case "tuple":
@@ -369,57 +440,225 @@ class _Names:
             case "set":
                 return f"set[{args[0]}]"
             case "view" | "array":
-                return f"NDArray[{self._dtype(ty.args[0])}]"
+                return f"NDArray[{self._dtype(ty.args[0], loose)}]"
             case "box":
                 return args[0]
             case "either":
                 cases = self.bridge.crossing.cases(ty)
-                return " | ".join(
-                    self.hint(c.fields[0].type) if c.fields else "None" for c in cases
-                )
+                return " | ".join(inner(c.fields[0].type) if c.fields else "None" for c in cases)
             case "closure":
                 *takes, gives = ty.args
-                return f"Callable[[{', '.join(map(self.hint, takes))}], {self.hint(gives)}]"
+                return f"Callable[[{', '.join(map(inner, takes))}], {inner(gives)}]"
             case "refined":
                 base = self.bridge.catalog.known(ty.name).base
                 assert base is not None
-                return self.hint(base)
+                return inner(base)
         cls = self.bridge.crossing.classes.get(ty.name)
-        return cls.name if cls else "Self" if ty.name == "Self" else "Any"  # a type parameter
+        if cls is None:
+            return "Self" if ty.name == "Self" else "Any"  # a type parameter
+        return self.name(cls) + self._brackets(cls, ty, loose)
+
+    @cached_property
+    def _has_bytes(self) -> bool:
+        """Whether any generic class is instantiated with `u8` (making `Vec<T>` cross as `bytes`,
+        not `list`)."""
+        classes = self.bridge.crossing.classes
+        functions = [binding.function for binding in self.bridge.bindings]
+        types = [ty for f in functions for ty in (f.returns, *(p.type for p in f.params))]
+        types += [
+            f.type for cls in classes.values() for case in cls.definition.cases for f in case.fields
+        ]
+        types += [constant.type for constant in self.bridge.constants]
+        parts = (part for ty in types for part in ty.parts() if part.name in classes)
+        return any(Type("u8") in part.args for part in parts)
+
+    def name(self, cls: Class) -> str:
+        """Class name in its module. In stubs, a dependency's class gets a `_` prefix if this
+        package defines a class with the same name in the same module."""
+        own = f"{self.bridge.package}."
+        hidden = not cls.path.startswith(own) and any(
+            (other.name, other.namespace) == (cls.name, cls.namespace)
+            and other.path.startswith(own)
+            for other in self.bridge.crossing.classes.values()
+        )
+        return f"_{cls.name}" if hidden and self.stub else cls.name
+
+    def _dtype(self, element: Type, loose: bool) -> str:
+        if element.name == OPEN:
+            return "Any" if loose else element.source
+        return f"np.{_DTYPES[element.name]}" if element.name in _DTYPES else "Any"
+
+    def accepts(self, param: Param, exact: bool = False) -> str:
+        """Type hint for a parameter (often wider than `hint`). When `exact` is true, array and
+        generic parameters require the version's dtype rather than any convertible type."""
+        ty = plain(param.type)
+        closed = _closed(ty)
+        if ty.name == SERVICE:
+            return self.hint(ty) + (" | None" if param.default else "")
+        kind = self.bridge.crossing.kind(closed)
+        parts = closed.args if ty.name == OPEN else ty.args
+        if exact and innermost(closed).name in ELEMENTS and innermost(ty).name == OPEN != ty.name:
+            return f"NDArray[{innermost(ty).source}]"
+        if ty.name == "[]" and param.mode == "mut":
+            return "Buffer"
+        if kind == "bytes":
+            return "Buffer"
+        if element_of(closed) and param.mode != "mut":
+            return f"Buffer | Sequence[{self.hint(parts[0], loose=True)}]"
+        if kind in ("view", "array", "fixed") and param.mode != "mut":
+            return "ArrayLike"
+        if kind == "list" and param.mode != "mut":
+            return f"Sequence[{self.accepts(replace(param, type=parts[0]), exact)}]"
+        if kind == "path":
+            return "str | PathLike[str]"
+        return self.hint(ty, loose=not exact)
+
+    # Generic classes. In Python stubs, records and Blood-backed objects are generic.
+
+    def _brackets(self, cls: Class, ty: Type, loose: bool = False) -> str:
+        """Bracketed stub type arguments for `ty` (e.g. `[np.float32]`), or `""` if none apply."""
+        if not self.stub or not ty.args or cls.kind not in ("record", "object"):
+            return ""
+        args = []
+        for i, arg in enumerate(ty.args):
+            places = self._places_in(cls.path, i)
+            if loose and places & {"array", "value"}:
+                args.append("Any")
+            else:
+                args.append(self.hint(arg) if places == {"value"} else self.argument(arg))
+        return f"[{', '.join(args)}]"
+
+    def places(self, ty: Type, name: str) -> set[str]:
+        """Where `ty` uses type parameter `name`: as an `array` element, inside an `object`, or
+        directly as a `value`."""
+        ty = plain(ty)
+        if ty.name == name:
+            return {"value"}
+        if name not in ty.names or ty.name == "->":
+            return set()
+        if ty.name in VIEWS or ty.name in ARRAYS:
+            return {"array"}
+        catalog, crossing = self.bridge.catalog, self.bridge.crossing
+        kind = crossing.class_kind(ty.name) if catalog.definition(ty.name) else ""
+        if kind == "object":
+            return {"object"}
+        out = set()
+        for i, arg in enumerate(ty.args):
+            if name in arg.names:
+                is_class = kind in ("record", "union", "either")
+                out |= self._places_in(ty.name, i) if is_class else self.places(arg, name)
+        return out
+
+    def _places_in(self, path: str, i: int) -> set[str]:
+        """How class `path` uses its `i`-th type parameter (see `places`)."""
+        if self.bridge.crossing.class_kind(path) == "object":
+            return {"object"}
+        if (path, i) not in self._places:
+            self._places[path, i] = set()  # for a class that contains itself
+            definition = self.bridge.catalog.known(path)
+            self._places[path, i] = {
+                place
+                for case in definition.cases
+                for f in case.fields
+                for place in self.places(f.type, definition.generics[i])
+            }
+        return self._places[path, i]
+
+    def argument(self, ty: Type) -> str:
+        """Type argument for `ty` in a generic class (e.g. `Signal[np.float32]`): its paired NumPy
+        scalar type when applicable, or its Python type hint, falling back to a `Literal` to keep
+        distinct types separate."""
+        if ty.name == OPEN:
+            return ty.source
+        return self._arguments.get(ty) or next(self._possible_arguments(ty))
+
+    def _possible_arguments(self, ty: Type) -> Iterator[str]:
+        crossing = self.bridge.crossing
+        number = self._partners.get(ty, ty)
+        if self.bridge.numpy and number.name in _DTYPES:
+            yield f"np.{_DTYPES[number.name]}"
+        kind = crossing.kind(ty)
+        if kind in ("python", "kept"):
+            yield "object"
+        elif (
+            kind
+            and kind not in ("record", "enum", "union", "object")
+            or ty.name in crossing.classes
+        ):
+            yield self._spell(ty, self.argument)
+        yield f"Literal[{json.dumps(crossing.title(ty))}]"
+
+    def _name_arguments(self) -> None:
+        """Assigns distinct stub spellings to type arguments used by classes in `crossing.made`."""
+        places: dict[Type, list[tuple[str, int]]] = {}
+        for kind in self.bridge.crossing.made:
+            for i, arg in enumerate(kind.args):
+                places.setdefault(arg, []).append((kind.name, i))
+        taken = set()
+        for ty in sorted(places, key=lambda ty: ty.name not in _DTYPES):
+            self._arguments[ty] = next(
+                text
+                for text in self._possible_arguments(ty)
+                if taken.isdisjoint((*place, text) for place in places[ty])
+            )
+            taken |= {(*place, self._arguments[ty]) for place in places[ty]}
+
+    def _find_partners(self) -> dict[Type, Type]:
+        """Maps each type to the numeric type that trait bounds link it to, if there is only
+        one."""
+        found: dict[Type, set[Type]] = {}
+        for binding in self.bridge.bindings:
+            generics = self.bridge.catalog.bounds(binding.function.generics, binding.namespace)
+            order = bounded(generics)
+            linked = deciders(generics, order)
+            for types in binding.choices:
+                for name, ty in types.items():
+                    links = [types[n] for i, n in enumerate(order) if linked[name] >> i & 1]
+                    found.setdefault(ty, set()).update(links)
+        return {ty: min(some, key=str) for ty, some in found.items() if len(some) == 1}
+
+    def variable(self, name: str, of: str = "", others: Collection[str] = ()) -> str:
+        """Returns a `TypeVar` name not in `others`, with `of` as its constraints or bound."""
+        names = (f"_{name}{i if i > 1 else ''}" for i in count(1))
+        return next(n for n in names if n not in others and self.variables.setdefault(n, of) == of)
+
+    def class_variables(self, path: str) -> list[str]:
+        """The type variables of a generic class."""
+        return [
+            self.variable(name, "bound=np.generic" if "array" in self._places_in(path, i) else "")
+            for i, name in enumerate(self.bridge.catalog.known(path).generics)
+        ]
+
+    def this(self, cls: Class) -> str:
+        """Class name parameterized with its `TypeVar`s, e.g. `Signal[_T]`."""
+        if cls.kind not in ("record", "object") or not cls.definition.generics:
+            return self.name(cls)
+        return f"{self.name(cls)}[{', '.join(self.class_variables(cls.path))}]"
+
+    def field(self, cls: Class, ty: Type) -> str:
+        """The type hint for a field of a class."""
+        values = dict.fromkeys(cls.definition.generics, ANYTHING)
+        if cls.kind == "record":
+            variables = self.class_variables(cls.path)
+            for i, (name, variable) in enumerate(zip(values, variables, strict=True)):
+                is_value = self._places_in(cls.path, i) == {"value"}
+                values[name] = Type(OPEN, () if is_value else ANYTHING.args, variable)
+        return self.hint(ty.substitute(values))
 
     def alias(self, path: str, look: Look) -> str:
-        """The types in a `type` line. Raises LookError unless they match the Blood type."""
-        parts = self.hint(Type(path)).split(" | ")
+        """Formats a `@python type` alias, raising `LookError` if its union arms don't match the
+        Blood type."""
+        parts = Names(self.bridge).hint(Type(path)).split(" | ")
         if sorted(parts) != sorted(look.alias):
             raise LookError(
                 f"{path}: this should be `@python type {look.name} = {' | '.join(parts)}`"
             )
         return " | ".join(look.alias)
 
-    def _dtype(self, element: Type) -> str:
-        if element.name in _DTYPES:
-            return f"np.{_DTYPES[element.name]}"
-        return "np.floating | np.complexfloating"
 
-    def accepts(self, param: Param) -> str:
-        """The type hint for a parameter, which can accept more than `hint` does."""
-        ty = plain(param.type)
-        if ty.name == SERVICE:
-            return self.hint(ty) + (" | None" if param.default else "")
-        kind = self.bridge.crossing.kind(ty)
-        if ty.name == "[]" and param.mode == "mut":
-            return "Buffer"
-        if kind == "bytes":
-            return "Buffer"
-        if element_of(ty) and param.mode != "mut":
-            return f"Buffer | Sequence[{self.hint(ty.args[0])}]"
-        if kind in ("view", "array", "fixed") and param.mode != "mut":
-            return "ArrayLike"
-        if kind == "list" and param.mode != "mut":
-            return f"Sequence[{self.hint(ty.args[0])}]"
-        if kind == "path":
-            return "str | PathLike[str]"
-        return self.hint(ty)
+def _closed(ty: Type) -> Type:
+    """Replaces `OPEN` type-parameter placeholders in `ty` with their concrete types."""
+    return ty.map(lambda part: part.args[0] if part.name == OPEN and part.args else part)
 
 
 _IMPORTS = (
@@ -438,10 +677,13 @@ _IMPORTS = (
     ("Any", "from typing import Any"),
     ("ClassVar", "from typing import ClassVar"),
     ("Final", "from typing import Final"),
+    ("Generic", "from typing import Generic"),
     ("Literal", "from typing import Literal"),
+    ("Never", "from typing import Never"),
     ("Protocol", "from typing import Protocol"),
     ("Self", "from typing_extensions import Self"),
     ("TypeAlias", "from typing_extensions import TypeAlias"),
+    ("TypeVar", "from typing import TypeVar"),
     ("runtime_checkable", "from typing import runtime_checkable"),
     ("overload", "from typing import overload"),
     ("Buffer", "from typing_extensions import Buffer"),
@@ -464,7 +706,9 @@ def stub_files(bridge: Bridge) -> dict[str, str]:
 
 
 def _stub(bridge: Bridge, namespace: str) -> str:
-    names = _Names(bridge)
+    names = Names(bridge, stub=True)
+    for cls, _ in bridge.class_rows():
+        names.this(cls)  # first, so that classes get the plain names such as `_T`
     parts = []
     for constant in bridge.constants:
         owner, _, name = constant.path.rpartition(".")
@@ -482,9 +726,16 @@ def _stub(bridge: Bridge, namespace: str) -> str:
     for binding in bridge.exports(namespace):
         parts += _function_stub(binding, names)
     body = "\n\n".join(parts) + "\n"
+    variables = [
+        f"{name} = TypeVar({', '.join(filter(None, [json.dumps(name), of]))})"
+        for name, of in names.variables.items()
+        if _names_it(name, body)
+    ]
+    if variables:
+        body = "\n".join(variables) + "\n\n" + body
     used = [line for name, line in _IMPORTS if _names_it(name, body)]
     used += [line for line in _look_imports(bridge, body) if line not in used]
-    named = [(cls.namespace, cls.name) for cls, case in bridge.class_rows() if case is None]
+    named = [(cls.namespace, names.name(cls)) for cls, case in bridge.class_rows() if case is None]
     named += [(bridge.home(path), path.rpartition(".")[2]) for path in bridge.protocols()]
     elsewhere = sorted(
         {
@@ -537,88 +788,54 @@ def _doc(text: str, levels: int = 1) -> list[str]:
     return [f'{pad}"""{first}', *(f"{pad}{line}".rstrip() for line in rest), f'{pad}"""']
 
 
-def _function_stub(binding: Binding, names: _Names) -> list[str]:
+def _function_stub(binding: Binding, names: Names) -> list[str]:
     name = python_name(binding.name)
     if not name.isidentifier():
         return []
-    versions = binding.versions or (binding,)
-    first = versions[0]
-    ways = [_way(v, names, exact=bool(binding.versions)) for v in versions]
-    if names.bridge.numpy and names.bridge.spreads(first):
-        if binding.versions:
-            ways += [_way(v, names, exact=True, arrays=True) for v in versions]
-        ways.append(_way(first, names, arrays=True))
-    elif binding.versions:
-        ways.append(_way(first, names))
-    ways = list(dict.fromkeys(ways))
+    if binding.kind in ("getter", "setter"):
+        return [_signature(binding, names, single(binding, names))]
+    ways = overloads(binding, names)
     if len(ways) == 1:
         cls = names.bridge.crossing.classes.get(binding.owner)
         bases = cls.look.bases if cls and cls.look else ()
         # A `Sequence` also accepts a slice, and returns a sequence for it.
         loose = name == "__getitem__" and any("Sequence[" in base for base in bases)
-        note = "  # type: ignore[override]" if loose else ""
-        return [_signature(binding, name, *ways[0], note=note)]
-    # The last overload accepts everything that the others do, since numbers and arrays of any dtype
-    # are `ArrayLike`. Type checkers report the overloads that have a different result type.
+        return [
+            _signature(binding, names, ways[0], note="  # type: ignore[override]" if loose else "")
+        ]
+    # Type checkers flag an overload when a later one overlaps with a different return type.
     note = "  # type: ignore[overload-overlap]"
+    fits = [
+        all(_fits(way.returns, later.returns) for later in ways[i:]) for i, way in enumerate(ways)
+    ]
     return [
-        _signature(binding, name, hints, returns, True, "" if returns == ways[-1][1] else note)
-        for hints, returns in ways
+        _signature(binding, names, way, True, "" if fit else note)
+        for way, fit in zip(ways, fits, strict=True)
     ]
 
 
-def _way(
-    binding: Binding, names: _Names, exact: bool = False, arrays: bool = False
-) -> tuple[tuple[str, ...], str]:
-    """The type hints of a function's parameters and result. With `exact`, arrays have specific
-    dtypes. With `arrays`, the hints are for broadcasting: arrays replace the numbers."""
-
-    def many(ty: Type) -> Type:
-        return Type("nd.ArrayN", (ty,)) if plain(ty).name in ELEMENTS and arrays else ty
-
-    params = [replace(p, type=many(p.type)) for _, p in binding.python_params]
-    hints = [names.hint(p.type) if exact else names.accepts(p) for p in params]
-    returns = names.hint(many(binding.function.returns))
-    if binding.kind == "class" and plain(binding.function.returns).name == binding.owner:
-        returns = "Self"
-    if look := binding.look:
-        ahead = int(binding.bound and binding.kind != "init")
-        for at in (look.rest, look.extra):
-            if at >= 0:  # `*args` is annotated with the type of one item
-                k = binding.order[at] - ahead
-                hints[k] = names.hint(plain(params[k].type).args[-1])
-        for at, hint in {} if arrays else look.hints.items():
-            if at == -1:
-                returns = hint
-            elif at >= ahead:
-                hints[binding.order[at] - ahead] = hint
-    return tuple(hints), returns
+def _fits(a: str, b: str) -> bool:
+    """Whether `a` and `b` match when `Any` in either hint acts as a wildcard."""
+    return any(re.fullmatch(re.escape(x).replace("Any", ".*"), y) for x, y in ((a, b), (b, a)))
 
 
 def _signature(
-    binding: Binding,
-    name: str,
-    hints: tuple[str, ...],
-    returns: str,
-    overload: bool = False,
-    note: str = "",
+    binding: Binding, names: Names, way: Overload, overload: bool = False, note: str = ""
 ) -> str:
-    pad = "    " if binding.owner else ""
+    name, pad = python_name(binding.name), "    " if binding.owner else ""
     params = []
-    for (_, p), hint in zip(binding.python_params, hints, strict=True):
-        default = f" = {literal(p.default) or '...'}" if p.default else ""
+    for k, ((_, p), hint) in enumerate(zip(binding.python_params, way.hints, strict=True)):
+        default = f" = {names.bridge.shown(p)}" if p.default and k not in way.given else ""
         params.append(f"{python_name(p.name)}: {hint}{default}")
-    params = binding.arrange(params)
+    params, returns = binding.arrange(params, way.this), way.returns
     if binding.kind == "class":
         params.insert(0, "cls")
     if name == "__exit__":
-        params = ["self", "*exception: object"]
-    elif name == "__array__" and params == ["self"] and returns.startswith("NDArray"):
-        params = ["self", "dtype: Any = None", "copy: bool | None = None"]
+        params = [way.this, "*exception: object"]
+    elif name == "__array__" and params == [way.this] and returns.startswith("NDArray"):
+        params += ["dtype: Any = None", "copy: bool | None = None"]
     elif name in ("__eq__", "__ne__"):
-        params = ["self", "other: object"]
-    if binding.kind == "init":
-        returns = "None"
+        params = [way.this, "other: object"]
     if name == "__next__":
         returns = returns.removesuffix(" | None")
     waits = "async " if binding.look and binding.look.waits else ""
@@ -631,7 +848,7 @@ def _signature(
     return "\n".join([*lines, *doc])
 
 
-def _protocol_stub(bridge: Bridge, trait: str, names: _Names) -> str:
+def _protocol_stub(bridge: Bridge, trait: str, names: Names) -> str:
     namespace, _, name = trait.rpartition(".")
     lines = ["@runtime_checkable", f"class {name}(Protocol):", *_doc(bridge.catalog.doc(trait))]
     for function, doc in _asks_for(bridge, trait):
@@ -643,7 +860,7 @@ def _protocol_stub(bridge: Bridge, trait: str, names: _Names) -> str:
         shown = [
             f"{python_name(p.name)}: "
             + (names.accepts(p) if trait in bridge.traits else names.hint(p.type))
-            + (f" = {literal(p.default) or '...'}" if p.default else "")
+            + (f" = {bridge.shown(p)}" if p.default else "")
             for p in params
         ]
         returns = names.hint(full(function.returns))
@@ -652,13 +869,13 @@ def _protocol_stub(bridge: Bridge, trait: str, names: _Names) -> str:
     return "\n".join(lines)
 
 
-def _class_stub(bridge: Bridge, cls: Class, names: _Names) -> list[str]:
+def _class_stub(bridge: Bridge, cls: Class, names: Names) -> list[str]:
     match cls.kind:
         case "error":
             base = ", ".join(base for _, base in _error_bases(bridge, cls))
             cases = cls.definition.cases
             variants = [case.name for case in cases if case.name]
-            lines = [f"class {cls.name}({base}):", *_doc(cls.doc)]
+            lines = [f"class {names.name(cls)}({base}):", *_doc(cls.doc)]
             if variants:
                 lines.append(f"    variant: Literal[{', '.join(map(json.dumps, variants))}]")
             shared = {
@@ -679,32 +896,41 @@ def _class_stub(bridge: Bridge, cls: Class, names: _Names) -> list[str]:
         case "enum":
             base = _enum_base(cls)
             numbered = issubclass(getattr(enum, base), int)
-            lines = [f"class {cls.name}({base}):", *_doc(cls.doc)]
+            lines = [f"class {names.name(cls)}({base}):", *_doc(cls.doc)]
             lines += [
                 f"    {_member(c)} = {i if numbered else json.dumps(c.name)}"
                 for i, c in enumerate(cls.definition.cases)
             ]
         case "record":
             lines = [*_record_stub(cls, cls.definition.cases[0], names, 0)]
+            if cls.is_tuple and any(constant.owner is cls for constant in bridge.constants):
+                # Type checkers count a `ClassVar` in a `NamedTuple` as a field.
+                lines[0] = lines[0].replace("class ", "class _")
+                lines += ["", f"class {names.name(cls)}(_{names.this(cls)}):", *_doc(cls.doc)]
         case "union":
-            lines = [f"class {cls.name}:", *_doc(cls.doc)]
+            lines = [f"class {names.name(cls)}:", *_doc(cls.doc)]
             for case in cls.definition.cases:
                 lines += _record_stub(cls, case, names, 1)
         case _:
-            bases = f"({', '.join(cls.look.bases)})" if cls.look and cls.look.bases else ""
-            lines = [f"class {cls.name}{bases}:", *_doc(cls.doc)]
+            lines = [f"class {names.name(cls)}{_bases(cls, names)}:", *_doc(cls.doc)]
     for constant in bridge.constants:
         if constant.owner is cls:
             name = constant.path.rpartition(".")[2]
             lines.append(f"    {name}: ClassVar[{names.hint(constant.type)}]")
     members = bridge.members(cls.path)
+    getters = {b.name for b in members if b.kind == "getter"}
     setters = {b.name for b in members if b.kind == "setter"}
+    attributes = set()
     for binding in sorted(members, key=lambda b: _place_in_class(b, members)):
         name = python_name(binding.name)
         if binding.kind == "getter" and binding.expression and binding.name in setters:
-            lines.append(f"    {name}: {names.hint(binding.function.returns)}")
-        elif binding.kind in ("getter", "setter"):
-            if not binding.expression or binding.kind == "getter":
+            way = single(binding, names)
+            if way.this == "self":
+                lines.append(f"    {name}: {way.returns}")
+                attributes.add(binding.name)
+                continue
+        if binding.kind in ("getter", "setter"):
+            if binding.name in getters - attributes:
                 lines.append("    @property" if binding.kind == "getter" else f"    @{name}.setter")
                 lines += _function_stub(binding, names)
         else:
@@ -717,6 +943,14 @@ def _class_stub(bridge: Bridge, cls: Class, names: _Names) -> list[str]:
     return lines if len(lines) > 1 else [f"{lines[0]} ..."]
 
 
+def _bases(cls: Class, names: Names) -> str:
+    """Parenthesized base-class list for `cls` (including `Generic[...]`), or `""` if none."""
+    bases = [*(cls.look.bases if cls.look else ())]
+    if "[" in (this := names.this(cls)):
+        bases.append(f"Generic{this.removeprefix(names.name(cls))}")
+    return f"({', '.join(bases)})" if bases else ""
+
+
 def _place_in_class(binding: Binding, members: list[Binding]) -> tuple[int, bool]:
     """Moves a property's setter right after the property."""
     at = members.index(binding)
@@ -727,27 +961,25 @@ def _place_in_class(binding: Binding, members: list[Binding]) -> tuple[int, bool
     return at, binding.kind == "setter"
 
 
-def _record_stub(cls: Class, case: Case, names: _Names, level: int) -> list[str]:
+def _record_stub(cls: Class, case: Case, names: Names, level: int) -> list[str]:
     pad = "    " * level
     look = cls.look
     if case.name:
-        name, doc, bases = _member(case), "", (cls.name,)
+        name, doc, bases = _member(case), "", f"({names.name(cls)})"
     else:
-        name, doc, bases = cls.name, cls.doc, look.bases if look else ()
-    lines = [
-        f"{pad}@dataclass{'(frozen=True)' if look and look.frozen else ''}",
-        f"{pad}class {name}{f'({chr(44).join(bases)})' if bases else ''}:",
-    ]
+        name, doc, bases = names.name(cls), cls.doc, _bases(cls, names)
+    lines = [f"{pad}class {name}{bases}:"]
+    if not cls.is_tuple:
+        lines.insert(0, f"{pad}@dataclass{'(frozen=True)' if look and look.frozen else ''}")
     lines += _doc(doc, level + 1)
     seen = False
-    for f in case.fields:
-        text = literal(f.default)
-        if not f.default:
-            default = " = field(kw_only=True)" if seen else ""
+    for f, default, late in _defaults(names.bridge, cls, case):
+        if default:
+            text = " = ..." if late else f" = {default}"
         else:
-            default = f" = {text}" if text and text != "[]" else " = ..."
-        seen |= bool(f.default)
-        lines.append(f"{pad}    {field_name(f.name)}: {names.hint(f.type)}{default}")
+            text = " = field(kw_only=True)" if seen else ""
+        seen |= bool(default)
+        lines.append(f"{pad}    {field_name(f.name)}: {names.field(cls, f.type)}{text}")
     if not case.fields and not doc:
-        lines[-1] += " ..."
+        lines.append(f"{pad}    ...")
     return lines

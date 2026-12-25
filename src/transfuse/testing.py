@@ -136,6 +136,9 @@ class _Blood:
         self._made: dict[tuple[str, int], Strategy] = {}
         self._around: list[str] = []
         """The enclosing types of the one being made, for `_LEVELS`."""
+        self._typed = False
+        """Whether generated scalars and lists need an explicit dtype to select a generic
+        version."""
 
     # Finding things in the module.
 
@@ -152,7 +155,7 @@ class _Blood:
         return place if function["kind"] == "init" else getattr(place, function["name"])
 
     def named(self, name: str) -> list[dict]:
-        """The functions called `name`. A generic function has one for each dtype."""
+        """Function entries named `name` (one per concrete version for a generic function)."""
         return [f for f in self.functions if name_of(f) == name]
 
     def call(self, function: dict, values: dict[str, Any]) -> Any:
@@ -185,7 +188,19 @@ class _Blood:
     # Making strategies.
 
     def arguments(self, name: str) -> dict[str, Strategy]:
-        found = [self._one(f) for f in self.named(name)]
+        return self._any_of(self.named(name))
+
+    def _any_of(self, versions: list[dict]) -> dict[str, Strategy]:
+        """A strategy for each parameter, combining all versions whose arguments can be
+        generated."""
+        found, reasons = [], []
+        for function in versions:
+            try:
+                found.append(self._one(function))
+            except TypeError as error:
+                reasons.append(str(error))
+        if not found:
+            raise TypeError(reasons[0])
         if len(found) == 1 and not found[0][1]:
             return found[0][0]
         # What one parameter can be depends on the others, so they are drawn together.
@@ -199,7 +214,11 @@ class _Blood:
     def _one(self, function: dict) -> tuple[dict[str, Strategy], Callable | None]:
         """A strategy for each parameter, and a test for all of them together, if there is one."""
         params = [p for p in function.get("params", []) if "type" in p]
-        strategies = {p["blood"]: self._parameter(p) for p in params}
+        typed, self._typed = self._typed, "types" in function
+        try:
+            strategies = {p["blood"]: self._parameter(p) for p in params}
+        finally:
+            self._typed = typed
         rest = _limit(strategies, function.get("requires", ""), vars(self.module))
         names = {p["name"]: p["blood"] for p in params}
 
@@ -218,9 +237,12 @@ class _Blood:
         if ty.name == "[]" and param.get("mode") == "mut":
             dims = param.get("dims", 0)
             return _arrays(element, dims or 1, strided=dims > 0)
-        if param.get("mode") == "mut" or importlib.util.find_spec("numpy") is None:
+        if param.get("mode") == "mut" or not _has_numpy():
             return self.make(ty)
-        return self.make(ty) | _arrays(element, 1, strided=False)
+        arrays = _arrays(element, 1, strided=False)
+        # An empty list has the default dtype, f64.
+        listed = not self._typed or element not in ("f32", "nd.Complex64", "nd.Complex128")
+        return self.make(ty) | arrays if listed else arrays
 
     def make(self, ty: Type) -> Strategy:
         """Values of a type. Raises a `TypeError` if they can't be generated."""
@@ -235,6 +257,8 @@ class _Blood:
             small = st.integers(max(low, -10), min(high, 10))
             return small | st.integers(low, high) | st.sampled_from([high, low])
         if name in _PLAIN:
+            if self._typed and name in ("f32", "nd.Complex64") and _has_numpy():
+                return _PLAIN[name].map(_dtype(name).type)
             return _PLAIN[name]
         if name in ("nd.DateTime64", "nd.TimeDelta64"):
             return _arrays(name, 1, strided=False).filter(len).map(lambda times: times[0])
@@ -267,8 +291,10 @@ class _Blood:
             return st.nothing()  # so lists are empty, and enums use their other variants
         if (key, level) not in self._made:
             self._around.append(key)
-            self._made[key, level] = self._own(key, self.types[key])
-            self._around.pop()
+            try:
+                self._made[key, level] = self._own(key, self.types[key])
+            finally:
+                self._around.pop()
         return self._made[key, level]
 
     def _several(self, container: Callable, args: tuple[Type, ...], **size: int) -> Strategy:
@@ -303,7 +329,10 @@ class _Blood:
     def _object(self, key: str, described: dict) -> Strategy:
         """Objects made with a class's constructor, skipping arguments that it rejects."""
         cls = self.place(described)
-        found = [f for f in self.functions if f["kind"] == "init" and self.place(f) is cls]
+        found = [
+            f for f in self.functions
+            if f["kind"] == "init" and self.place(f) is cls and f["makes"] == key
+        ]  # fmt: skip
         if not found:
             raise TypeError(f"a `{key}` has no constructor")
         if why := _outside(found[0]):
@@ -318,7 +347,7 @@ class _Blood:
                 hypothesis.reject()
 
         construct.__name__ = construct.__qualname__ = cls.__name__
-        return st.builds(construct, **self.arguments(name_of(found[0])))
+        return st.builds(construct, **self._any_of(found))
 
 
 def _type(text: str) -> Type:
@@ -353,17 +382,30 @@ def laid_out(values: Any, steps: int) -> Any:
     return base[every]
 
 
-def _arrays(element: str, dims: int, strided: bool) -> Strategy:
-    """Arrays of `dims` dimensions, or of any number for 0."""
+def _has_numpy() -> bool:
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _dtype(element: str) -> Any:
     import numpy as np
-    from hypothesis.extra import numpy as npst
 
     name = ELEMENTS[element]
     kinds = {"i": "int", "u": "uint", "f": "float"}
     unit = "[ns]" if name in ("datetime64", "timedelta64") else ""
-    dtype = np.dtype(re.sub(r"^([iuf])(?=\d)", lambda kind: kinds[kind[1]], name) + unit)
+    return np.dtype(re.sub(r"^([iuf])(?=\d)", lambda kind: kinds[kind[1]], name) + unit)
+
+
+def _arrays(element: str, dims: int, strided: bool) -> Strategy:
+    """Strategy for NumPy arrays with `dims` dimensions (1 to 3 dimensions when `dims` is 0)."""
+    import numpy as np
+    from hypothesis.extra import numpy as npst
+
     shapes = npst.array_shapes(min_dims=dims or 1, max_dims=dims or 3, min_side=0, max_side=5)
-    arrays = npst.arrays(dtype, shapes)
+    arrays = npst.arrays(_dtype(element), shapes)
     if not strided:
         return arrays
     apart = st.builds(laid_out, arrays, st.sampled_from([-1, 2, -2]))

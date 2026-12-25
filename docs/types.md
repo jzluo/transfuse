@@ -30,8 +30,8 @@
 | `python.Slice` | `slice` | `slice` |
 | `python.Object`, `python.Kept` | anything | the same object |
 
-A `mut` parameter that is a list, dict, set, dataclass or `nd` array is copied in, and its changes
-are copied back. Default values work, and so do keyword arguments.
+A list, dict, set, mutable dataclass or owned `nd` array passed to a `mut` parameter is copied in,
+and its changes are copied back. Default values and keyword arguments work as well.
 
 Something that can't cross is left out of the module. Asking for it raises an `AttributeError` that
 says why.

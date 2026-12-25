@@ -79,6 +79,11 @@ fn with_ref<T: std.Portable + std.Shareable + std.Storable, R>(page: u64, at: u6
     out
 }
 
+/// Calls `f` with the stored object at `(page, at)`, or with `other[0]` when `page` is 0.
+fn with_either<T: std.Portable + std.Shareable + std.Storable, R>(page: u64, at: u64, other: Vec<T>, f: T -> R from { f }) -> R {
+    if page == 0 { f(other[0]) } else { with_ref(page, at, f) }
+}
+
 // Empties the slot during mutation so a trap leaves it empty.
 fn with_mut<T: std.Portable + std.Shareable + std.Storable, R>(page: u64, at: u64, f: (mut T) -> R from { f }) -> R {
     let value = take<T>(page, at)
@@ -111,29 +116,54 @@ fn drop_place<T: std.Portable + std.Shareable + std.Storable>(page: u64, at: u64
 // Borrowing and consuming Blood-backed Python objects (usage counts live in runtime.c).
 
 /// Acquires argument `i` in `mode`, raising an exception on failure.
-fn take_object(tf: u64, i: u64, cls: u32, mode: u32, mut page: u64, mut at: u64) -> bool needs { Py } {
-    let why = Py.take_object(tf, i, cls, mode, mut page, mut at)
-    if why != 0 { let _ = unusable(tf, Py.arg(tf, i), cls, why) }
+fn take_object(tf: u64, i: u64, cls: u32, room: u32, mode: u32, mut page: u64, mut at: u64) -> bool needs { Py } {
+    let why = Py.take_object(tf, i, cls, room, mode, mut page, mut at)
+    if why != 0 { let _ = unusable(tf, Py.arg(tf, i), cls, room_def(room).name, why) }
     why == 0
 }
 
 /// Borrows a nested Blood-backed object until `Py.return_object` releases it.
-fn borrow_object(tf: u64, o: u64, cls: u32, mut page: u64, mut at: u64) needs { Py } fails { Stop } {
-    let why = Py.borrow_object(tf, o, cls, mut page, mut at)
-    if why != 0 { fail unusable(tf, o, cls, why) }
+fn borrow_object(tf: u64, o: u64, cls: u32, room: u32, mut page: u64, mut at: u64) needs { Py } fails { Stop } {
+    let why = Py.borrow_object(o, cls, room, mut page, mut at)
+    if why != 0 { fail unusable(tf, o, cls, room_def(room).name, why) }
 }
 
-/// Raises the error when `Py.take_object` rejects argument `i`.
+/// Raises an error when argument `i` can't be used. `rooms` maps each version to its expected
+/// room, and `left` is the bit mask of versions still allowed by earlier arguments.
 @export("tf_refuse_object")
-pub fn refuse_object(tf: u64, i: u64, cls: u32, why: i32) {
-    provide { Py } { let _ = unusable(tf, Py.arg(tf, i), cls, why) }
+pub fn refuse_object(tf: u64, i: u64, classes: [u32], rooms: [u32], left: u64, why: i32) {
+    provide { Py } {
+        let o = Py.arg(tf, i)
+        let names: Vec<str> = []
+        for k in 0..rooms.len {
+            let name = room_def(rooms[k]).name
+            if left >> k & 1 != 0 && !names.contains(name) { names.push(name) }
+        }
+        let more = std.u64.saturating_sub(names.len(), 4)
+        if more > 1 {
+            names = names.slice(0, 4)
+            names.push("$more others")
+        }
+        let _ = if why == 1 { not_a(tf, classes, o) } else {
+            unusable(tf, o, class_among(o, classes), std.text.join(names, " or "), why)
+        }
+    }
 }
 
-/// Raises the error for a non-zero `tf_use` status code from runtime.c.
-fn unusable(tf: u64, o: u64, cls: u32, why: i32) -> Stop needs { Py } {
-    let name = class_def(cls).name
+/// Base status code when an object's value is in an unexpected room (actual room index is added).
+const IN_OTHER_ROOM: i32 = 7
+
+/// Raises the error for a non-zero status code from runtime.c. `expected` names the type of value
+/// that `o` should have.
+fn unusable(tf: u64, o: u64, cls: u32, expected: str, why: i32) -> Stop needs { Py } {
+    if why >= IN_OTHER_ROOM {
+        let got = room_def((why - IN_OTHER_ROOM).to_u32()).name
+        Py.insist(tf, FUNCTIONS[Py.function(tf).to_u64()].count)
+        return refuse(tf, TYPE_ERROR, "expected ${expected}, got ${got}")
+    }
+    let name = class_def(cls).title
     raise(RUNTIME_ERROR, match why {
-        1 => return not_a(tf, cls, o),
+        1 => return not_a(tf, [cls], o),
         2 => "an earlier call consumed this ${name}",
         3 => "this ${name} was lost when a call that was changing it failed",
         4 => "this ${name} is in use by another call",

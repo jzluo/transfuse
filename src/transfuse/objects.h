@@ -189,6 +189,7 @@ uint64_t tfpy_known(uint32_t which)
 
 uint64_t tfpy_type_of(uint64_t o) { return TF_ID(Py_TYPE((PyObject *)(uintptr_t)o)); }
 uint64_t tfpy_flags_of(uint64_t o) { return PyType_GetFlags(Py_TYPE((PyObject *)(uintptr_t)o)); }
+bool tfpy_is_float(uint64_t o) { return PyFloat_Check((PyObject *)(uintptr_t)o); }
 const char *tfpy_format_of(const Py_buffer *view) { return view->format ? view->format : "B"; }
 
 void tfpy_release(void)

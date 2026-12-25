@@ -14,7 +14,7 @@ import subprocess
 import sys
 import sysconfig
 import tomllib
-from collections.abc import Generator, Mapping
+from collections.abc import Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -606,19 +606,27 @@ class _Build:
         name = self.source.name
         # `check` records the package in the store, which the queries below read.
         self._blood(self.api, "check")
-        items = []
-        for package in (name, *self.source.local):
-            flags = ("--sig", "--docs", "--outline", "--limit", "100000", "--json")
-            listing = json.loads(self._blood(self.api, "map", *flags, package))
-            if "sigs" not in listing:
-                raise self._failure(listing)
-            items += listing["sigs"]
-            # `sigs` only has the public items. A public type can have fields with private types.
-            items += [
-                item
-                for item in listing["outline"]
-                if item["visibility"] == "priv" and item["kind"] in TYPES
-            ]
+
+        def read(packages: Iterable[str]) -> list[dict]:
+            items = []
+            for package in packages:
+                flags = ("--sig", "--docs", "--outline", "--limit", "100000", "--json")
+                listing = json.loads(self._blood(self.api, "map", *flags, package))
+                if "sigs" not in listing:
+                    raise self._failure(listing)
+                items += listing["sigs"]
+                # `sigs` only has the public items. A public type can have fields with private
+                # types, and a public function's bounds can be private traits.
+                items += [
+                    item
+                    for item in listing["outline"]
+                    if item["visibility"] == "priv" and item["kind"] in (*TYPES, "trait")
+                ]
+            return items
+
+        here = (name, *self.source.local)
+        needed = {dep for text in self.source.manifests.values() for dep in dependency_names(text)}
+        others = sorted(needed - {*here, "std", *_bundled()})
 
         def show(names: list[str]) -> dict[str, str]:
             shown = json.loads(self._blood(self.api, "show", "--json", *names))
@@ -626,7 +634,7 @@ class _Build:
             items = shown.get("items", [shown] if "text" in shown else [])
             return {item["name"]: item["text"] for item in items}
 
-        return Catalog(items, show)
+        return Catalog(read(here), show, lambda: read(others))
 
     def _nothing(self, bridge: Bridge) -> BuildError:
         reasons = "".join(f"\n  {name}: {why}" for name, why in bridge.skipped.items())
@@ -816,7 +824,10 @@ def _refused(report: str, generated: list[tuple[str, int, str]], bridge: Bridge)
     everything = [block for _, blocks in parts for _, block in blocks]
     out: dict[str, str] = {}
     for file, blocks in parts:
-        pattern = rf"rejected ([^\n]*?) \([^\n]*?(?:at|in) {re.escape(file)}:(\d+)"
+        pattern = (
+            r"(?:rejected|unsupported(?: link:)?) ([^\n]*?) "
+            rf"\([^\n]*?(?:at|in) {re.escape(file)}:(\d+)"
+        )
         for reason, number in re.findall(pattern, report):
             before = [block for line, block in blocks if line <= int(number)]
             for binding in bridge.using(before[-1], everything) if before else ():

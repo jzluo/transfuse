@@ -432,6 +432,7 @@ const SLOT_EMPTY: u32 = 21
 const SLOT_ZEROS: u32 = 22
 const SLOT_NDARRAY: u32 = 23
 const SLOT_COMPLEX: u32 = 24
+const SLOT_DTYPE_NAME: u32 = 25 // the interned str "dtype"
 /// First of 16 cached NumPy dtype objects (indexed by element `code`).
 const SLOT_DTYPES: u32 = 32
 
@@ -663,22 +664,30 @@ pub fn release_arrays(mut arrays: [Array]) {
 /// into `shape` (empty accepts any rank) and returns the `Array` address, or 0 on error.
 @export("tf_lend_array")
 pub fn lend_array(tf: u64, o: u64, code: u32, exact: bool, mut shape: [u64]) -> u64 {
+    provide { Py } {
+        let at = Py.keep_array(tf)
+        if at != 0 && Py.fill_array(at, 1, tf, o, code, exact, mut shape) { at } else { 0 }
+    }
+}
+
+/// Fills `arrays[0]` for `lend_array`. It takes a slice so that the large `Array` isn't copied.
+@export("tf_fill_array")
+pub fn fill_array(mut arrays: [Array], tf: u64, o: u64, code: u32, exact: bool, mut shape: [u64]) -> bool {
     provide { Py, std.Unsafe } {
         provide { Library } {
-            let a = Array.empty(Py.arg_now(tf), exact)
+            let arg = Py.arg_now(tf)
+            arrays[0].arg = arg
+            arrays[0].writable = exact
             let ndim = if shape.len == 0 { -1 } else { shape.len.to_i32() }
-            if exact && !open_array(tf, a.arg, code, ndim, true) { return 0 }
+            if exact && !open_array(tf, arg, code, ndim, true) { return false }
             try {
-                a.take(tf, if exact { Py.arg(tf, a.arg) } else { o }, code, ndim)?
-                stake(tf, mut a)?
-                for i in 0..shape.len { shape[i] = a.len_at(i) }
-                let at = some(Py.keep_array(tf))?
-                a.later = std.ffi.Ptr.from_raw<Array>(at).read().later
-                std.ffi.MutPtr.from_raw<Array>(at).write(a)
-                at
+                arrays[0].take(tf, if exact { Py.arg(tf, arg) } else { o }, code, ndim)?
+                stake_all(tf, mut arrays)?
+                for i in 0..shape.len { shape[i] = arrays[0].len_at(i) }
+                true
             } catch { Stop { .. } => {
-                a.release()
-                0
+                arrays[0].release()
+                false
             } }
         }
     }
@@ -701,18 +710,13 @@ fn count_of(shape: [u64]) -> u64 {
     n
 }
 
-/// Copies `len` elements from lent array `at` into `into`, releasing the array unless it is
-/// writable (kept claimed until write-back).
+/// Copies `len` elements from the lent array `arrays[0]` into `into`, releasing the array unless it
+/// is writable (kept claimed until write-back).
 @export("tf_copy_array")
-pub fn copy_array(at: u64, into: u64, len: u64) -> bool {
+pub fn copy_array(mut arrays: [Array], into: u64, len: u64) -> bool {
     provide { Py, std.Unsafe } {
-        let place = std.ffi.MutPtr.from_raw<Array>(at)
-        let a = place.read()
-        if len > 0 { a.copy_to(into) }
-        if !a.writable {
-            a.release()
-            place.write(a)
-        }
+        if len > 0 { arrays[0].copy_to(into) }
+        if !arrays[0].writable { arrays[0].release() }
         true
     }
 }

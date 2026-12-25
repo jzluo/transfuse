@@ -1231,7 +1231,7 @@ class Crossing:
         if ndim == 0:
             yield "let shape = shape_at(from)"
         yield f"let out: Vec<{element}> = Vec.filled(count_of(shape), {_zero(element)})"
-        yield f"if !Grid.copy_{ELEMENTS[element.name]}(from, mut out) {{ fail Stop {{}} }}"
+        yield f"if !Grid.copy_{ELEMENTS[element.name]}(from, 1, mut out) {{ fail Stop {{}} }}"
         match ty.name:
             case "nd.Array1":
                 yield "nd.Array1.from_vec(move out)"

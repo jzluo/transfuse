@@ -2111,7 +2111,7 @@ def _grid_service(elements: list[str]) -> str:
             f"put_{name}(tf: u64, lender: i64, code: u32, xs: [{ty}], offset: u64, shape: [u64], "
             'strides: [i64]) -> u64 = "tf_put_grid"',
             f'address_{name}(xs: [{ty}]) -> u64 = "tf_address"',
-            f'copy_{name}(from: u64, mut into: [{ty}]) -> bool = "tf_copy_array"',
+            f'copy_{name}(from: u64, count: u64, mut into: [{ty}]) -> bool = "tf_copy_array"',
         ]
     # A layer for a `shareable` service must be usable from any thread.
     return "\n".join(["shareable extern service Grid {", *(f"    fn {op}" for op in ops), "}"])

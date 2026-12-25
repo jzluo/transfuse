@@ -21,15 +21,24 @@ struct Known {
     exact: u64
     /// Versions whose numeric kind fits every seen value (bool < int < float < complex).
     kinds: u64
+    /// The element type of the last array, or `NO_TYPE`.
+    last: u32
 }
 
-fn Known.among(left: u64) -> Known { Known { same: left, exact: left, kinds: left } }
+const NO_TYPE: u32 = 0xffff_ffff
+
+fn Known.among(left: u64) -> Known { Known { same: left, exact: left, kinds: left, last: NO_TYPE } }
 
 /// Updates `c` and `known` with the numbers in `o`, for type parameter `i`. `codes[k]` is its
 /// element type in version `k`, and `by` is a mask of the numeric type parameters linked to it.
 fn Choice.see(mut c: Choice, mut known: Known, o: u64, codes: [u32], i: u64, by: u64) needs { Py, std.Unsafe, Library } {
     if is_single(c.left) { return }
     let .Some(seen) = numbers_in(o, codes) else { return }
+    let is_array = !seen.plain && !is_kind(o, IS_LIST | IS_TUPLE)
+    if is_array {
+        if seen.code == known.last { return } // same dtype as previous array; masks unchanged
+        known.last = seen.code
+    }
     let exact: u64 = 0
     let kinds: u64 = 0
     for k in 0..codes.len {
@@ -42,7 +51,7 @@ fn Choice.see(mut c: Choice, mut known: Known, o: u64, codes: [u32], i: u64, by:
     if kinds != 0 { known.kinds = known.kinds & kinds }
     if seen.plain { return }
     let same = places_of(seen.code, codes)
-    if !is_kind(o, IS_LIST | IS_TUPLE) { known.same = known.same & same }
+    if is_array { known.same = known.same & same }
     // Ints, bools and float16 only count as an explicit dtype if a version has that type.
     if same != 0 { c.typed = c.typed | 1 << i }
     if rank(seen.code) >= 2 && seen.code != FLOAT16 { c.typed = c.typed | by }
@@ -57,18 +66,21 @@ fn open_array(tf: u64, i: u64, code: u32, ndim: i32, changes: bool) -> bool need
     is_open(o) || replace_arg(tf, i, opened(tf, o, code, ndim, changes))
 }
 
-/// Like `open_array`, for a list or tuple of arrays. A new tuple takes its place, so the caller's
-/// list doesn't change.
+/// Opens each array in a list or tuple argument `i` once, storing a new tuple in the argument slot
+/// so the caller's list is left unchanged.
 fn open_items(tf: u64, i: u64, code: u32, ndim: i32) -> bool needs { Py, std.Unsafe, Library } {
     let o = Py.arg(tf, i)
     if !is_kind(o, IS_LIST | IS_TUPLE) { return true }
     let items = Ref { at: Py.tuple_of(o) }
     defer (move items).drop()
     if !items.ok() { return false }
+    let ready: u64 = 0
+    while ready < items.len() && is_open(items.item(ready)) { ready += 1 }
+    if ready == items.len() { return replace_arg(tf, i, Ref.to(items.at)) }
     let out = Items.tuple(items.len())
     for k in 0..items.len() {
         let item = items.item(k)
-        out.add(if is_open(item) { Ref.to(item) } else { opened(tf, item, code, ndim, false) })
+        out.add(if k < ready || is_open(item) { Ref.to(item) } else { opened(tf, item, code, ndim, false) })
         if !out.ok { break }
     }
     replace_arg(tf, i, (move out).done())
@@ -77,7 +89,7 @@ fn open_items(tf: u64, i: u64, code: u32, ndim: i32) -> bool needs { Py, std.Uns
 /// Whether `o` can be used without opening it first: a buffer, `None`, or an exact `list`/`tuple`.
 /// List and tuple subclasses are excluded because their `__iter__` should run only once.
 fn is_open(o: u64) -> bool needs { Py } {
-    is_kind(o, IS_LIST | IS_TUPLE) && !is_kind(o, IS_HEAP_TYPE) || Py.is_buffer(o) != 0 || o == Py.known(NONE)
+    Py.is_buffer(o) != 0 || is_kind(o, IS_LIST | IS_TUPLE) && !is_kind(o, IS_HEAP_TYPE) || o == Py.known(NONE)
 }
 
 /// Opens `o` via DLPack, Arrow, or `__array__`, returning `o` unchanged if none apply. Snapshots
@@ -217,6 +229,7 @@ struct Seen {
 /// Detects the element type of a Python number, list, or array from any library, returning `.None`
 /// for non-numeric objects. `codes` lists the candidate element types to check first.
 fn numbers_in(o: u64, codes: [u32]) -> Option<Seen> needs { Py, std.Unsafe, Library } {
+    if dtype_among(o, codes) is .Some(code) { return .Some(Seen { code, plain: false }) }
     if plain_number(o) is .Some(code) { return .Some(Seen { code, plain: true }) }
     if is_kind(o, IS_LIST | IS_TUPLE) { return listed_numbers(o) }
     if Py.is_buffer(o) != 0 {
@@ -236,6 +249,22 @@ fn numbers_in(o: u64, codes: [u32]) -> Option<Seen> needs { Py, std.Unsafe, Libr
     if is_float(o) { return .Some(Seen { code: FLOAT64, plain: true }) }
     if is_a(o, Py.known(COMPLEX)) { return .Some(Seen { code: COMPLEX128, plain: true }) }
     dtype_in(o)
+}
+
+/// Returns a NumPy array's element type if it is in `codes` (faster than opening a buffer).
+fn dtype_among(o: u64, codes: [u32]) -> Option<u32> needs { Py } {
+    let kind = Py.slot(SLOT_NDARRAY)
+    if kind == 0 && Py.is_buffer(o) != 0 && is_numpy_loaded() { kind = numpy(SLOT_NDARRAY, c"ndarray") }
+    if kind != 0 && Py.type_of(o) == kind { // a subclass may override `dtype`
+        let known = Py.slot(SLOT_DTYPE_NAME)
+        let name = if known != 0 { known } else { settled(SLOT_DTYPE_NAME, interned("dtype")) }
+        let dtype = Ref { at: if name != 0 { Py.get(o, name) } else { 0 } }
+        defer (move dtype).drop()
+        // Compare pointers: NumPy usually reuses a single dtype object per type.
+        if dtype.ok() { for code in codes { if !is_moment(code) && dtype.at == dtype_of(code) { return .Some(code) } } }
+    }
+    if kind == 0 { Py.clear() } // `sys.modules` can have None for NumPy
+    .None
 }
 
 /// Element type for a plain Python `bool`, `int`, `float`, or `complex`.

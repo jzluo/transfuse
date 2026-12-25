@@ -148,6 +148,7 @@ shareable extern service Py {
     fn lock_claims() -> u64 = "tf_lock_claims"
     fn unlock_claims() = "tf_unlock_claims"
     fn keep_array(tf: u64) -> u64 = "tf_keep_array"
+    fn fill_array(at: u64, count: u64, tf: u64, o: u64, code: u32, exact: bool, mut shape: [u64]) -> bool = "tf_fill_array"
     fn new_memory(data: u64, size: u64, room: u32, page: u64, at: u64) -> u64 = "tf_new_memory"
     fn lend_memory(tf: u64, i: u64, data: u64, size: u64) -> u64 = "tf_lend_memory"
     fn lend(tf: u64, o: u64, code: u32, exact: bool, mut shape: [u64]) -> u64 = "tf_lend_array"

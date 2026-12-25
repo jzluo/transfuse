@@ -269,13 +269,18 @@ fn shared(def: ClassDef, move made: Ref) -> Ref needs { Py } {
     known
 }
 
-/// Builds a tuple of interned field-name strings for faster attribute access.
+/// An interned str, which is faster for attribute access.
+fn interned(name: str) -> Ref needs { Py } {
+    let at = put_str(name).give()
+    if at != 0 { Py.intern(mut at) }
+    Ref { at }
+}
+
+/// Builds a tuple of interned field names.
 fn names(fields: [str]) -> Ref needs { Py } {
     let out = Items.tuple(fields.len)
     for name in fields {
-        let at = put_str(name).give()
-        if at != 0 { Py.intern(mut at) }
-        out.add(Ref { at })
+        out.add(interned(name))
     }
     (move out).done()
 }

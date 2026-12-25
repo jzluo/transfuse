@@ -438,7 +438,8 @@ class Bridge:
             self.bindings.append(replace(binding, index=self._next_index(), rule=rule))
             return
         (name, bounds), *others = function.generics
-        elements = next((GENERIC_OVER[b] for b in GENERIC_OVER if b in bounds), None)
+        names = {bound.name for bound in bounds}
+        elements = next((GENERIC_OVER[b] for b in GENERIC_OVER if b in names), None)
         if others or elements is None:
             raise Unsupported("it is generic, without the bound `nd.Real` or `nd.Scalar`")
         versions = []
@@ -686,7 +687,9 @@ class Bridge:
             for k, p in enumerate(function.params)
             if p.name in words or function.generics and p.type.name != SERVICE
         )
-        generics = ", ".join(f"{name}: {' + '.join(some)}" for name, some in function.generics)
+        generics = ", ".join(
+            f"{name}: {' + '.join(map(str, some))}" for name, some in function.generics
+        )
         params = (function.params[k] for k in used)
         params = ", ".join(f"{raw(p.name)}: {raw_type(plain(p.type))}" for p in params)
 
@@ -1181,7 +1184,8 @@ class Bridge:
         )
         if binding.versions:
             at, name = self._pick(binding)
-            elements = GENERIC_OVER[next(b for b in GENERIC_OVER if b in function.generics[0][1])]
+            bounds = {bound.name for bound in function.generics[0][1]}
+            elements = GENERIC_OVER[next(b for b in GENERIC_OVER if b in bounds)]
             codes = ", ".join(_code(Type(e)) for e in elements)
             first, *others = binding.versions
             arms = [f"{i} => enter_{v.index}(o, args, keywords)," for i, v in enumerate(others, 1)]

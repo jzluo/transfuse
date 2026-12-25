@@ -103,7 +103,7 @@ class Function:
     needs: tuple[str, ...] = ()
     fails: tuple[str, ...] = ()
     requires: str = ""
-    generics: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    generics: tuple[tuple[str, tuple[Type, ...]], ...] = ()
     """Each type parameter and its bounds."""
     text: str = ""
 
@@ -255,11 +255,14 @@ def _type_atom(tokens: _Tokens) -> Type:
 
 def _list(tokens: _Tokens, closer: str, item) -> list:
     out = []
+    tokens.skip_newlines()
     while not tokens.take(closer):
         out.append(item(tokens))
+        tokens.skip_newlines()
         if not tokens.take(","):
             tokens.expect(closer)
             break
+        tokens.skip_newlines()
     return out
 
 
@@ -272,14 +275,14 @@ def _param(tokens: _Tokens) -> Param:
     return Param(name.removeprefix("r#"), ty, mode, default)
 
 
-def _bounded(tokens: _Tokens) -> tuple[str, tuple[str, ...]]:
+def _bounded(tokens: _Tokens) -> tuple[str, tuple[Type, ...]]:
     name = tokens.next()
     bounds = []
-    if tokens.take(":"):
-        bounds.append(tokens.next())
-        while tokens.take("+"):
-            tokens.take("?")
-            bounds.append(tokens.next())
+    while tokens.take("+" if bounds else ":"):
+        tokens.skip_newlines()
+        tokens.take("?")
+        bounds.append(_type_atom(tokens))
+        tokens.skip_newlines()
     return name, tuple(bounds)
 
 

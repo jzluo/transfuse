@@ -79,7 +79,9 @@ pub fn doubled(s: Shape) -> Shape {
     }
 }
 
-pub struct Pair<T> { pub first: T, pub second: T }
+pub struct Pair<
+    T, // shared field type
+> { pub first: T, pub second: T }
 pub fn swap_floats(p: Pair<f64>) -> Pair<f64> { Pair { first: p.second, second: p.first } }
 pub fn swap_words(p: Pair<str>) -> Pair<str> { Pair { first: p.second.clone(), second: p.first.clone() } }
 
@@ -206,3 +208,5 @@ pub fn apply(f: (mut Vec<i64>) -> ()) {}
 pub fn by_place(xs: Vec<Point>) -> Map<Point, u64> { Map.new() }
 pub fn borrow_out(c: Counter) -> view Counter { c }
 pub fn set_scalar(mut x: i64) { x += 1 }
+pub trait Follows<T> { fn follows(a: Self, b: T) -> bool }
+pub fn in_order<T: ?Discard + Follows<U>, U>(xs: [T], ys: [U]) -> bool { xs[0].follows(ys[0]) }

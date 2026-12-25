@@ -276,6 +276,7 @@ def test_threads_share_an_object():
         ("apply", "Python can't pass a"),
         ("by_place", "isn't hashable in Python"),
         ("set_scalar", "return the new value instead"),
+        ("in_order", "without the bound `nd.Real` or `nd.Scalar`"),
     ],
 )
 def test_what_cannot_cross_says_why(name, reason):

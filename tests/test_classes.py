@@ -171,6 +171,8 @@ def test_a_consumed_or_broken_object_cannot_be_used_again():
     assert shapes.sum(c, c) == 6
     with pytest.raises(RuntimeError, match="this Counter can't change since a call"):
         c.bump()
+    c.__init__(5)
+    assert c.bump() == 6
     c = Counter.at(3)
     with pytest.raises(IndexError):
         c.break_down()

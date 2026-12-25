@@ -872,6 +872,7 @@ int32_t tf_wrap_self(uint64_t tf, uint32_t cls, uint64_t page, uint64_t at)
     tf_drop(room, self->place);
     self->cls = (int)cls;
     self->place = (tf_place){page, at};
+    atomic_store(&self->stuck, 0);
     tf_take_scan(call, self);
     atomic_store(&self->users, 0);
     return TF_USABLE;
@@ -940,17 +941,18 @@ static int tf_use(PyObject *value, uint32_t cls, uint32_t mode)
         if (users == TF_CHANGING || (users > 0 && mode != TF_READ)) {
             return TF_IN_USE;
         }
-        if (object->place.page == 0) {
-            return TF_NEVER_MADE;
-        }
-        if (mode != TF_READ && atomic_load(&object->stuck)) {
-            return TF_IS_STUCK;
-        }
     } while (!atomic_compare_exchange_weak(&object->users, &users,
-                                           mode == TF_READ     ? users + 1
-                                           : mode == TF_CHANGE ? TF_CHANGING
-                                                               : TF_CONSUMED));
-    return TF_USABLE;
+                                           mode == TF_READ ? users + 1 : TF_CHANGING));
+    /* Other threads can update `place` and `stuck` until the lease is acquired. */
+    int why = object->place.page == 0                           ? TF_NEVER_MADE
+              : mode != TF_READ && atomic_load(&object->stuck) ? TF_IS_STUCK
+                                                                : TF_USABLE;
+    if (mode == TF_READ && why != TF_USABLE) {
+        atomic_fetch_sub(&object->users, 1);
+    } else if (mode != TF_READ && (why != TF_USABLE || mode == TF_CONSUME)) {
+        atomic_store(&object->users, why == TF_USABLE ? TF_CONSUMED : 0);
+    }
+    return why;
 }
 
 /* Acquires argument `i` for the duration of the call and records the loan. */

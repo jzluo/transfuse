@@ -231,6 +231,7 @@ def test_type_parameter_inferred_from_trait_bounds():
     with pytest.raises(TypeError, match="expected a float, got complex"):
         arrays.louder(a, 2j)
     assert arrays.called(lambda x: x / 3).tolist() == [1 / 3]
+    assert arrays.rarely(lambda x: x / 3).dtype == arrays.rare(1).dtype == np.complex128
     for name, unknown in ("unsaid", "T"), ("unsaid_title", "T"), ("unsaid_call", "N"):
         with pytest.raises(AttributeError, match=f"type parameter `{unknown}` can't be inferred"):
             getattr(arrays, name)

@@ -83,8 +83,9 @@ small.add(large)  # raises TypeError
 len(labels())  # 2
 ```
 
-An instance is never converted to another `T`; the remaining arguments in a call are converted to
-match its `T`, or rejected.
+An instance is never converted to a different type argument; the remaining arguments in a call are
+converted to match it, or rejected. In type hints, array element types become NumPy scalar types
+(such as `Track[np.float32]`), and other types use their Python type (such as `Track[str]`).
 
 ## Saying how something looks
 

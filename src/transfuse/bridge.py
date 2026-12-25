@@ -1810,7 +1810,9 @@ class Bridge:
     def _members(self, namespaces: list[str]) -> Iterator[str]:
         """Generate module and class member tables plus address lookups (`method_of`, `getter_of`,
         `setter_of`, `drop_of`). Classes with `__next__` or `__exit__` automatically receive a
-        self-returning `__iter__` or `__enter__` unless they already define one."""
+        self-returning `__iter__` or `__enter__` unless they already define one. Generic object
+        classes also get `__class_getitem__` so annotations like `Signal[np.float32]` work at
+        runtime."""
         methods, properties, entries, getters, setters = [], [], [], [], []
 
         def add(module: int, cls: int, name: str, entry: str, how: str, doc: str = "") -> None:
@@ -1832,6 +1834,8 @@ class Bridge:
             for cause, name in (("__next__", "__iter__"), ("__exit__", "__enter__")):
                 if cause in names and name not in names:
                     add(-1, i, name, "itself", "NO_ARGUMENTS")
+            if cls.kind == "object" and cls.definition.generics:
+                add(-1, i, "__class_getitem__", "alias", "ONE_ARGUMENT | OF_ITS_CLASS")
             add_all(-1, i, [b for b in members if b.kind not in ("getter", "setter")])
             sets = {b.name: b.index for b in members if b.kind == "setter"}
             for b in members:
@@ -1870,6 +1874,7 @@ class Bridge:
             f'@c_symbol("tf_{name}") fn {name}() -> std.ffi.CFn<{ty}>'
             for name, ty in entries.items()
         ]
+        lines.append('@c_symbol("Py_GenericAlias") fn alias() -> std.ffi.CFn<fn(u64, u64) -> u64>')
         yield "\n".join(["extern service Entries {", *indent(lines), "}"])
         yield "\n".join(["extern service Inner {", *(f"    fn {line}" for line in inner), "}"])
 

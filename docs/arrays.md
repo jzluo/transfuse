@@ -160,6 +160,10 @@ Other type parameters, such as `R`, are inferred from the trait bounds. If a dty
 `impl`, arguments are converted to the smallest supported dtype that can hold them without loss, so
 `sizes` also accepts real arrays.
 
+In the type stubs, a returned array usually has an exact dtype when all array arguments share one
+supported dtype and no scalar widens it. For lists, mixed dtypes, or other inputs, the stub falls
+back to `Any`.
+
 ## Arrays in use
 
 Blood assumes that an array isn't modified while it is being read. So a call claims its arrays, and

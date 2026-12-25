@@ -175,12 +175,17 @@ pub fn Signal.words(text: str) -> Signal<str> { Signal { inner: dsp.Signal.of(te
 """
 
 
-def test_a_generic_class_that_wraps_one_of_a_neighbour(folder):
+def _radio(folder):
+    """Writes the `dsp` and `radio` packages to a workspace and returns their parent directory."""
     _package(folder / "lib/dsp", "dsp", DSP)
     deps = ', deps: [Dep { name: "nd" }, Dep { name: "dsp" }]'
     _package(folder / "lib/radio", "radio", RADIO, deps)
     (folder / "workspace.blood").write_text('Workspace { members: ["lib/*"] }\n')
-    sys.path.insert(0, str(folder / "lib"))
+    return folder / "lib"
+
+
+def test_a_generic_class_wrapping_a_dependency_class(folder):
+    sys.path.insert(0, str(_radio(folder)))
     try:
         from radio import Signal, size
 

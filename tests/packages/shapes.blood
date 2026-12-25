@@ -84,6 +84,9 @@ pub struct Pair<
 > { pub first: T, pub second: T }
 pub fn swap_floats(p: Pair<f64>) -> Pair<f64> { Pair { first: p.second, second: p.first } }
 pub fn swap_words(p: Pair<str>) -> Pair<str> { Pair { first: p.second.clone(), second: p.first.clone() } }
+/// Has fields named after Python builtins.
+pub struct Tagged<T> { pub reading: T, pub r#type: str = "plain", pub classmethod: bool = true, pub list: i64 = 1 }
+pub fn tagged(x: f64) -> Tagged<f64> { Tagged { reading: x } }
 
 pub type Percent = u64 where self <= 100
 pub fn remaining(p: Percent) -> Percent {

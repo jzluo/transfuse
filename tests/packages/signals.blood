@@ -1,7 +1,7 @@
 /// Generic classes whose values stay in Blood.
 namespace signals
 
-/// The real numbers `R` that go with a number type.
+/// Maps a real or complex number type to its real component type `R`.
 pub trait Field<R> { fn size(a: Self) -> R }
 impl Field<f64> for f64 { fn size(a: f64) -> f64 { a.abs() } }
 impl Field<f32> for f32 { fn size(a: f32) -> f32 { a.abs() } }
@@ -67,11 +67,13 @@ impl<T: Field<R>, R: nd.Real> Loud for Signal<T> {
 }
 impl Loud for [f64] { fn loudness(a: [f64]) -> f64 { a[0].abs() } }
 pub fn Signal.first(s: Signal<nd.Complex64>) -> f32 { s.xs[0].re }
-/// How many samples two signals have.
+/// Returns sample `i`; broadcasts over array indices except on `Signal<str>`.
+pub fn Signal.at<N: std.Clone>(s: Signal<N>, i: i64) -> N { s.xs[i.to_u64()].clone() }
+/// Returns the combined sample count of two signals.
 pub fn Signal.__or__<N, M>(a: Signal<N>, b: Signal<M>) -> u64 { a.xs.len() + b.xs.len() }
 pub fn Signal.__ior__<N: std.Copy>(move a: Signal<N>, b: Signal<N>) -> Signal<N> { (move a).joined(b) }
 
-// Other places for a signal.
+// Signals in containers, options, and records.
 
 /// One signal for each sample.
 pub fn Signal.split<N: std.Copy>(s: Signal<N>) -> Vec<Signal<N>> {
@@ -114,13 +116,13 @@ pub fn Spectrum.weighted<T: Field<R> + nd.Scalar + std.Copy, R: nd.Real>(s: Spec
 }
 /// Lends its numbers to Python, since no function changes a spectrum.
 pub fn Spectrum.sizes<R: nd.Real>(s: Spectrum<R>) -> nd.View1<R> { nd.View1.from_slice(s.sizes) }
-/// The two objects decide together.
+/// Requires both `Spectrum<R>` and `Signal<T>` to select the version.
 pub fn Spectrum.of<T: Field<R> + std.Copy, R: nd.Real>(s: Spectrum<R>, other: Signal<T>) -> bool {
     s.sizes.len() == other.xs.len() && s.sizes[0].to_f64() == other.xs[0].size().to_f64()
 }
 
 pub fn Spectrum.__pow__(s: Spectrum<f64>, by: f64 = 2.0) -> Spectrum<f64> { Spectrum { sizes: [x.pow(by) for x in s.sizes] } }
-/// The numbers of both.
+/// Concatenates `xs` and `s.sizes`.
 pub fn extended<R: nd.Real + std.Copy>(xs: nd.View1<R>, s: Spectrum<R> = Spectrum { sizes: [] }) -> nd.Array1<R> {
     let all = xs.to_vec()
     for x in s.sizes { all.push(x.clone()) }
@@ -171,12 +173,12 @@ pub fn Shelf.new<T: nd.Scalar + std.Copy>(key: nd.View1<T>, thing: python.Kept) 
 pub fn Shelf.last<N>(s: Shelf<N>) -> python.Kept requires s.things.len() > 0 { s.things[s.things.len() - 1].1 }
 pub fn Shelf.clear<N>(mut s: Shelf<N>) { s.things = [] }
 
-/// Values in values.
+/// A generic Blood-backed container that can hold other Blood-backed objects.
 pub struct Pile<T> { priv items: Vec<T> }
 pub fn Pile.of(s: Signal<f64>) -> Pile<Signal<f64>> { Pile { items: [Signal { xs: s.xs.clone(), rate: s.rate, gain: s.gain }] } }
 pub fn Pile.top<N>(move p: Pile<N>) -> N fails { NotFound } { p.items.pop()? }
 pub fn Pile.put<N>(mut p: Pile<N>, move x: N) { p.items.push(move x) }
-/// Each pile makes a deeper one, which has to end somewhere.
+/// Wraps `p` in another `Vec`, which would never end without the nesting limit.
 pub fn Pile.deeper<N>(move p: Pile<N>) -> Pile<Vec<N>> { Pile { items: [p.items] } }
 
 // Not callable from Python.

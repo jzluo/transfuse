@@ -34,6 +34,12 @@ pub fn copy2(a: nd.View2<f64>, by_columns: bool = false) -> nd.Array2<f64> {
     if by_columns { a.to_column_major() } else { a.to_array() }
 }
 pub fn copy3(a: nd.ViewN<u8>) -> nd.ArrayN<u8> { a.to_array() }
+/// Returns 0, 1, ... as a column-major array with the given shape.
+pub fn counted(move shape: Vec<u64>) -> nd.ArrayN<f64> {
+    let n = nd.product(shape)
+    nd.ArrayN.from_columns(move shape, [i.to_f64() for i in 0..n])
+}
+pub fn recount(mut a: nd.ArrayN<f64>) { a = counted(a.shape().to_vec()) }
 pub fn flipped(a: nd.View2<nd.Complex64>) -> nd.View2<nd.Complex64> { a.transpose() }
 pub fn mask(a: nd.View1<f64>, above: f64) -> nd.Array1<bool> {
     let out: Vec<bool> = []

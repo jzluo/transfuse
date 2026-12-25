@@ -257,7 +257,8 @@ pub fn ViewN.to_vec<T: std.Copy>(v: ViewN<T>) -> Vec<T> {
     out
 }
 
-pub fn ViewN.to_array<T: std.Copy>(v: ViewN<T>) -> ArrayN<T> { ArrayN { data: v.to_vec(), shape: v.shape.clone() } }
+/// A row-major copy.
+pub fn ViewN.to_array<T: std.Copy>(v: ViewN<T>) -> ArrayN<T> { ArrayN.from_vec(v.shape.clone(), v.to_vec()) }
 
 /// An owned one-dimensional array.
 pub struct Array1<T> {
@@ -343,19 +344,26 @@ pub fn Array2.into_vec<T>(move a: Array2<T>) -> Vec<T> {
     data
 }
 
-/// An owned array of any number of dimensions, with the last axis varying fastest.
+/// An owned array of any number of dimensions, row-major or column-major.
 pub struct ArrayN<T> {
     priv data: Vec<T>
     priv shape: Vec<u64>
+    priv by_columns: bool
 }
 
+/// Takes the elements with the last axis varying fastest.
 pub fn ArrayN.from_vec<T>(move shape: Vec<u64>, move data: Vec<T>) -> ArrayN<T> requires data.len() == product(shape) {
-    ArrayN { data: move data, shape: move shape }
+    ArrayN { data: move data, shape: move shape, by_columns: false }
+}
+
+/// Takes the elements with the first axis varying fastest.
+pub fn ArrayN.from_columns<T>(move shape: Vec<u64>, move data: Vec<T>) -> ArrayN<T> requires data.len() == product(shape) {
+    ArrayN { data: move data, shape: move shape, by_columns: true }
 }
 
 pub fn ArrayN.filled<T: std.Copy>(move shape: Vec<u64>, x: T) -> ArrayN<T> {
     let n = product(shape)
-    ArrayN { data: Vec.filled(n, x.clone()), shape: move shape }
+    ArrayN { data: Vec.filled(n, x.clone()), shape: move shape, by_columns: false }
 }
 
 pub fn ArrayN.ndim<T>(a: ArrayN<T>) -> u64 { a.shape.len() }
@@ -369,25 +377,32 @@ pub fn ArrayN.set<T: std.Copy>(mut a: ArrayN<T>, index: [u64], x: T) { a.data[a.
 priv fn ArrayN.position<T>(a: ArrayN<T>, index: [u64]) -> u64 {
     let at: u64 = 0
     check_index(a.shape, index)
-    for k in 0..index.len() { at = at * a.shape[k] + index[k] }
+    let n = index.len()
+    for i in 0..n {
+        let k = if a.by_columns { n - 1 - i } else { i }
+        at = at * a.shape[k] + index[k]
+    }
     at
 }
 
 pub fn ArrayN.view<T>(a: ArrayN<T>) -> ViewN<T> {
-    let strides: Vec<i64> = Vec.filled(a.ndim(), 1)
-    for k in 1..a.ndim() {
-        let axis = a.ndim() - 1 - k
-        strides[axis] = strides[axis + 1] * a.shape[axis + 1].to_i64()
+    let n = a.ndim()
+    let strides: Vec<i64> = Vec.filled(n, 1)
+    for i in 1..n {
+        let (k, faster) = if a.by_columns { (i, i - 1) } else { (n - 1 - i, n - i) }
+        strides[k] = strides[faster] * a.shape[faster].to_i64()
     }
     ViewN { data: a.data, offset: 0, shape: a.shape.clone(), strides: move strides }
 }
 
+/// Every element, in memory order: column-major for `from_columns`, and row-major otherwise.
 pub fn ArrayN.as_slice<T>(a: ArrayN<T>) -> [T] { a.data }
 
 pub fn ArrayN.as_mut_slice<T>(mut a: ArrayN<T>) -> [T] { a.data.view_of_mut() }
 
+/// Every element, in memory order.
 pub fn ArrayN.into_vec<T>(move a: ArrayN<T>) -> Vec<T> {
-    let ArrayN { data, shape } = move a
+    let ArrayN { data, shape, by_columns } = move a
     data
 }
 

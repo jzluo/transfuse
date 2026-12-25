@@ -74,6 +74,9 @@ Returning an `nd.Array1`, `Array2` or `ArrayN` gives a NumPy array in the same m
 one isn't copied: NumPy uses Blood's memory directly, and frees it when the array is gone. A small
 one is copied, since that is quicker.
 
+Use `ArrayN` if the number of dimensions varies or is more than two. Its elements are in row-major
+order, or in column-major order if it was made with `ArrayN.from_columns`.
+
 A method that returns a view into its object gives a read-only array backed directly by the object's
 memory. This only happens if no function takes that type as `mut` or `move`. Otherwise the array is
 a copy.

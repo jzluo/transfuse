@@ -343,6 +343,17 @@ def test_a_returned_array_belongs_to_python(shape):
     np.testing.assert_array_equal(arrays.copy3(n), n)
 
 
+@pytest.mark.parametrize("shape", [(), (3,), (0, 3), (3, 4), (2, 0, 4), (2, 3, 4), (30, 40, 5)])
+def test_a_returned_array_in_column_major_order(shape):
+    expected = np.arange(float(np.prod(shape))).reshape(shape, order="F")
+    a = arrays.counted(shape)
+    np.testing.assert_array_equal(a, expected, strict=True)
+    assert a.flags.f_contiguous and a.flags.owndata == (a.size < 1000)  # a large one isn't copied
+    changed = np.zeros(shape)
+    arrays.recount(changed)
+    np.testing.assert_array_equal(changed, expected)
+
+
 def test_a_returned_array_is_freed():
     a = np.ones((1000, 1000))
     unit = 1 if sys.platform == "darwin" else 1024

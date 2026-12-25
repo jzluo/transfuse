@@ -308,6 +308,7 @@ def test_elements_that_a_function_refuses():
         (lambda: arrays.wave(np.array(["a"])), TypeError, "got an array of <U1"),
         (lambda: arrays.wave(np.ones(3), "a"), TypeError, "'k': expected a float, got str"),
         (lambda: arrays.wave(np.ones(3), 1, 2, 3), TypeError, "takes 3 arguments but 4 were"),
+        (lambda: arrays.wave(np.ones(3), by=2), TypeError, "unexpected keyword argument 'by'"),
         (lambda: arrays.is_even(np.array([2, -1])), OverflowError, "out of range for uint32"),
         (lambda: arrays.is_even(np.ones(2)), TypeError, "expected an array of uint32"),
     ],

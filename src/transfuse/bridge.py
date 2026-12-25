@@ -1225,9 +1225,8 @@ class Bridge:
             f"let tf = open(mut call, {index}, mut given)",
             "let out: u64 = 0",
             f"if matched(tf, {index}, mut given, o, args, keywords) {{",
-            *indent(inside),
+            *indent([*inside, *spread]),
             "}",
-            *spread,
             "Frame.end(tf, out)",
         ]
         constants = [_constant(f"WANTED_{index}", "Wanted", wanted)] if wanted else []

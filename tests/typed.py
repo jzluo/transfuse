@@ -114,5 +114,6 @@ assert_type((magnitudes(c8), magnitudes(c16)), tuple[NDArray[np.float32], NDArra
 assert_type((cumulative(f4), cumulative(c8)), tuple[NDArray[np.float64], NDArray[Any]])
 assert_type((arrays.total([f4]), arrays.total([[1j]])), tuple[Any, Any])
 assert_type(arrays.sizes([np.ones((2, 3)), [[1.0]]]), list[tuple[int, int]])
+no_axis: np.exceptions.AxisError = arrays.NoAxis(message="there is no axis 2")
 assert_type(arrays.lengths([1.0], (1, 2), more=(1.0,)), list[int])
 assert_type(arrays.lowest([[1.0]], {"a": 1.0}, None, arrays.Level.Off()), NDArray[Any])

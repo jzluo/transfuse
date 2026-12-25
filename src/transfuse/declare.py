@@ -72,6 +72,7 @@ def prelude(bridge: Bridge) -> str:
         "import builtins as _b, dataclasses as _d, enum as _e",
         "def _late(i): return lambda: _value(i)",
         *([_TUPLES] if any(cls.is_tuple for cls in bridge.crossing.classes.values()) else []),
+        *(["import importlib as _i"] if any("_i.import_module(" in part for part in parts) else []),
     ]
     return "\n".join([*head, *parts]) + "\n"
 

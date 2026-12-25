@@ -2,8 +2,10 @@
 
 import os
 import resource
+import subprocess
 import sys
 import time
+from pathlib import Path
 
 import arrays
 import numpy as np
@@ -273,6 +275,21 @@ def test_arrays_inside_other_values():
         arrays.sizes([small, large])
     assert sys.getrefcount(small) == users
     assert arrays.sizes([np.ones((2, 3))]) == [(2, 3)]
+
+
+def test_dataclass_repr_formats_arrays_in_fresh_process():
+    """Checks a dataclass's `repr()` in a process where NumPy hasn't formatted an array before."""
+    path = str(Path(__file__).parent / "packages")
+    code = f"import sys; sys.path.insert(0, {path!r}); import transfuse, arrays; "
+    code += "print(arrays.split([1.0, 2.0], at=2.0))"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert done.stdout == "Split(low=array([1.]), high=array([2.]), at=2.0)\n", done.stderr
+
+
+def test_error_can_subclass_external_exception():
+    with pytest.raises(np.exceptions.AxisError, match="there is no axis 2") as caught:
+        arrays.length(np.ones((2, 3)), 2)
+    assert type(caught.value) is arrays.NoAxis
 
 
 def test_arrays_inside_a_named_tuple():

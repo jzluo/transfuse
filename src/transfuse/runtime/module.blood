@@ -141,7 +141,7 @@ fn full_name(home: str, below: str) -> str { if below.is_empty() { home.clone() 
 /// Creates the root module and all submodules, returning them in a Python list.
 fn add_modules(root: u64, home: str) -> Ref needs { Py, Entries, std.Unsafe } {
     let out = Items.list(MODULES.to_u64())
-    out.add(if add_functions(root, 0) { Ref.to(root) } else { Ref { at: 0 } })
+    out.add(if add_functions(root, 0) && add_builtins(root) { Ref.to(root) } else { Ref { at: 0 } })
     for i in 1..MODULES {
         if !out.ok { break }
         let def = module_def(i)
@@ -161,11 +161,15 @@ fn add_functions(o: u64, i: u32) -> bool needs { Py, Entries, std.Unsafe } {
     true
 }
 
+/// Sets `__builtins__`, which modules written in Python already have. Dataclass methods run with
+/// their module's globals, and imports from C code, such as NumPy's, expect `__builtins__` there.
+fn add_builtins(o: u64) -> bool needs { Py } { set_attribute(o, "__builtins__", Ref.to(Py.builtins())) }
+
 fn submodule(def: ModuleDef, i: u32, name: str, parent: u64) -> Ref needs { Py, Entries, std.Unsafe } {
     let key = put_str(name)
     let made = Ref { at: if key.ok() { Py.new_module(key.at) } else { 0 } }
     let last = try { def.name.rfind(".")? + 1 } catch { std.NotFound { .. } => 0 }
-    let ok = made.ok() && add_functions(made.at, i)
+    let ok = made.ok() && add_functions(made.at, i) && add_builtins(made.at)
         && (def.doc.is_empty() || set_attribute(made.at, "__doc__", put_str(def.doc)))
         && set_attribute(parent, part(def.name, last, def.name.len()), Ref.to(made.at))
         && Py.put_item(Py.modules(), key.at, made.at) == 0

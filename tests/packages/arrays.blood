@@ -216,11 +216,17 @@ pub fn joined(s: Split) -> nd.Array1<f64> {
     for x in s.high.as_slice() { all.push(x) }
     nd.Array1.from_vec(move all)
 }
+pub fn length(a: nd.ViewN<f64>, axis: u64) -> u64 fails { NoAxis } {
+    if axis >= a.ndim() { fail NoAxis { message: "there is no axis $axis" } }
+    a.shape()[axis]
+}
 pub fn sizes(all: Vec<nd.Array2<f64>>) -> Vec<(u64, u64)> { [(a.rows(), a.cols()) for a in all] }
 
 /// Linear interpolation between points, which are stored in Blood.
 pub struct Curve { priv points: nd.Array2<f64> }
 pub struct ValueError { pub message: str }
+/// @python class NoAxis(numpy.exceptions.AxisError)
+pub struct NoAxis { pub message: str }
 
 pub fn Curve.new(points: nd.View2<f64>) -> Curve fails { ValueError } {
     for i in 1..points.rows() {

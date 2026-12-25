@@ -342,10 +342,22 @@ def run_tests(source: Source, arguments: list[str]) -> int:
         return _Build(source, work, current()).test(arguments)
 
 
+def _blood_stores() -> dict[Path, list[Path]]:
+    """Workspace stores in Blood's cache, grouped by each workspace's parent folder."""
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    folder = Path(os.environ.get("BLOOD_CACHE_DIR") or Path(cache, "blood"))
+    stores: dict[Path, list[Path]] = {}
+    for origin in folder.glob("v1/ws/*/origin"):
+        workspace = Path(json.loads(origin.read_text(encoding="utf-8"))["physical_path"])
+        stores.setdefault(workspace.parent, []).append(origin.parent)
+    return stores
+
+
 def clear_cache() -> None:
     """Delete every cached build."""
     import fcntl
 
+    stores = _blood_stores()
     # Match only folders with the 16-character hex suffix added by `_work_folder`.
     for lock in cache_folder().glob(f"*-{'[0-9a-f]' * 16}/lock"):
         with lock.open() as file:
@@ -356,6 +368,8 @@ def clear_cache() -> None:
                     shutil.rmtree(path)
                 elif path != lock:
                     path.unlink()
+            for store in stores.get(lock.parent.resolve(), []):
+                shutil.rmtree(store)
 
 
 def _work_folder(source: Source) -> Path:

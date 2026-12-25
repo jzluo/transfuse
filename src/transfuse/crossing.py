@@ -252,6 +252,11 @@ class Class:
         """Whether this class is a `NamedTuple`."""
         return self.look is not None and "NamedTuple" in self.look.bases
 
+    @property
+    def is_frozen(self) -> bool:
+        """Whether instances are immutable (`NamedTuple` or frozen dataclass)."""
+        return self.is_tuple or self.look is not None and self.look.frozen
+
 
 class Crossing:
     def __init__(self, catalog: Catalog, package: str, additions: Additions):
@@ -482,6 +487,11 @@ class Crossing:
             raise Unsupported(f"`{path}` is marked `@python skip`")
         if look and look.kind != "class":
             raise LookError(f"{path}: `@python {look.source}` can't describe this type")
+        for case in definition.cases:
+            names = [f.name for f in case.fields if not f.private]
+            for name, other in zip(names, map(field_name, names), strict=True):
+                if name != other and other in names:
+                    raise Unsupported(f"Python would call both `{name}` and `{other}` `{other}`")
         named = look is not None and "NamedTuple" in look.bases
         if look and (look.frozen or named) and kind != "record":
             only = "only a struct with public fields that can all cross can be"

@@ -98,6 +98,7 @@ impl Sized2 for Place {
     fn size(p: Place) -> u64 { 2 }
     fn grown(p: Place, by: u64) -> Place { Place { x: p.x + by.to_i64(), y: p.y + by.to_i64() } }
 }
+pub fn shift(mut p: Place) { p.x += 1 }
 
 /// The lowest and the highest value.
 /// @python class Range(NamedTuple)

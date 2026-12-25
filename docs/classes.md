@@ -189,7 +189,7 @@ s.range().high  # 5.0
 ```
 
 In a `NamedTuple`, fields with defaults must come last and field names can't start with `_`. A
-function can't take a `NamedTuple` as `mut`, since it isn't mutable.
+function can't take a `NamedTuple` or a frozen dataclass as `mut`, since neither is mutable.
 
 ## Traits
 

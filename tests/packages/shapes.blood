@@ -214,4 +214,6 @@ pub fn by_place(xs: Vec<Point>) -> Map<Point, u64> { Map.new() }
 pub fn borrow_out(c: Counter) -> view Counter { c }
 pub fn set_scalar(mut x: i64) { x += 1 }
 pub trait Follows<T> { fn follows(a: Self, b: T) -> bool }
+pub struct Kind { pub class: str, pub class_: str }
+pub fn kind() -> Kind { Kind { class: "a", class_: "b" } }
 pub fn in_order<T: ?Discard + Follows<U>, U>(xs: [T], ys: [U]) -> bool { xs[0].follows(ys[0]) }

@@ -130,8 +130,6 @@ def test_named_tuple_struct():
     assert found.width == 2.0 and looks.Range.UNIT == looks.Range(0) == (0, 1)
     assert looks.numbered([found, (again := looks.Range(1, 5))]) == {found: 0, again: 1}
     assert pickle.loads(pickle.dumps(found)) == found < again
-    with pytest.raises(AttributeError, match="can't see a change to it; return the new value"):
-        looks.widen  # noqa: B018
     with pytest.raises(TypeError, match="expected a Range, got tuple"):
         looks.numbered([(1.0, 2.0)])
 
@@ -139,6 +137,12 @@ def test_named_tuple_struct():
         pass
 
     assert type(Wide.upto(2)) is Wide and Wide.upto(2).width == 2
+
+
+@pytest.mark.parametrize("name", ["shift", "widen"])
+def test_mut_parameter_rejects_frozen_dataclass_and_named_tuple(name):
+    with pytest.raises(AttributeError, match="can't see a change to it; return the new value"):
+        getattr(looks, name)
 
 
 def test_named_tuple_defaults_and_nesting():

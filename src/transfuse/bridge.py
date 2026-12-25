@@ -712,8 +712,8 @@ class Bridge:
                 return "slice"
             if kind == "object":
                 return kind
-            is_tuple = kind == "record" and crossing.register(ty).is_tuple
-            if kind not in ("list", "map", "set", "record", "array") or ty.name == "[]" or is_tuple:
+            frozen = kind == "record" and crossing.register(ty).is_frozen
+            if kind not in ("list", "map", "set", "record", "array") or ty.name == "[]" or frozen:
                 raise Unsupported("Python can't see a change to it; return the new value instead")
             crossing.check_in(ty)
             crossing.check_out(ty)

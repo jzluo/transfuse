@@ -499,7 +499,8 @@ def test_an_array_is_opened_once(dtype):
 
 @pytest.mark.parametrize("dtype", ["f4", "f8"])
 def test_mut_array_is_opened_once(dtype):
-    for change in tensors.clear, lambda given: tensors.fill(given, 0.0):
+    pen = tensors.Pen(np.dtype(dtype).type(0))
+    for change in tensors.clear, lambda given: tensors.fill(given, 0.0), pen.fill:
         a = np.ones(2, dtype)
         tensor = Tensor(a)
         change(tensor)

@@ -91,6 +91,9 @@ pub fn preferred<T: nd.Scalar + std.Copy>(a: nd.View1<T>, b: Option<nd.Array1<T>
 pub fn clear_row(mut a: nd.Array2<f64>, i: u64) { for j in 0..a.cols() { a.set(i, j, 0.0) } }
 pub fn sizes(all: Vec<nd.Array1<f64>>) -> Vec<u64> { [a.len() for a in all] }
 pub fn clear<T: nd.Scalar + std.Copy>(mut a: nd.Array1<T>) { for i in 0..a.len() { a.set(i, nd.Scalar.from_f64(0.0)) } }
+pub struct Pen<T> { priv x: T }
+pub fn Pen.new<T: nd.Scalar + std.Copy>(x: T) -> Pen<T> { Pen { x: x.clone() } }
+pub fn Pen.fill<T: nd.Scalar + std.Copy>(p: Pen<T>, mut a: nd.Array1<T>) { for i in 0..a.len() { a.set(i, p.x.clone()) } }
 pub fn fill<T: nd.Scalar + std.Copy>(mut a: [T], layout: nd.Layout1, x: T) {
     for i in 0..layout.len { a[layout.at(i)] = x.clone() }
 }

@@ -657,16 +657,19 @@ pub fn release_arrays(mut arrays: [Array]) {
     provide { Py, std.Unsafe } { for a in mut arrays { a.release() } }
 }
 
-/// Borrows an array until generated code copies its elements (or until call end if `exact` is
-/// true for write-back). Writes axis lengths into `shape` (empty accepts any rank); returns the
-/// `Array` address or 0 on error.
+/// Borrows `o` into a call-owned `Array` until generated code copies its elements. When `exact` is
+/// true (a `mut` argument), the array stays claimed until the call ends, and a foreign array is
+/// stored back into the argument slot so reads and write-back share memory. Writes axis lengths
+/// into `shape` (empty accepts any rank) and returns the `Array` address, or 0 on error.
 @export("tf_lend_array")
 pub fn lend_array(tf: u64, o: u64, code: u32, exact: bool, mut shape: [u64]) -> u64 {
     provide { Py, std.Unsafe } {
         provide { Library } {
             let a = Array.empty(Py.arg_now(tf), exact)
+            let ndim = if shape.len == 0 { -1 } else { shape.len.to_i32() }
+            if exact && !open_array(tf, a.arg, code, ndim, true) { return 0 }
             try {
-                a.take(tf, o, code, if shape.len == 0 { -1 } else { shape.len.to_i32() })?
+                a.take(tf, if exact { Py.arg(tf, a.arg) } else { o }, code, ndim)?
                 stake(tf, mut a)?
                 for i in 0..shape.len { shape[i] = a.len_at(i) }
                 let at = some(Py.keep_array(tf))?

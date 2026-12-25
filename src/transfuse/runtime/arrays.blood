@@ -9,8 +9,10 @@ const DTYPES: [str; 16] = [
     "complex64", "complex128", "datetime64[ns]", "timedelta64[ns]",
 ]
 const INT64: u32 = 3
+const FLOAT16: u32 = 8
 const FLOAT64: u32 = 10
 const BOOL: u32 = 11
+const COMPLEX128: u32 = 13
 const DATETIME: u32 = 14
 /// Sentinel `Wanted.code` for a Python `str` lent as UTF-8 bytes (not an array element type).
 const TEXT: u32 = 16
@@ -582,9 +584,6 @@ fn Array.take_tensor(mut a: Array, tf: u64, o: u64, code: u32, ndim: i32) -> boo
         if Py.occurred() == 0 { return false }
         fail retold(tf)
     }
-    if a.writable && is_unsaid(tensor.at) {
-        fail refuse(tf, VALUE_ERROR, "the array's library doesn't report whether it is writable; pass a NumPy array that shares its memory")
-    }
     a.take(tf, tensor.at, code, ndim)?
     true
 }
@@ -592,6 +591,9 @@ fn Array.take_tensor(mut a: Array, tf: u64, o: u64, code: u32, ndim: i32) -> boo
 /// Borrows an array of rank `ndim` (or any rank if negative). Read-only inputs are losslessly
 /// converted if their dtype differs; writable inputs must already match.
 fn Array.take(mut a: Array, tf: u64, o: u64, code: u32, ndim: i32) needs { Py, std.Unsafe, Library } fails { Stop } {
+    if a.writable && is_unsaid(o) {
+        fail refuse(tf, VALUE_ERROR, "the array's library doesn't report whether it is writable; pass a NumPy array that shares its memory")
+    }
     if !a.writable && ndim == 1 && is_kind(o, IS_LIST | IS_TUPLE) {
         a.read_list(tf, o, code)?
         return

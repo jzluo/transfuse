@@ -63,7 +63,7 @@ fn has_axes(o: u64) -> bool needs { Py } {
 fn is_array(o: u64) -> bool needs { Py } {
     if has_axes(o) { return true }
     if is_float(o) || is_kind(o, IS_INT) || has(o, c"ndim") { return false }
-    has(o, c"__dlpack__") || has(o, c"__arrow_c_array__") || has(o, c"__arrow_c_stream__")
+    Py.tensor_at(o) != 0 || has(o, c"__dlpack__") || has(o, c"__arrow_c_array__") || has(o, c"__arrow_c_stream__")
 }
 
 fn get_f64(tf: u64, o: u64) -> f64 needs { Py } fails { Stop } {
@@ -362,7 +362,7 @@ fn take_stand_in(tf: u64, i: u64, optional: bool, methods: [std.ffi.CStr]) -> bo
     let o = Py.arg(tf, i)
     if o == 0 { return true }
     if optional && o == Py.known(NONE) {
-        Py.leave_out(tf, i)
+        Py.set_arg(tf, i, 0)
         return true
     }
     for method in methods {

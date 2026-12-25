@@ -145,6 +145,74 @@ def test_a_generic_function_picks_a_version():
         arrays.scaled(1.0, np.ones(2, complex))
 
 
+DTYPES = "? b h i q B H I Q e f d F D".split()
+
+
+def chosen(*given):
+    """Returns the expected dtype for a generic `nd.Scalar` function called with `given`."""
+    plain = (bool, int, float, complex)
+    typed = {np.result_type(x).char for x in given if type(x) not in plain}
+    return np.result_type(*given, *([] if typed & {*"fdFD"} else [np.float64]))
+
+
+@pytest.mark.parametrize("first", DTYPES)
+def test_generic_dtype_follows_result_type(first):
+    a = np.ones(2, first)
+    for second in DTYPES:
+        one = np.dtype(second).type(1)
+        for b in (one, np.array(one)):
+            assert arrays.raised(a, b).dtype == chosen(first, second), second
+        assert arrays.raised([a[0], a[1]], one).dtype == chosen(first, second), second
+        for third in "h", "f", "D":
+            made = arrays.raised(a, one, np.dtype(third).type(1))
+            assert made.dtype == chosen(first, second, third), (second, third)
+        for number in (True, 2, 2.0, 2j):
+            made = arrays.raised(a, number, c=one)
+            assert made.dtype == chosen(first, number, second), (number, second)
+            np.testing.assert_array_equal(made, [number + 2] * 2)
+    for number in (True, 2, 2.0, 2j):
+        assert arrays.raised(a, number).dtype == chosen(first, number), number
+    assert arrays.raised(a, 1, None).dtype == chosen(first)
+    assert arrays.raised(a.astype(a.dtype.newbyteorder()), 1).dtype == chosen(first)
+
+
+def test_list_argument_uses_asarray_dtype():
+    small = np.float32(1)
+    for a in [1.0, 2.0], [1, 2], (True,), [], [small, small], [small, 2.0], [1, 2j], [1e300]:
+        for b in 1, 2j, small, np.complex64(1), np.float64(1):
+            assert arrays.raised(a, b).dtype == chosen(np.asarray(a), b), (a, b)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_mut_array_fixes_generic_dtype(dtype):
+    a = np.ones(3, dtype)
+    arrays.raise_all(a, np.ones(3, np.float32))
+    arrays.raise_all(a[:2], [1, 2])
+    np.testing.assert_array_equal(a, np.array([3, 4, 2], dtype))
+    if dtype != np.complex128:
+        with pytest.raises(TypeError, match=f"expected .* of {dtype.__name__}, got .*complex128"):
+            arrays.raise_all(a, np.ones(3, complex))
+    with pytest.raises(TypeError, match="got an array of int64"):
+        arrays.raise_all(np.ones(3, int), a)
+
+
+def test_generic_dtype_selected_from_nested_values():
+    def lowest(row=1.0, named=1, low=1, high=1.0, level=1):
+        lists = [[np.float32(2)], [np.float32(row)]] if row == 1.0 else [[np.float32(2)], [row]]
+        band = arrays.Band("some", (low, high))
+        return arrays.lowest(lists, {"a": 1, "b": named}, band, arrays.Level.At(level))
+
+    large = np.float64(3)
+    made = lowest()
+    assert made.dtype == np.float32 and made.tolist() == [2, 1, 1, 1, 1, 1]
+    assert lowest(row=large).tolist() == [2, 3, 1, 1, 1, 1]
+    for part in "row", "named", "low", "high", "level":
+        assert lowest(**{part: large}).dtype == np.float64, part
+    assert arrays.lowest([], {}, None, arrays.Level.Off()).dtype == np.float64
+    between = arrays.Level.Between(1, np.float32(2))
+    assert arrays.lowest([], {}, None, between).dtype == np.float32
+
+
 def test_arrays_inside_other_values():
     parts = arrays.split(np.array([1.0, 5.0, 2.0]), 3.0)
     assert (parts.low.tolist(), parts.high.tolist(), parts.at) == ([1.0, 2.0], [5.0], 3.0)

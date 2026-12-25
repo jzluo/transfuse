@@ -23,10 +23,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .bridge import Binding, Bridge
-from .crossing import field_name, member_name, plain, python_name
+from .crossing import field_name, is_layout, member_name, plain, python_name
 from .manifest import around, strings
 from .services import SERVICE, service_of
-from .signature import Param, Type
+from .signature import Type
 
 if TYPE_CHECKING:
     from .build import Source
@@ -138,7 +138,7 @@ def _function(bridge: Bridge, binding: Binding, types: dict[str, dict]) -> dict:
 def _params(binding: Binding) -> list[tuple[dict, Type]]:
     """The parameters in Python, starting with `self`, and the Blood type of each."""
     params = binding.function.params
-    shown = [(k, p) for k, p in enumerate(params) if not _is_layout(params, k)]
+    shown = [(k, p) for k, p in enumerate(params) if not is_layout(params, k)]
     names = [python_name(p.name) for _, p in binding.python_params]
     ways = _ways(binding.arrange(names))
     if len(shown) > len(names):  # the object of a method
@@ -156,16 +156,10 @@ def _params(binding: Binding) -> list[tuple[dict, Type]]:
             described |= {"service": service_of(ty), "default": bool(p.default)}
         else:
             described["type"] = str(ty)
-        if k + 1 < len(params) and _is_layout(params, k + 1):
+        if k + 1 < len(params) and is_layout(params, k + 1):
             described["dims"] = int(plain(params[k + 1].type).name[-1])
         out.append(({key: value for key, value in described.items() if value}, ty))
     return out
-
-
-def _is_layout(params: tuple[Param, ...], k: int) -> bool:
-    """Whether a parameter is the layout of the slice before it, which isn't visible in Python."""
-    ty = plain(params[k].type).name
-    return ty in ("nd.Layout1", "nd.Layout2") and k > 0 and plain(params[k - 1].type).name == "[]"
 
 
 def _ways(arranged: list[str]) -> dict[str, str]:

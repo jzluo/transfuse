@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import keyword
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 
 from .additions import Additions
 from .catalog import FLOATS, INTS, SCALARS, Catalog
 from .look import Look, LookError
-from .signature import UNIT, Case, Definition, Type, raw, raw_path, raw_type
+from .signature import UNIT, Case, Definition, Param, Type, raw, raw_path, raw_type
 
 HOST_ERRORS = {
     "std.sys.IoError": ".Os",
@@ -127,6 +127,9 @@ _FORMS = {
 NEEDS = "Py, Grid"
 """Services required by generated bridge functions: runtime APIs and typed array helpers."""
 
+LOOKS = "Py, std.Unsafe, Library"
+"""Services required by generated helpers that inspect arguments to choose a generic version."""
+
 MAX_NESTING = 8
 
 
@@ -179,6 +182,12 @@ def member_name(name: str) -> str:
 def plain(ty: Type) -> Type:
     """The type without borrowing."""
     return plain(ty.args[0]) if ty.name in ("view", "move") else ty
+
+
+def is_layout(params: Sequence[Param], k: int) -> bool:
+    """Whether `params[k]` is a hidden `nd.Layout1`/`nd.Layout2` for the preceding slice."""
+    ty = plain(params[k].type).name
+    return ty in ("nd.Layout1", "nd.Layout2") and k > 0 and plain(params[k - 1].type).name == "[]"
 
 
 def is_bytes(ty: Type) -> bool:
@@ -765,9 +774,9 @@ class Crossing:
             return True
         return ty.name not in ("[]", *_STUCK) and (self.moves(ty) or self._gives(ty))
 
-    def _helper(self, prefix: str, ty: Type) -> tuple[str, bool]:
+    def _helper(self, prefix: str, of: Type | str) -> tuple[str, bool]:
         """The name of a generated function, and whether it still has to be generated."""
-        key = (prefix, str(ty))
+        key = (prefix, str(of))
         new = key not in self._helpers
         name = self._helpers.setdefault(key, f"{prefix}_{len(self._helpers)}")
         return name, new
@@ -1139,9 +1148,93 @@ class Crossing:
             case _:
                 yield "out"
 
+    # Choosing a version of a generic function.
+
+    def weigh(
+        self, types: Sequence[Type], o: str, by: int, changes: bool = False, depth: int = 0
+    ) -> list[str]:
+        """Blood statements that update `Choice` `c` for Python value `o`, whose concrete type per
+        version is in `types`. `by` is the bit mask of the type parameters that these depend on,
+        and `changes` is true for `mut` parameters."""
+        types = [plain(ty) for ty in types]
+        first = types[0]
+        if all(ty == first for ty in types):
+            return []
+        numbers = [innermost(ty) for ty in types]
+        if all(ty.name in ELEMENTS for ty in numbers):
+            codes = ", ".join(str([*ELEMENTS].index(ty.name)) for ty in numbers)
+            return [f"c.{'pin' if changes else 'see'}({o}, [{codes}], {by})"]
+        if any((ty.name, len(ty.args)) != (first.name, len(first.args)) for ty in types):
+            return []
+        kind, items = self.kind(first), f"items{depth}"
+        if kind in ("record", "union", "either"):
+            return [f"{self._weigher(types, by)}(mut c, {o})"]
+        item = f"{items}.item(i{depth})"
+        each = {
+            "option": [o],
+            "box": [o],
+            "tuple": [f"{items}.item({i})" for i in range(len(first.args))],
+            "map": [f"Py.tuple_at({item}, {i})" for i in range(2)],
+            **dict.fromkeys(("list", "set", "fixed"), [item]),
+        }.get(kind)
+        if each is None:
+            return []
+        inside = []
+        for e, parts in zip(each, zip(*(ty.args for ty in types), strict=True), strict=True):
+            inside += self.weigh(parts, e, by, depth=depth + 1)
+        match kind:
+            case _ if not inside:
+                return []
+            case "option":
+                return [f"if {o} != Py.known(NONE) {{", *indent(inside), "}"]
+            case "box":
+                return inside
+            case "tuple":
+                return _weigh_items(depth, f"items_in({o})", len(first.args), inside)
+            case "map":
+                return _weigh_items(depth, f"pairs_in({o})", -1, inside)
+        return _weigh_items(depth, f"items_in({o})", -1, inside)
+
+    def _weigher(self, types: Sequence[Type], by: int) -> str:
+        """Generates a helper that runs `weigh` over a struct's or enum's fields, and returns its
+        name."""
+        name, new = self._helper("weigh", f"{', '.join(map(str, types))} by {by}")
+        if new:
+            first, body = types[0], []
+            kind = self.kind(first)
+            for i, cases in enumerate(zip(*map(self.cases, types), strict=True)):
+                inside = []
+                for k, fields in enumerate(zip(*(case.fields for case in cases), strict=True)):
+                    e = "o" if kind == "either" else f"items0.item({k})"
+                    inside += self.weigh([f.type for f in fields], e, by, depth=1)
+                if inside and kind != "either":
+                    cls = self.register(first.name).index + (1 + i if kind == "union" else 0)
+                    inside = _weigh_items(0, f"fields_in(o, {cls})", len(cases[0].fields), inside)
+                body += inside
+            head = f"priv fn {name}(mut c: Choice, o: u64) needs {{ {LOOKS} }} {{"
+            self._texts[name] = "\n".join([head, *indent(body), "}"])
+        return name
+
     def helpers(self) -> list[str]:
         """The generated functions, to call after everything that uses them has been generated."""
         return list(self._texts.values())
+
+
+def innermost(ty: Type) -> Type:
+    """Returns the element type of an array, slice, `Vec` or nested fixed-size array, or `ty`
+    itself."""
+    if ty.name == "[;]":
+        return innermost(ty.args[0])
+    return plain(ty.args[0]) if ty.name in ("Vec", "[]", *VIEWS, *ARRAYS) else ty
+
+
+def _weigh_items(depth: int, source: str, count: int, inside: list[str]) -> list[str]:
+    """Emits code running `inside` over each item of `source`, or once when `count >= 0` matches
+    its length."""
+    items, i = f"items{depth}", f"i{depth}"
+    head = f"if {items}.len() == {count} {{" if count >= 0 else f"for {i} in 0..{items}.len() {{"
+    drop = f"(move {items}).drop()"
+    return [f"let {items} = {source}", head, *indent(inside), "}", drop]
 
 
 def _put_scalar(ty: str, value: str) -> str:

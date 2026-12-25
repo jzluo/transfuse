@@ -540,7 +540,7 @@ fn open_tensor(o: u64, code: u32, ndim: i32) -> Ref needs { Py, std.Unsafe, Libr
 pub fn assignable(o: u64) -> u64 {
     provide { Py, std.Unsafe } {
         provide { Library } {
-            let tensor = if Py.is_buffer(o) != 0 { Ref { at: 0 } } else { open_tensor(o, FLOAT64, -1) }
+            let tensor = if Py.tensor_at(o) != 0 { Ref.to(o) } else if Py.is_buffer(o) != 0 { Ref { at: 0 } } else { open_tensor(o, FLOAT64, -1) }
             let seen = if tensor.ok() { asarray(tensor.at) } else if Py.occurred() != 0 { Ref { at: 0 } } else { Ref.to(o) }
             (move tensor).drop()
             (move seen).give()

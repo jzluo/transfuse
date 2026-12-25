@@ -95,6 +95,30 @@ pub fn scaled<T: nd.Real + nd.Scalar + std.Copy>(by: T, a: nd.View1<T>) -> nd.Ar
     nd.Array1.from_vec(move out)
 }
 
+/// Adds `b` to each element of `a`, and `c` if it is given.
+pub fn raised<T: nd.Scalar + std.Copy>(a: nd.View1<T>, b: T, c: Option<T> = .None) -> nd.Array1<T> {
+    let more = b.add(c ?? nd.Scalar.from_f64(0.0))
+    nd.Array1.from_vec([a.at(i).add(more) for i in 0..a.len()])
+}
+pub fn raise_all<T: nd.Scalar + std.Copy>(mut a: [T], in_a: nd.Layout1, by: nd.View1<T>) {
+    for i in 0..in_a.len { a[in_a.at(i)] = a[in_a.at(i)].add(by.at(i)) }
+}
+pub struct Band<T> { pub name: str, pub edges: (T, T) }
+pub enum Level<T> { Off, At(T), Between { low: T, high: T } }
+/// The first number of each list, the values by name, and the low ends of the band and the level.
+pub fn lowest<T: nd.Real + nd.Scalar + std.Copy>(lists: Vec<Vec<T>>, named: Map<str, T>, band: Option<Band<T>>, level: Level<T>) -> nd.Array1<T> {
+    let out: Vec<T> = []
+    for xs in lists { out.push(xs[0].clone()) }
+    for name in named.keys_view() { if named.lookup(name) is .Some(x) { out.push(x) } }
+    if band is .Some(some) { out.push(some.edges.0.clone()) }
+    match level {
+        .Off => {}
+        .At(x) => { out.push(x.clone()) }
+        .Between { low, .. } => { out.push(low.clone()) }
+    }
+    nd.Array1.from_vec(move out)
+}
+
 // Arrays inside other values.
 
 pub struct Split { pub low: nd.Array1<f64>, pub high: nd.Array1<f64>, pub at: f64 }

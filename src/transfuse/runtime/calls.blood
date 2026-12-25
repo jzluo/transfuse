@@ -95,7 +95,6 @@ extern service Slow {
     fn refuse_object(tf: u64, i: u64, cls: u32, why: i32) = "tf_refuse_object"
     fn spread_over(tf: u64, first: u64, mut arrays: [Array], wanted: [Wanted], code: u32, mut spread: [Spread]) -> bool = "tf_spread_over"
     fn end_spread(mut arrays: [Array], mut spread: [Spread], ok: bool) -> u64 = "tf_end_spread"
-    fn pick(@ptr args: [u64], count: u64, positional: u64, keywords: u64, at: u64, name: std.ffi.CStr, codes: [u32]) -> u32 = "tf_pick"
     fn values(tf: u64, i: u64) -> u64 = "tf_values"
     fn set_up(root: u64) -> bool = "tf_set_up"
 }
@@ -266,9 +265,10 @@ fn use_object(tf: u64, i: u64, cls: u32, mut page: u64, mut at: u64) -> bool nee
     why == 0
 }
 
-/// Selects the concrete overload index for a generic function.
-fn picked(args: [u64], keywords: u64, at: u64, name: std.ffi.CStr, codes: [u32]) -> u32 needs { Py, Slow } {
-    Slow.pick(args, args.len + count_named(keywords), args.len, keywords, at, name, codes)
+/// Returns `version` from `tf_pick_*`, reporting the trap if selection trapped and returned 0.
+fn picked(tf: u64, version: u64) -> u64 needs { Py, Frame, Slow } {
+    let _ = checked(tf, version != 0)
+    version
 }
 
 /// Finishes a property setter call, converting a Python result to CPython's 0/-1 convention.

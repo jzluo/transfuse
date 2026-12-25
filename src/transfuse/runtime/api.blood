@@ -116,7 +116,7 @@ shareable extern service Py {
     fn arg_now(tf: u64) -> u64 = "tf_arg_now"
     fn function(tf: u64) -> u32 = "tf_function"
     fn owner(tf: u64) -> u64 = "tf_owner"
-    fn leave_out(tf: u64, i: u64) = "tf_leave_out"
+    fn set_arg(tf: u64, i: u64, o: u64) = "tf_set_arg"
     fn flags(tf: u64) -> i32 = "tf_flags"
     fn method_name(tf: u64) -> u64 = "tf_method_name"
     fn is_callback(tf: u64) -> bool = "tf_is_callback"
@@ -225,6 +225,8 @@ const IS_TUPLE: u64 = 1 << 26
 const IS_BYTES: u64 = 1 << 27
 const IS_STR: u64 = 1 << 28
 const IS_DICT: u64 = 1 << 29
+/// `Py_TPFLAGS_HEAPTYPE`, which is set for all classes defined in Python.
+const IS_HEAP_TYPE: u64 = 1 << 9
 
 fn is_kind(o: u64, flags: u64) -> bool needs { Py } { Py.flags_of(o) & flags != 0 }
 

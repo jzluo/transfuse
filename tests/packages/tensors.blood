@@ -64,6 +64,7 @@ pub fn accumulate(mut into: [f64], at: nd.Layout1, from_: nd.View1<f64>) {
 // A numeric function, which also accepts arrays, and one for several dtypes.
 
 pub fn wave(x: f64, k: f64 = 1.0) -> f64 { (x * k).sin() }
+pub fn larger<T: nd.Real + nd.Scalar + std.Copy>(x: T, y: T) -> T { if x.less(y) { y.clone() } else { x.clone() } }
 pub fn total<T: nd.Scalar + std.Copy>(a: nd.View1<T>) -> T {
     let t: T = nd.Scalar.from_f64(0.0)
     for i in 0..a.len() { t = t.add(a.at(i)) }
@@ -72,5 +73,21 @@ pub fn total<T: nd.Scalar + std.Copy>(a: nd.View1<T>) -> T {
 
 // Arrays that are copied in both directions.
 
+pub fn weighted<T: nd.Scalar + std.Copy>(a: nd.View1<T>, b: nd.View1<T>) -> T requires a.len() == b.len() {
+    let t: T = nd.Scalar.from_f64(0.0)
+    for i in 0..a.len() { t = t.add(a.at(i).mul(b.at(i))) }
+    t
+}
+/// Returns `b` if given, otherwise copies `a`.
+pub fn preferred<T: nd.Scalar + std.Copy>(a: nd.View1<T>, b: Option<nd.Array1<T>>) -> nd.Array1<T> {
+    if b is .Some(x) { return x.clone() }
+    a.to_array()
+}
 pub fn clear_row(mut a: nd.Array2<f64>, i: u64) { for j in 0..a.cols() { a.set(i, j, 0.0) } }
 pub fn sizes(all: Vec<nd.Array1<f64>>) -> Vec<u64> { [a.len() for a in all] }
+pub fn clear<T: nd.Scalar + std.Copy>(mut a: nd.Array1<T>) { for i in 0..a.len() { a.set(i, nd.Scalar.from_f64(0.0)) } }
+pub fn fill<T: nd.Scalar + std.Copy>(mut a: [T], layout: nd.Layout1, x: T) {
+    for i in 0..layout.len { a[layout.at(i)] = x.clone() }
+}
+pub fn last<T: nd.Scalar + std.Copy>(all: Vec<nd.Array1<T>>) -> nd.Array1<T> requires all.len() > 0 { all[all.len() - 1].clone() }
+pub fn second<T: nd.Scalar + std.Copy>(pair: (nd.Array1<T>, nd.Array1<T>)) -> nd.Array1<T> { pair.1.clone() }

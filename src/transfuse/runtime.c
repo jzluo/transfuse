@@ -914,7 +914,8 @@ uint64_t tf_arg(uint64_t tf, uint64_t i)
     return TF_ID(TF_CALL(tf)->given[i]);
 }
 
-void tf_leave_out(uint64_t tf, uint64_t i) { TF_CALL(tf)->given[i] = NULL; }
+/* Replaces argument `i` with `o` (or NULL if 0); caller must keep `o` alive for the call. */
+void tf_set_arg(uint64_t tf, uint64_t i, uint64_t o) { TF_CALL(tf)->given[i] = TF_OBJECT_OF(o); }
 
 /* Increments and returns the recursion nesting depth for `tf`. */
 int32_t tf_deeper(uint64_t tf) { return ++TF_CALL(tf)->nesting; }

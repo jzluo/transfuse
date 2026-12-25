@@ -1,0 +1,273 @@
+// Selecting the version of a generic function that matches a call's arguments.
+//
+// Candidate versions are tracked as a bit mask ordered from smallest to largest numeric types;
+// each argument involving a type parameter narrows the mask.
+namespace transfuse_bridge
+
+@derive(Copy)
+struct Choice {
+    /// Bit mask of candidate versions still available.
+    left: u64
+    /// Versions matching every seen array's dtype without conversion.
+    same: u64
+    /// Those whose types hold every number seen so far without loss.
+    exact: u64
+    /// Versions whose numeric kind fits every seen value (bool < int < float < complex).
+    kinds: u64
+    /// Bit mask of numeric type parameters constrained by an explicit float32/float64/complex dtype
+    /// (plain Python scalars, bools, integers, and float16 don't count).
+    typed: u64
+}
+
+fn Choice.among(left: u64) -> Choice { Choice { left, same: left, exact: left, kinds: left, typed: 0 } }
+
+/// Whether remaining arguments can't change the chosen version.
+fn Choice.is_made(c: Choice) -> bool { is_single(c.left) || is_single(c.left & c.exact) }
+
+/// Updates the choice with numbers in `o`. `codes` gives the element type for each version, and `by`
+/// is the bit mask of the type parameters that it depends on.
+fn Choice.see(mut c: Choice, o: u64, codes: [u32], by: u64) needs { Py, std.Unsafe, Library } {
+    if c.is_made() { return }
+    let .Some(seen) = numbers_in(o, codes) else { return }
+    let exact: u64 = 0
+    let kinds: u64 = 0
+    for i in 0..codes.len {
+        if rank(seen.code) > rank(codes[i]) { continue }
+        kinds = kinds | 1 << i
+        if seen.plain || casts(seen.code, codes[i]) { exact = exact | 1 << i }
+    }
+    if !seen.plain && !is_kind(o, IS_LIST | IS_TUPLE) { c.same = c.same & places_of(seen.code, codes) }
+    c.exact = c.exact & exact
+    c.kinds = c.kinds & kinds
+    if !seen.plain && rank(seen.code) >= 2 && seen.code != FLOAT16 { c.typed = c.typed | by }
+}
+
+/// Converts argument `i` to an array if it comes from another array library or defines `__array__`,
+/// storing it back so the call doesn't convert it twice. Returns false if conversion raises (using
+/// `(code, ndim)` in type-error messages). `changes` is true for a `mut` parameter, which can't
+/// take the result of `__array__` because it may be a copy.
+fn open_array(tf: u64, i: u64, code: u32, ndim: i32, changes: bool) -> bool needs { Py, std.Unsafe, Library } {
+    let o = Py.arg(tf, i)
+    is_open(o) || replace_arg(tf, i, opened(tf, o, code, ndim, changes))
+}
+
+/// Like `open_array`, for a list or tuple of arrays. A new tuple takes its place, so the caller's
+/// list doesn't change.
+fn open_items(tf: u64, i: u64, code: u32, ndim: i32) -> bool needs { Py, std.Unsafe, Library } {
+    let o = Py.arg(tf, i)
+    if !is_kind(o, IS_LIST | IS_TUPLE) { return true }
+    let items = Ref { at: Py.tuple_of(o) }
+    defer (move items).drop()
+    if !items.ok() { return false }
+    let out = Items.tuple(items.len())
+    for k in 0..items.len() {
+        let item = items.item(k)
+        out.add(if is_open(item) { Ref.to(item) } else { opened(tf, item, code, ndim, false) })
+        if !out.ok { break }
+    }
+    replace_arg(tf, i, (move out).done())
+}
+
+/// Whether `o` can be used without opening it first: a buffer, `None`, or an exact `list`/`tuple`.
+/// List and tuple subclasses are excluded because their `__iter__` should run only once.
+fn is_open(o: u64) -> bool needs { Py } {
+    is_kind(o, IS_LIST | IS_TUPLE) && !is_kind(o, IS_HEAP_TYPE) || Py.is_buffer(o) != 0 || o == Py.known(NONE)
+}
+
+/// Opens `o` via DLPack, Arrow, or `__array__`, returning `o` unchanged if none apply. Snapshots
+/// a list or tuple into a new tuple unless `changes` is true; returns 0 if conversion raises.
+fn opened(tf: u64, o: u64, code: u32, ndim: i32, changes: bool) -> Ref needs { Py, std.Unsafe, Library } {
+    if is_kind(o, IS_LIST | IS_TUPLE) { return if changes { Ref.to(o) } else { Ref { at: Py.tuple_of(o) } } }
+    let made = open_tensor(o, code, ndim)
+    if made.ok() { return made }
+    (move made).drop()
+    if Py.occurred() != 0 {
+        let _ = retold(tf)
+        return Ref { at: 0 }
+    }
+    if changes || !has(o, c"__array__") || !has_numpy() { Ref.to(o) } else { asarray(o) }
+}
+
+/// Stores `with` as argument `i` until the call ends. Returns false if `with` is 0.
+fn replace_arg(tf: u64, i: u64, move with: Ref) -> bool needs { Py } {
+    let kept = Py.keep(tf, (move with).give())
+    if kept != 0 { Py.set_arg(tf, i, kept) }
+    kept != 0
+}
+
+/// Opens argument `i` when it is a non-buffer array, leaving buffers and scalars unchanged.
+fn open_operand(tf: u64, i: u64, code: u32) -> bool needs { Py, std.Unsafe, Library } {
+    let o = Py.arg(tf, i)
+    Py.is_buffer(o) != 0 || !is_array(o) || open_array(tf, i, code, -1, false)
+}
+
+/// Like `see`, for a `mut` parameter. Arrays can't be converted in place, so only versions matching
+/// the array's dtype remain.
+fn Choice.pin(mut c: Choice, o: u64, codes: [u32], by: u64) needs { Py, std.Unsafe, Library } {
+    if is_kind(o, IS_LIST | IS_TUPLE) { return c.see(o, codes, by) }
+    if numbers_in(o, codes) is .Some(seen) {
+        c.narrow(places_of(seen.code, codes))
+    }
+}
+
+/// Restricts `c.left` to `some`, unless their intersection is empty.
+fn Choice.narrow(mut c: Choice, some: u64) { if c.left & some != 0 { c.left = c.left & some } }
+
+/// Returns the smallest version that holds every number, as an index from 1, or a version whose
+/// argument conversion will fail if none fit. Each mask in `usual` gives the default-dtype versions
+/// for one numeric type parameter when no explicit dtype constrains it.
+fn Choice.best(mut c: Choice, usual: [u64]) -> u64 needs { Py } {
+    c.narrow(c.kinds)
+    // Without NumPy, lists can be converted, but arrays can't.
+    if c.exact & c.same == 0 && c.same != 0 && !has_numpy() { c.narrow(c.same) }
+    c.narrow(c.exact)
+    for i in 0..usual.len { if c.typed >> i & 1 == 0 { c.narrow(usual[i]) } }
+    let i: u64 = 1
+    while c.left >> i << i == c.left { i += 1 }
+    i
+}
+
+// Helpers that unpack containers into a tuple for inspection, returning an empty tuple on type
+// mismatch (argument conversion reports the actual error).
+
+/// Unpacks a sequence (other than `str`, `bytes`, or `dict`) or set into a tuple.
+fn items_in(o: u64) -> Ref needs { Py } {
+    let listed = is_kind(o, IS_LIST | IS_TUPLE) || Py.is_sequence(o) != 0 && !is_kind(o, IS_STR | IS_BYTES | IS_DICT)
+    if listed || is_set(o) { or_empty(Py.tuple_of(o)) } else { or_empty(0) }
+}
+
+/// The items of a dict, as pairs.
+fn pairs_in(o: u64) -> Ref needs { Py } {
+    if !is_kind(o, IS_DICT) { return or_empty(0) }
+    let items = Ref { at: Py.dict_items(o) }
+    let out = or_empty(if items.ok() { Py.tuple_of(items.at) } else { 0 })
+    (move items).drop()
+    out
+}
+
+/// Unpacks the fields of an instance of class `cls` into a tuple.
+fn fields_in(o: u64, cls: u32) -> Ref needs { Py } {
+    if !is_a(o, Py.class(cls)) { return or_empty(0) }
+    let names = Py.fields(cls)
+    let out = Items.tuple(Py.tuple_len(names).to_u64())
+    for i in 0..Py.tuple_len(names) { out.add(Ref { at: Py.get(o, Py.tuple_at(names, i)) }) }
+    or_empty((move out).done().give())
+}
+
+fn or_empty(items: u64) -> Ref needs { Py } {
+    if items != 0 { return Ref { at: items } }
+    Py.clear()
+    Ref { at: Py.new_tuple(0) }
+}
+
+fn is_single(set: u64) -> bool { set != 0 && set & (set - 1) == 0 }
+
+/// Bit mask of indices where `xs[i] == x`.
+fn places_of(x: u32, xs: [u32]) -> u64 {
+    let places: u64 = 0
+    for i in 0..xs.len { if xs[i] == x { places = places | 1 << i } }
+    places
+}
+
+/// Returns the numeric kind rank for `code`: 0 bool, 1 int, 2 float, 3 complex.
+fn rank(code: u32) -> u32 {
+    if code == BOOL { 0 } else if code < FLOAT16 { 1 } else if code < BOOL { 2 } else { 3 }
+}
+
+/// Whether `from` safely casts to `to` (with `rank(from) <= rank(to)`) by `np.can_cast` rules.
+fn casts(from: u32, to: u32) -> bool {
+    if from == to || from == BOOL { return true }
+    let size = SIZES[from.to_u64()] / if rank(from) == 3 { 2 } else { 1 }
+    let room = SIZES[to.to_u64()] / if rank(to) == 3 { 2 } else { 1 }
+    if rank(from) >= 2 { return size <= room }
+    if rank(to) >= 2 { return size < room || room == 8 }
+    if KINDS[from.to_u64()] == KINDS[to.to_u64()] { size <= room } else { KINDS[from.to_u64()] == "u" && size < room }
+}
+
+/// The numeric type of one argument.
+@derive(Copy)
+struct Seen {
+    /// Element type code.
+    code: u32
+    /// Whether this is a plain Python scalar (`bool`, `int`, `float`, `complex`), which adapts to
+    /// other arguments.
+    plain: bool
+}
+
+/// Detects the element type of a Python number, list, or array from any library, returning `.None`
+/// for non-numeric objects. `codes` lists the candidate element types to check first.
+fn numbers_in(o: u64, codes: [u32]) -> Option<Seen> needs { Py, std.Unsafe, Library } {
+    if plain_number(o) is .Some(code) { return .Some(Seen { code, plain: true }) }
+    if is_kind(o, IS_LIST | IS_TUPLE) { return listed_numbers(o) }
+    if Py.is_buffer(o) != 0 {
+        let view = NO_BUFFER
+        if Py.get_buffer(o, mut view, WITH_STRIDES | WITH_FORMAT) == 0 {
+            let found = view.code_among(codes)
+            Py.release_buffer(mut view)
+            if found is .Some(code) { return .Some(Seen { code, plain: false }) }
+        }
+        Py.clear()
+        return dtype_in(o)
+    }
+    let tensor = open_tensor(o, codes[0], -1)
+    defer (move tensor).drop()
+    Py.clear()
+    if tensor.ok() { return numbers_in(tensor.at, codes) }
+    if is_float(o) { return .Some(Seen { code: FLOAT64, plain: true }) }
+    if is_a(o, Py.known(COMPLEX)) { return .Some(Seen { code: COMPLEX128, plain: true }) }
+    dtype_in(o)
+}
+
+/// Element type for a plain Python `bool`, `int`, `float`, or `complex`.
+fn plain_number(o: u64) -> Option<u32> needs { Py } {
+    let kind = Py.type_of(o)
+    if kind == Py.known(FLOAT) { return .Some(FLOAT64) }
+    if is_kind(o, IS_INT) { return .Some(if is_bool(o) { BOOL } else { INT64 }) }
+    if kind == Py.known(COMPLEX) { .Some(COMPLEX128) } else { .None }
+}
+
+/// Returns the element type of a list or tuple, matching `np.asarray`'s dtype.
+fn listed_numbers(o: u64) -> Option<Seen> needs { Py } {
+    let items = Ref { at: Py.tuple_of(o) }
+    defer (move items).drop()
+    if !items.ok() {
+        Py.clear()
+        return .None
+    }
+    let widest = if items.len() == 0 { FLOAT64 } else { BOOL }
+    for i in 0..items.len() {
+        let .Some(code) = plain_number(items.item(i)) else { return dtype_in(items.at) }
+        if rank(code) > rank(widest) { widest = code }
+    }
+    .Some(Seen { code: widest, plain: false })
+}
+
+/// The element type of anything that NumPy can convert to an array.
+fn dtype_in(o: u64) -> Option<Seen> needs { Py } {
+    let plain = asarray(o)
+    let kind = kind_of(plain.at)
+    let size = if kind.is_empty() { 0 } else { get_length(plain.at, c"itemsize") }
+    (move plain).drop()
+    Py.clear()
+    if kind == "M" || kind == "m" { return .None }
+    for i in 0..KINDS.len() { if KINDS[i] == kind && SIZES[i] == size { return .Some(Seen { code: i.to_u32(), plain: false }) } }
+    // Treat long double (unsupported as an element type) like the widest float or complex type.
+    if kind == "f" { return .Some(Seen { code: FLOAT64, plain: false }) }
+    if kind == "c" { .Some(Seen { code: COMPLEX128, plain: false }) } else { .None }
+}
+
+/// Reads integer length attribute `name` from `o`, returning 0 on error.
+fn get_length(o: u64, name: std.ffi.CStr) -> u64 needs { Py } {
+    let n = Ref { at: Py.get_named(o, name) }
+    let overflow: i32 = 0
+    let len = if n.ok() { Py.int_of(n.at, mut overflow).to_u64() } else { 0 }
+    (move n).drop()
+    len
+}
+
+/// The element type of an open buffer, trying `codes` first.
+fn Buffer.code_among(view: Buffer, codes: [u32]) -> Option<u32> needs { std.Unsafe } {
+    for code in codes { if view.holds(code) { return .Some(code) } }
+    for code in 0..DATETIME { if view.holds(code) { return .Some(code) } }
+    .None
+}

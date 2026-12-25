@@ -70,7 +70,7 @@ def prelude(bridge: Bridge) -> str:
     head = [
         "from __future__ import annotations",
         "import builtins as _b, dataclasses as _d, enum as _e",
-        "def _late(i, **options): return _d.field(default_factory=lambda: _value(i), **options)",
+        "def _late(i): return lambda: _value(i)",
         *([_TUPLES] if any(cls.is_tuple for cls in bridge.crossing.classes.values()) else []),
     ]
     return "\n".join([*head, *parts]) + "\n"
@@ -84,7 +84,7 @@ def _fresh(cls, late):
     def __new__(cls, /, *args, **fields):
         for name in cls._fields[len(args):]:
             if name in late and name not in fields:
-                fields[name] = _value(late[name])
+                fields[name] = late[name]()
         return make(cls, *args, **fields)
     cls.__new__ = staticmethod(__new__)"""
 """`_fresh` gives the fields in `late` a new default value for each instance."""
@@ -305,15 +305,14 @@ def _dataclass(bridge: Bridge, cls: Class, case: Case, names: Names, doc: list[s
     name, base = ("_v", f"({cls.name})") if case.name else (cls.name, "")
     if case.name:
         doc = [f"    __qualname__ = {f'{cls.name}.{_member(case)}'!r}"]
-    lines, values, seen = [f"class {name}{base}:", *doc], [], False
-    for f, default in _defaults(bridge, cls, case):
+    lines, values = [f"class {name}{base}:", *doc], []
+    for f, default, late in _defaults(bridge, cls, case):
         lines.append(f"    {field_name(f.name)}: {names.hint(f.type)}")
-        if default is not None:
-            values.append((f, f"_late({default})" if isinstance(default, int) else default))
-        elif seen:
+        if default:
+            values.append((f, f"_d.field(default_factory={default})" if late else default))
+        elif values:
             # A dataclass field without a default must be keyword-only after one with a default.
             values.append((f, "_d.field(kw_only=True)"))
-        seen |= bool(f.default)
     if len(lines) == 1:
         lines.append("    pass")
     # Set outside the class, so that a field name can't shadow a name that a default uses.
@@ -328,40 +327,43 @@ def _dataclass(bridge: Bridge, cls: Class, case: Case, names: Names, doc: list[s
 
 def _named_tuple(bridge: Bridge, cls: Class, names: Names, doc: list[str]) -> list[str]:
     lines = [f"class {cls.name}(_t.NamedTuple):", *(doc or ["    pass"])]
-    late, before = {}, ""
-    for f, default in _defaults(bridge, cls, cls.definition.cases[0]):
+    made, before = [], ""
+    for f, default, late in _defaults(bridge, cls, cls.definition.cases[0]):
         name, text = field_name(f.name), ""
         if name.startswith("_"):
             raise LookError(
                 f"{cls.path}: a field of a `NamedTuple` can't start with `_`: `{f.name}`"
             )
-        if default is not None:
+        if default:
             text, before = f" = {default}", f.name
         elif before:
             raise LookError(
                 f"{cls.path}: in a `NamedTuple`, `{f.name}` has to come before `{before}`, "
                 f"because only `{before}` has a default value in Python"
             )
-        if isinstance(default, int):
-            text, late[name] = " = ...", default
-        lines.append(f"    {name}: {names.hint(f.type)}{text}")
-    return [*lines, f"_fresh({cls.name}, {late})"] if late else lines
+        if late:
+            made.append(f"{name!r}: {default}")
+        lines.append(f"    {name}: {names.hint(f.type)}{' = ...' if late else text}")
+    return [*lines, f"_fresh({cls.name}, {{{', '.join(made)}}})"] if made else lines
 
 
-def _defaults(bridge: Bridge, cls: Class, case: Case) -> list[tuple[Field, str | int | None]]:
-    """Pairs each field with its default: a Python literal, the index of a value in the extension,
-    or None if no Python default can be provided."""
-    out = []
+def _defaults(bridge: Bridge, cls: Class, case: Case) -> Iterator[tuple[Field, str, bool]]:
+    """Yields `(field, default, late)` for each field: a Python literal (`late=False`), a factory
+    callable (`late=True`), or an empty string if no Python default can be provided."""
     for f in case.fields:
-        default = literal(f.default)
-        if not default or default == "[]":
-            default = None
-            if f.default and not bridge.crossing.moves(f.type):
+        text, made = literal(f.default), ""
+        if text and text != "[]":
+            yield f, text, False
+            continue
+        words = re.findall(r"\w+", f"{f.type} {f.default}")
+        if text and bridge.crossing.kind(f.type) == "list":
+            made = "_b.list"
+        elif f.default and {*cls.definition.generics}.isdisjoint(words):
+            if not bridge.crossing.moves(f.type):
                 namespace = cls.definition.namespace
-                made = bridge.default(cls.path, namespace, f.name, f.type, f.default)
-                default = bridge.value(f.type, made) if made else None
-        out.append((f, default))
-    return out
+                value = bridge.default(cls.path, namespace, f.name, f.type, f.default)
+                made = f"_late({bridge.value(f.type, value)})" if value else ""
+        yield f, made, bool(made)
 
 
 def _member(case: Case) -> str:
@@ -790,21 +792,23 @@ def _function_stub(binding: Binding, names: Names) -> list[str]:
     if not name.isidentifier():
         return []
     if binding.kind in ("getter", "setter"):
-        return [_signature(binding, single(binding, names))]
+        return [_signature(binding, names, single(binding, names))]
     ways = overloads(binding, names)
     if len(ways) == 1:
         cls = names.bridge.crossing.classes.get(binding.owner)
         bases = cls.look.bases if cls and cls.look else ()
         # A `Sequence` also accepts a slice, and returns a sequence for it.
         loose = name == "__getitem__" and any("Sequence[" in base for base in bases)
-        return [_signature(binding, ways[0], note="  # type: ignore[override]" if loose else "")]
+        return [
+            _signature(binding, names, ways[0], note="  # type: ignore[override]" if loose else "")
+        ]
     # Type checkers flag an overload when a later one overlaps with a different return type.
     note = "  # type: ignore[overload-overlap]"
     fits = [
         all(_fits(way.returns, later.returns) for later in ways[i:]) for i, way in enumerate(ways)
     ]
     return [
-        _signature(binding, way, True, "" if fit else note)
+        _signature(binding, names, way, True, "" if fit else note)
         for way, fit in zip(ways, fits, strict=True)
     ]
 
@@ -814,11 +818,13 @@ def _fits(a: str, b: str) -> bool:
     return any(re.fullmatch(re.escape(x).replace("Any", ".*"), y) for x, y in ((a, b), (b, a)))
 
 
-def _signature(binding: Binding, way: Overload, overload: bool = False, note: str = "") -> str:
+def _signature(
+    binding: Binding, names: Names, way: Overload, overload: bool = False, note: str = ""
+) -> str:
     name, pad = python_name(binding.name), "    " if binding.owner else ""
     params = []
     for k, ((_, p), hint) in enumerate(zip(binding.python_params, way.hints, strict=True)):
-        default = f" = {literal(p.default) or '...'}" if p.default and k not in way.given else ""
+        default = f" = {names.bridge.shown(p)}" if p.default and k not in way.given else ""
         params.append(f"{python_name(p.name)}: {hint}{default}")
     params, returns = binding.arrange(params, way.this), way.returns
     if binding.kind == "class":
@@ -853,7 +859,7 @@ def _protocol_stub(bridge: Bridge, trait: str, names: Names) -> str:
         shown = [
             f"{python_name(p.name)}: "
             + (names.accepts(p) if trait in bridge.traits else names.hint(p.type))
-            + (f" = {literal(p.default) or '...'}" if p.default else "")
+            + (f" = {bridge.shown(p)}" if p.default else "")
             for p in params
         ]
         returns = names.hint(full(function.returns))
@@ -966,14 +972,13 @@ def _record_stub(cls: Class, case: Case, names: Names, level: int) -> list[str]:
         lines.insert(0, f"{pad}@dataclass{'(frozen=True)' if look and look.frozen else ''}")
     lines += _doc(doc, level + 1)
     seen = False
-    for f in case.fields:
-        text = literal(f.default)
-        if not f.default:
-            default = " = field(kw_only=True)" if seen else ""
+    for f, default, late in _defaults(names.bridge, cls, case):
+        if default:
+            text = " = ..." if late else f" = {default}"
         else:
-            default = f" = {text}" if text and text != "[]" else " = ..."
-        seen |= bool(f.default)
-        lines.append(f"{pad}    {field_name(f.name)}: {names.field(cls, f.type)}{default}")
+            text = " = field(kw_only=True)" if seen else ""
+        seen |= bool(default)
+        lines.append(f"{pad}    {field_name(f.name)}: {names.field(cls, f.type)}{text}")
     if not case.fields and not doc:
         lines.append(f"{pad}    ...")
     return lines

@@ -93,6 +93,9 @@ def test_an_enum_with_values_has_a_class_for_each_variant():
 def test_generic_structs_and_refined_types():
     assert shapes.swap_floats(shapes.Pair(1.0, 2.0)) == shapes.Pair(2.0, 1.0)
     assert shapes.swap_words(shapes.Pair("a", "b")) == shapes.Pair("b", "a")
+    pair = shapes.Pair("a", "b")
+    pair.more.append("c")
+    assert pair == shapes.Pair("a", "b", ["c"]) and shapes.Pair("a", "b").more == []
     assert shapes.tagged(1) == shapes.Tagged[float](1.0, "plain", True, 1)
     assert shapes.remaining(30) == 70
     with pytest.raises(ValueError, match="argument 'p': must satisfy self <= 100"):
@@ -217,6 +220,7 @@ def test_objects_inside_other_values():
     assert shapes.labelled(0) is None
     report = shapes.report(7)
     assert report.counter.bump() == 8 and report.note == "done"
+    assert shapes.Report(c).note == "done"
 
 
 def test_objects_used_only_as_parameters_or_fields(folder):

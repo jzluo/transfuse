@@ -9,6 +9,7 @@ produces the `enter_` and `call_` code for one parameter; `runtime/` holds the s
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import re
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
@@ -760,8 +761,9 @@ class Bridge:
 
     def value(self, ty: Type, expression: str) -> int:
         """The index in `values` of a Blood expression, which is added if needed."""
-        self.values.append((ty, expression))
-        return len(self.values) - 1
+        if (ty, expression) not in self.values:
+            self.values.append((ty, expression))
+        return self.values.index((ty, expression))
 
     def _read_class(self, cls: Class) -> None:
         """Adds the methods and properties that a class gets from its fields and its traits."""
@@ -1929,7 +1931,7 @@ class Bridge:
     def _docstring(self, binding: Binding) -> str:
         shown = binding.arrange(
             [
-                python_name(p.name) + (f"={self._python_default(binding, p)}" if p.default else "")
+                python_name(p.name) + (f"={self.shown(p)}" if p.default else "")
                 for _, p in binding.python_params
             ],
             "$self",
@@ -1937,9 +1939,30 @@ class Bridge:
         signature = f"{binding.name}({', '.join(shown)})\n--\n\n"
         return signature + "\n\n".join(filter(None, [binding.doc, binding.function.text]))
 
-    def _python_default(self, binding: Binding, param: Param) -> str:
+    def shown(self, param: Param) -> str:
         """A default value in Python syntax, or `...`."""
-        return literal(param.default) or "..."
+        return self._constant(plain(param.type), param.default) or "..."
+
+    def _constant(self, ty: Type, default: str) -> str:
+        """Returns the Python literal for a Blood default of type `ty`, or `""` if there is none."""
+        variant = re.fullmatch(r"(\w*)\.(\w+)(?:\((.*)\))?", default)
+        if not variant or variant[1] not in ("", ty.name.rpartition(".")[2]):
+            return literal(default)
+        kind, given = self.crossing.kind(ty), (variant[3] or "").strip()
+        if kind == "option":
+            if variant[2] == "None":
+                return "None"
+            text = self._constant(plain(ty.args[0]), given)
+            return "" if text == "None" else text  # `None` would become `.None`, not `.Some(.None)`
+        if kind == "either":
+            for case, form in zip(self.crossing.cases(ty), self.crossing.forms(ty), strict=True):
+                if case.name == variant[2]:
+                    field = next((plain(f.type) for f in case.fields), None)
+                    text = self._constant(field, given) if field else "None"
+                    # The literal must match the variant's own type. For `int | float`, Python's `3`
+                    # would become the int variant.
+                    return text if text and _FORMS[type(ast.literal_eval(text))] == form else ""
+        return ""
 
     def aliases(self) -> list[tuple[str, Look]]:
         """The enums that cross as a union of Python types."""
@@ -2207,5 +2230,15 @@ def literal(default: str) -> str:
         return default
     return ""
 
+
+_FORMS = {
+    type(None): ".None",
+    bool: ".Bool",
+    int: ".Int",
+    float: ".Float",
+    str: ".Str",
+    list: ".List",
+}
+"""Runtime `Form` variant for each Python literal type supported by `literal`."""
 
 _HERE = Path(__file__).parent

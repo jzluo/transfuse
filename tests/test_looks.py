@@ -20,6 +20,9 @@ def test_signatures():
     assert looks.area(2.0) == 2.0 and looks.area(2, height=3, scale=2) == 12.0
     assert str(inspect.signature(looks.area)) == "(width, /, height=1.0, *, scale=1.0)"
     assert str(inspect.signature(looks.tally)) == "(first, *rest, times=1, **named)"
+    # Python's `None` for `other` would be `.None`, so its default isn't shown as `None`.
+    assert str(inspect.signature(looks.labelled)) == "(k='it', digits=2, other=Ellipsis)"
+    assert looks.labelled() == looks.labelled("it", 2) == "name it, 2 digits, nothing"
     assert looks.join.__doc__.startswith("Joins the parts.\n\npub fn join_all(")
     assert not hasattr(looks, "join_all") and "hidden" not in dir(looks)
 

@@ -149,6 +149,10 @@ pub fn describe(k: Key) -> str {
         .Nothing => "nothing",
     }
 }
+pub fn labelled(k: Key = .Name("it"), digits: Option<u64> = .Some(2), other: Option<Key> = .Some(.Nothing)) -> str {
+    let more = if other is .Some(o) { describe(o) } else { "none" }
+    "${describe(k)}, ${digits ?? 0} digits, $more"
+}
 pub fn swapped(ks: Vec<Key>) -> Map<str, Key> {
     let out: Map<str, Key> = Map.new()
     for k in ks { out.insert(describe(k), k.clone()) }

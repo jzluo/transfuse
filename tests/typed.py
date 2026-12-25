@@ -7,6 +7,7 @@ import arrays
 import numpy as np
 import pytest
 import radio
+import shapes
 import signals
 from arrays import Batch, batch, clamped, cumulative, magnitudes, raised, scaled
 from numpy.typing import NDArray
@@ -88,6 +89,10 @@ assert_type(Stereo(s, s), Stereo[np.float32])
 assert_type(signals.swapped(signals.stereo(f4)).left.values(), NDArray[np.float32])
 assert_type(arrays.Band("low", (1.0, 2.0)).edges, tuple[float, float])
 assert_type(arrays.HEADER.items, Any)
+assert_type((shapes.Pair("a", "b").first, shapes.bytes().more), tuple[str, Any])
+assert_type(shapes.Report(shapes.Counter(1)).note, str)
+with pytest.raises(TypeError):
+    shapes.Report()  # error
 
 # Plain Python numbers don't widen array dtypes, while NumPy scalars can.
 

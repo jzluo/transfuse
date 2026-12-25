@@ -64,5 +64,11 @@ pub fn Tree.new(items: Vec<python.Kept>) -> Tree {
 }
 pub fn Tree.remember(mut t: Tree, item: python.Kept) { t.known.push_back(.Some(item)) }
 
+/// Samples, which can be read without a copy, and a note.
+pub struct Recording { priv samples: nd.Array1<f64>, priv note: python.Kept }
+
+pub fn Recording.new(samples: nd.View1<f64>, note: python.Kept) -> Recording { Recording { samples: samples.to_array(), note } }
+pub fn Recording.samples(r: Recording) -> nd.View1<f64> { r.samples.view() }
+
 pub fn is_same(a: python.Kept, b: python.Kept) -> bool { a == b }
 pub fn made_up() -> python.Kept { python.Kept.from_id(4096) }

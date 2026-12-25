@@ -122,6 +122,29 @@ def test_the_garbage_collector_sees_through_blood():
     assert ref() is None
 
 
+def test_object_that_stores_its_own_array_is_freed():
+    class Recording(keepers.Recording):
+        pass
+
+    note, seen = thing()
+    recording = Recording([1.0, 2.0], [note])
+    del note
+    recording.cached = recording.samples()
+    gone = weakref.ref(recording)
+    del recording
+    gc.collect()
+    assert gone() is None and seen() is None
+
+    notes = [thing()[0]]
+    recording, seen = Recording([1.0, 2.0], notes), weakref.ref(notes[0])
+    notes += [recording.samples(), recording]
+    gone, samples = weakref.ref(recording), recording.samples()
+    del recording, notes
+    gc.collect()
+    assert gone() is None and seen() is None
+    assert samples.tolist() == [1.0, 2.0]
+
+
 def test_large_values_are_gone_through_now_and_then():
     q = keepers.Queue()
     for i in range(20_000):

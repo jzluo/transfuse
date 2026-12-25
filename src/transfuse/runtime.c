@@ -94,27 +94,31 @@ typedef struct {
 #define TF_HEAD PyObject_HEAD
 #endif
 
+/* Buffer backing a NumPy array: either a returned vector or memory inside a tf_object's value.
+   The first tf_memory lent from a tf_object takes ownership of its Blood value, so arrays keep
+   the value alive without holding a reference to the Python object. */
+typedef struct tf_memory {
+    TF_HEAD
+    void *data;
+    Py_ssize_t size;
+    bool readonly;
+    int room;
+    tf_place place;          /* Blood value dropped when this tf_memory is freed */
+    struct tf_memory *owner; /* otherwise, the tf_memory that owns that value */
+} tf_memory;
+
 /* A Python object whose value lives in Blood. */
 typedef struct {
     TF_HEAD
     tf_place place;
-    int room;                /* index in tf_rooms (distinguishes generic class versions);
-                                stable while a call holds a lease on the object */
-    tf_keeps *keeps;         /* allocated only when a stored value can hold Python objects */
-    _Atomic(int64_t) users;  /* how many calls and arrays read it, or a state below */
-    atomic_int stuck;        /* a trapped call was reading it, and never released it */
+    int room;                  /* index in tf_rooms (distinguishes generic class versions);
+                                  stable while a call holds a lease on the object */
+    tf_keeps *keeps;           /* allocated only when a stored value can hold Python objects */
+    _Atomic(tf_memory *) lent; /* first tf_memory owning the value, once lent to an array */
+    _Atomic(int64_t) users;    /* active reader count, or one of the negative states below */
+    atomic_int stuck;          /* a trapped reader leaked a Shared ref; object is read-only */
     PyObject *weakrefs;
 } tf_object;
-
-/* Blood memory that a NumPy array uses. */
-typedef struct {
-    TF_HEAD
-    void *data;
-    Py_ssize_t size;
-    int room;
-    tf_place place;     /* of the vector that owns the memory */
-    tf_object *lender;  /* or the object that contains it, which can't change in the meantime */
-} tf_memory;
 
 enum { TF_CHANGING = -1, TF_CONSUMED = -2, TF_LOST = -3 };
 enum { TF_READ, TF_CHANGE, TF_CONSUME };
@@ -791,6 +795,17 @@ static void tf_drop(int room, tf_place place)
     }
 }
 
+/* Drops an object's Blood value. If arrays still use it, only the reference in `lent` goes. */
+static void tf_drop_value(tf_object *object)
+{
+    tf_memory *lent = atomic_exchange(&object->lent, NULL);
+    if (lent == NULL) {
+        tf_drop(object->room, object->place);
+    } else {
+        Py_DECREF((PyObject *)lent);
+    }
+}
+
 uint64_t tf_keep_object(uint64_t tf, uint64_t o)
 {
     return tf_keep_fresh(TF_CALL(tf), tf_hold_object(Py_NewRef(TF_OBJECT_OF(o))));
@@ -875,7 +890,7 @@ int32_t tf_wrap_self(uint64_t tf, uint32_t room, uint64_t page, uint64_t at)
         tf_drop((int)room, (tf_place){page, at});
         return call->failed ? TF_USABLE : TF_IN_USE;
     }
-    tf_drop(self->room, self->place);
+    tf_drop_value(self);
     self->room = (int)room;
     self->place = (tf_place){page, at};
     atomic_store(&self->stuck, 0);
@@ -1087,7 +1102,7 @@ static void tf_object_dealloc(PyObject *self)
     if (object->weakrefs != NULL) {
         PyObject_ClearWeakRefs(self);
     }
-    tf_drop(object->room, object->place);
+    tf_drop_value(object);
     if (object->keeps != NULL) {
         tf_list_clear(&object->keeps->held);
         PyMem_Free(object->keeps);
@@ -1243,7 +1258,7 @@ static PyTypeObject *tf_memory_type;
 static int tf_memory_lend(PyObject *self, Py_buffer *view, int flags)
 {
     tf_memory *memory = (tf_memory *)self;
-    return PyBuffer_FillInfo(view, self, memory->data, memory->size, memory->lender != NULL, flags);
+    return PyBuffer_FillInfo(view, self, memory->data, memory->size, memory->readonly, flags);
 }
 
 static void tf_memory_dealloc(PyObject *self)
@@ -1251,12 +1266,8 @@ static void tf_memory_dealloc(PyObject *self)
     tf_memory *memory = (tf_memory *)self;
     PyTypeObject *type = Py_TYPE(self);
     freefunc release = (freefunc)PyType_GetSlot(type, Py_tp_free);
-    if (memory->lender != NULL) {
-        atomic_fetch_sub(&memory->lender->users, 1);
-        Py_DECREF(memory->lender);
-    } else {
-        tf_drop(memory->room, memory->place);
-    }
+    tf_drop(memory->room, memory->place);
+    Py_XDECREF((PyObject *)memory->owner);
     release(self);
     Py_DECREF(type);
 }
@@ -1295,16 +1306,24 @@ uint64_t tf_new_memory(uint64_t data, uint64_t size, uint32_t room, uint64_t pag
     return TF_ID(memory);
 }
 
-/* Wraps memory borrowed from Blood-backed argument `i`, holding a read lease on it. */
+/* Wraps memory inside Blood-backed argument `i` (caller must hold a read lease). */
 uint64_t tf_lend_memory(uint64_t tf, uint64_t i, uint64_t data, uint64_t size)
 {
     tf_object *object = (tf_object *)TF_CALL(tf)->given[i];
-    tf_memory *memory = (tf_memory *)PyType_GenericAlloc(tf_memory_type, 0);
-    if (memory != NULL) {
-        memory->data = TF_AT(data);
-        memory->size = (Py_ssize_t)size;
-        memory->lender = (tf_object *)Py_NewRef((PyObject *)object);
-        atomic_fetch_add(&object->users, 1);
+    tf_memory *memory = (tf_memory *)PyType_GenericAlloc(tf_memory_type, 0), *first = NULL;
+    if (memory == NULL) {
+        return 0;
+    }
+    memory->data = TF_AT(data);
+    memory->size = (Py_ssize_t)size;
+    memory->readonly = true;
+    if (atomic_compare_exchange_strong(&object->lent, &first, memory)) {
+        Py_INCREF((PyObject *)memory); /* reference held by object->lent */
+        memory->room = object->room;
+        memory->place = object->place;
+    } else {
+        Py_INCREF((PyObject *)first);
+        memory->owner = first;
     }
     return TF_ID(memory);
 }

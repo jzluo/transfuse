@@ -194,11 +194,12 @@ def test_lent_views_outlive_object_reinit_and_deletion():
     s = Spectrum(np.arange(3.0))
     sizes = s.sizes()
     assert not sizes.flags.owndata and not sizes.flags.writeable
-    with pytest.raises(RuntimeError, match="in use"):
-        s.__init__(np.ones(2, "f4"))
+    s.__init__(np.ones(2, "f4"))
+    new = s.sizes()
     del s
     gc.collect()
     assert sizes.tolist() == [0, 1, 2]
+    assert new.dtype == "f4" and new.tolist() == [1, 1]
 
 
 def test_reinit_can_change_the_type_argument():
@@ -217,17 +218,25 @@ def test_reinit_can_change_the_type_argument():
     assert type(a + a) is Signal and type(Named.one(1j)) is Named
 
 
-def test_threads_see_one_type_at_a_time():
-    samples = {dtype: [i] * (i + 1) for i, dtype in enumerate(DTYPES)}
-    s, done, trouble = signal("f4", 0), [], []
+@pytest.mark.parametrize(
+    ("kind", "values", "dtypes"),
+    [(Signal, Signal.values, DTYPES), (Spectrum, Spectrum.sizes, ["f4", "f8"])],
+)
+def test_threads_see_one_type_at_a_time(kind, values, dtypes):
+    samples = {dtype: [i] * (i + 1) for i, dtype in enumerate(dtypes)}
+    s, arrays, done, trouble = kind(np.zeros(1, "f4")), [], [], []
 
     def change(i):
-        dtype = DTYPES[i % 4]
+        dtype = dtypes[i % len(dtypes)]
         s.__init__(np.array(samples[dtype], dtype))
 
     def read(i):
-        values = s.values()
-        assert values.tolist() == samples[f"{values.dtype.kind}{values.dtype.itemsize}"]
+        array = values(s)
+        arrays.append(array)
+        check(array)
+
+    def check(array):
+        assert array.tolist() == samples[f"{array.dtype.kind}{array.dtype.itemsize}"]
 
     def repeat(call):
         i = 0
@@ -249,6 +258,8 @@ def test_threads_see_one_type_at_a_time():
     for thread in threads:
         thread.join()
     assert not trouble and len(done) == 4
+    for array in arrays:
+        check(array)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

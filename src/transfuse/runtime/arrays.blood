@@ -431,6 +431,7 @@ const SLOT_ARRAY_EQUAL: u32 = 20
 const SLOT_EMPTY: u32 = 21
 const SLOT_ZEROS: u32 = 22
 const SLOT_NDARRAY: u32 = 23
+const SLOT_COMPLEX: u32 = 24
 /// First of 16 cached NumPy dtype objects (indexed by element `code`).
 const SLOT_DTYPES: u32 = 32
 

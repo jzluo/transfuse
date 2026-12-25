@@ -534,7 +534,7 @@ def test_a_byte_swapped_numpy_array_is_still_converted():
 def test_numpy_is_not_needed_to_read():
     """In a process where NumPy can't be imported."""
     code = f"""
-import array, ctypes, sys
+import array, ctypes, fractions, sys
 sys.modules["numpy"] = None
 sys.path.insert(0, {str(Path(__file__).parent / "packages")!r})
 import transfuse, tensors
@@ -563,6 +563,7 @@ assert tensors.total([1, 2j]) == 1 + 2j
 assert tensors.weighted(array.array("f", [1, 2]), [3.0, 4]) == 11.0
 two = array.array("f", [2])
 assert tensors.first(two, [3.0]) == tensors.first([3.0], two) == 6
+assert tensors.wave(fractions.Fraction(0)) == 0.0
 try:
     tensors.total2(Producer())
 except TypeError as error:

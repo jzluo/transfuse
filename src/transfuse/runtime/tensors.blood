@@ -484,11 +484,24 @@ fn from_arrow_stream(method: u64, wanted: u32) -> Ref needs { Py, std.Unsafe, Li
 
 // Protocol dispatch.
 
-/// Whether NumPy is loaded and `o.dtype` is a NumPy dtype (e.g. most pandas Series).
-fn is_in_numpy(o: u64) -> bool needs { Py } {
+/// NumPy, if it has been imported.
+fn loaded_numpy() -> Ref needs { Py } {
     let name = put_str("numpy")
     let numpy = Ref { at: if name.ok() { Py.loaded(name.at) } else { 0 } }
     (move name).drop()
+    numpy
+}
+
+fn is_numpy_loaded() -> bool needs { Py } {
+    let numpy = loaded_numpy()
+    let found = numpy.ok()
+    (move numpy).drop()
+    found
+}
+
+/// Whether NumPy is loaded and `o.dtype` is a NumPy dtype (e.g. most pandas Series).
+fn is_in_numpy(o: u64) -> bool needs { Py } {
+    let numpy = loaded_numpy()
     let kind = Ref { at: if numpy.ok() { Py.get_named(numpy.at, c"dtype") } else { 0 } }
     (move numpy).drop()
     let dtype = Ref { at: if kind.ok() { Py.get_named(o, c"dtype") } else { 0 } }

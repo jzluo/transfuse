@@ -448,6 +448,51 @@ def test_arrays_that_do_not_fit(call, error, message):
         call()
 
 
+@pytest.mark.parametrize(
+    "z",
+    [1 + 2j, np.complex64(1 + 2j), np.complex128(1 + 2j), np.array(np.complex64(1 + 2j), object)],
+    ids=["complex", "complex64", "complex128", "object"],
+)
+def test_a_complex_number_is_not_a_float(z):
+    for call in (
+        lambda: arrays.wave(z),
+        lambda: arrays.wave(np.array(z)),
+        lambda: arrays.wave(np.ones(3), z),
+        lambda: arrays.clamped(1.0, z),
+        lambda: arrays.scaled(z, np.ones(3, np.float32)),
+        lambda: arrays.at1([1.0, z], 1),
+        lambda: arrays.moved(arrays.Body([1, 2, z], b"ab"), [1, 2, 3]),
+        lambda: arrays.joined(arrays.Split([], [], z)),
+    ):
+        with pytest.raises(TypeError, match="expected a float, got"):
+            call()
+    assert arrays.negated(z) == arrays.negated(np.array(z)) == -1 - 2j
+    assert arrays.negated(np.float32(1)) == arrays.negated(np.array(1.0)) == -1.0
+
+
+class NoItem(np.ndarray):
+    def item(self):
+        raise TypeError("it has a unit")
+
+
+class NoDtype(np.ndarray):
+    @property
+    def dtype(self):
+        raise ValueError("it has a unit")
+
+
+class NamedDtype(np.ndarray):
+    dtype = "float64"
+
+
+@pytest.mark.parametrize("dtype", [float, object])
+@pytest.mark.parametrize("cls", [NoItem, NoDtype, NamedDtype])
+def test_0d_ndarray_subclass_with_custom_dtype_or_item_converts(cls, dtype):
+    a = np.array(0.0, dtype).view(cls)
+    assert arrays.wave(a) == 0.0
+    assert arrays.raised(np.ones(1, np.float32), a).tolist() == [1.0]
+
+
 def test_costly_functions_use_every_core():
     x = np.random.default_rng(0).random(400)
     one = [arrays.steps(v, 20_000) for v in x.tolist()]

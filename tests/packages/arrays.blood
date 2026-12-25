@@ -21,6 +21,12 @@ pub fn times(z: nd.Complex128, by: nd.Complex64) -> nd.Complex128 {
     nd.Scalar.mul(z, nd.Complex128 { re: by.re.to_f64(), im: by.im.to_f64() })
 }
 
+/// @python type Number = float | complex
+pub enum Number { Real(f64), Complex(nd.Complex128) }
+pub fn negated(n: Number) -> Number {
+    match n { .Real(x) => .Real(-x), .Complex(z) => .Complex(nd.Complex128 { re: -z.re, im: -z.im }) }
+}
+
 // Arrays that Blood owns.
 
 pub fn copy1(a: nd.View1<i32>) -> nd.Array1<i32> { a.to_array() }

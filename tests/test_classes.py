@@ -123,6 +123,16 @@ def test_defaults_and_constants():
     assert Point.UP == Point(0.0, 1.0)
 
 
+def test_blood_object_parameter_defaults():
+    counter = shapes.Counter(7)
+    assert shapes.sum(counter) == 12 and shapes.sum(counter, counter) == 14
+    assert shapes.finish_at(5) == "at:5"
+    for given in (), (counter,):
+        with pytest.raises(ValueError, match="requires c.n >= least"):
+            shapes.finish_at(8, *given)
+    assert shapes.finish_at(5, counter) == ":7"
+
+
 def test_a_struct_with_a_private_field_stays_in_blood():
     c = Counter(5, step=2)
     assert (c.bump(), c.bump()) == (7, 9)
@@ -170,6 +180,9 @@ def test_a_consumed_or_broken_object_cannot_be_used_again():
     with pytest.raises(RuntimeError, match="this Counter is in use"):
         c.absorb(c)
     assert c.bump() == 4
+    with pytest.raises(TypeError, match="expected a Counter, got int"):
+        c.joined(1)
+    assert c.joined(Counter.at(1)).bump() == 6
 
 
 def test_a_blood_class_can_be_subclassed():

@@ -717,10 +717,10 @@ class Crossing:
 
     # Writing values to Python.
 
-    def put(self, ty: Type, value: str, owned: bool = False, lender: int = -1) -> str:
+    def put(self, ty: Type, value: str, owned: bool = False, lender: str = "-1") -> str:
         """Blood expression producing a `Ref` for `value`, which may be moved if `owned` is true.
-        `lender` is the argument index whose memory a returned array may borrow, or negative to
-        copy."""
+        `lender` is an expression for the index of the argument whose memory a returned array may
+        borrow, or -1 to copy it."""
         copied = "to_owned" if ty.name == "view" else "clone"
         ty = plain(ty)
         moving = owned and self._can_move(ty)

@@ -208,6 +208,9 @@ class Lane:
     params: list[str] = field(default_factory=list)
     before: list[str] = field(default_factory=list)
     """Blood statements run before the call, while the GIL is held."""
+    taking: list[str] = field(default_factory=list)
+    """Infallible statements run after all `before` checks, so moved objects aren't emptied if a
+    later argument fails conversion."""
     within: str = ""
     """The start of a call that takes the rest of the wrapper as a closure."""
     after: list[str] = field(default_factory=list)
@@ -740,7 +743,7 @@ class Bridge:
             case "view":
                 self._view_lane(lane, ty, i, arrays, choose)
             case "object":
-                self._object_lane(lane, ty, param.mode, i)
+                self._object_lane(lane, ty, param.mode, i, default)
             case "closure":
                 lane.before = [f"if !take_callable(tf, {i}) {{ return 0 }}"]
                 lane.argument = self._closure(ty, i)
@@ -794,20 +797,26 @@ class Bridge:
             )
         choose(view if ty.name in VIEWS else f"{view}.to_array()")
 
-    def _object_lane(self, lane: Lane, ty: Type, mode: str, i: int) -> None:
-        name = f"a{i}"
+    def _object_lane(self, lane: Lane, ty: Type, mode: str, i: int, default: str) -> None:
+        name, of = f"a{i}", raw_type(ty)
         index = self.crossing.register(ty.name).index
         how = {"": "READ", "mut": "CHANGE", "move": "CONSUME"}[mode]
+        given = f"Py.arg(tf, {i}) != 0 && " if default else ""
         lane.before = [
             f"let {name}: u64 = 0",
             f"let {name}_at: u64 = 0",
-            f"if !take_object(tf, {i}, {index}, {how}, mut {name}, mut {name}_at) {{ return 0 }}",
+            f"if {given}!take_object(tf, {i}, {index}, {how}, mut {name}, mut {name}_at) "
+            "{ return 0 }",
         ]
         if mode == "move":
-            lane.before.append(f"let v{i} = take<{raw_type(ty)}>({name}, {name}_at)")
-            lane.undo = f"put_back({name}, {name}_at, {{}})"
+            value, undo = f"take<{of}>({name}, {name}_at)", f"put_back({name}, {name}_at, {{}})"
+            if default:
+                value = f"if {name} != 0 {{ {value} }} else {{ {default} }}"
+                undo = f"if {name} != 0 {{{{ {undo} }}}}"
+            lane.taking = [f"let v{i}: {of} = {value}"]
+            lane.undo = undo
         elif mode == "mut":
-            lane.within = f"with_mut({name}, {name}_at, {{ mut v{i}: {raw_type(ty)} => "
+            lane.within = f"with_mut({name}, {name}_at, {{ mut v{i}: {of} => "
             lane.argument = f"mut v{i}"
             if self.crossing.keeps(ty):
                 scan = indent(self.crossing.scan(ty, f"v{i}"))
@@ -815,7 +824,12 @@ class Bridge:
                     f"if Py.has_to_scan(tf, {i}) {{", *scan, f"    Py.end_scan(tf, {i})", "}",
                 ]  # fmt: skip
         else:
-            lane.within = f"with_ref({name}, {name}_at, {{ v{i}: {raw_type(ty)} => "
+            lane.within = f"with_ref({name}, {name}_at, {{ v{i}: {of} => "
+            if default:
+                lane.before.append(
+                    f"let d{i}: Vec<{of}> = if {name} != 0 {{ [] }} else {{ [{default}] }}"
+                )
+                lane.within = f"with_either({name}, {name}_at, d{i}, {{ v{i}: {of} => "
 
     def _service_lane(self, lane: Lane, path: str, i: int) -> None:
         service = self.catalog.services[path]
@@ -907,12 +921,14 @@ class Bridge:
         function, lanes = binding.function, self.lanes(binding)
         within = any(lane.within for lane in lanes)
         arguments = [lane.argument for lane in lanes if not lane.provides]
+        before = [line for lane in lanes for line in lane.before]
+        before += [line for lane in lanes for line in lane.taking]
         for i, argument in enumerate(arguments):
             if within and argument.startswith("move "):
                 # A closure can't move a captured value, but it can take one out of an Option.
                 value = argument.removeprefix("move ")
                 ty = _owned(function.params[i].type)
-                lanes[i].before.append(f"let o{i}: Option<{raw_type(ty)}> = .Some(move {value})")
+                before.append(f"let o{i}: Option<{raw_type(ty)}> = .Some(move {value})")
                 arguments[i] = f"move taken(mut o{i})"
         if binding.expression:
             call = binding.expression.format(*(a.removeprefix("mut ") for a in arguments))
@@ -943,7 +959,6 @@ class Bridge:
         for lane in reversed(lanes):
             if lane.within:
                 body = [lane.within, *indent(body), "})"]
-        before = [line for lane in lanes for line in lane.before]
         # A service's default layer comes with the default layers of the services that it needs.
         # Shorter lists go first, so a Python object for one of those takes precedence.
         provides = sorted((lane.provides for lane in lanes), key=len)
@@ -978,7 +993,7 @@ class Bridge:
         owned = ty.name != "view"
         return self.crossing.put(ty, value, owned, lender=self._lender(binding))
 
-    def _lender(self, binding: Binding) -> int:
+    def _lender(self, binding: Binding) -> str:
         """The argument whose memory a returned array can share, or -1 if the array must be copied.
 
         Python can use the array after the call, so no function may change or consume the argument's
@@ -988,10 +1003,13 @@ class Bridge:
         returned = self.crossing.kind(plain(function.returns))
         lent = returned == "view" or returned == "array" and function.returns.name == "view"
         if not lent or kinds.count("object") != 1 or not {*kinds} <= {"object", "scalar"}:
-            return -1
+            return "-1"
         k = kinds.index("object")
-        path = plain(function.params[k].type).name
-        return binding.place(k) if path not in self._changing else -1
+        i, param = binding.place(k), function.params[k]
+        if plain(param.type).name in self._changing:
+            return "-1"
+        # A default value is dropped after the call.
+        return f"if a{i} != 0 {{ {i} }} else {{ -1 }}" if param.default else str(i)
 
     @cached_property
     def _changing(self) -> set[str]:
@@ -1044,7 +1062,8 @@ class Bridge:
     def _number_or_object(self, param: Param) -> str:
         if plain(param.type).name in ELEMENTS and param.mode != "mut":
             return "number"
-        return "object" if self.crossing.kind(param.type) == "object" and not param.mode else ""
+        is_object = self.crossing.kind(param.type) == "object"
+        return "object" if is_object and not param.mode else ""
 
     def _spread(self, binding: Binding) -> list[str]:
         """The Blood code that broadcasts a function: `loop_N` handles a range of elements, and
@@ -1052,13 +1071,19 @@ class Bridge:
         function, index = binding.function, binding.index
         element = plain(function.returns).name
         takes, gives, read, gather = [], [], [], []
-        arguments, passed, withins = [], ["tf"], []
+        arguments, passed, defaults, withins = [], ["tf"], [], []
         for k, param in enumerate(function.params):
             i, ty = binding.place(k), plain(param.type)
             if self._number_or_object(param) == "object":
+                of, within = raw_type(ty), f"with_ref(a{i}, a{i}_at, "
+                if param.default:
+                    default = self._default(binding, param)
+                    kept = f"if a{i} != 0 {{ [] }} else {{ [{default}] }}"
+                    defaults.append(f"let d{i}: Vec<{of}> = {kept}")
+                    within = f"with_either(a{i}, a{i}_at, d{i}, "
                 takes += [f"a{i}: u64", f"a{i}_at: u64"]
-                withins.append(f"with_ref(a{i}, a{i}_at, {{ v{i}: {raw_type(ty)} => ")
-                gives.append(f"v{i}: {raw_type(ty)}")
+                withins.append(f"{within}{{ v{i}: {of} => ")
+                gives.append(f"v{i}: {of}")
                 arguments.append(f"v{i}")
                 passed.append(f"v{i}")
                 continue
@@ -1122,6 +1147,7 @@ class Bridge:
         body.append("1")
         for within in reversed(withins):
             body = [within, *indent(body), "})"]
+        body = [*defaults, *body]
         layers = [NEEDS, "Crew", *map(raw_path, function.needs)]
         if not function.fails:
             layers.insert(0, "std.tasks.PoolTasks")
@@ -1146,7 +1172,8 @@ class Bridge:
             if self._number_or_object(param) == "object":
                 cls = self.crossing.register(plain(param.type).name).index
                 objects += [f"let a{i}: u64 = 0", f"let a{i}_at: u64 = 0"]
-                checks.append(f" && use_object(tf, {i}, {cls}, mut a{i}, mut a{i}_at)")
+                use = f"use_object(tf, {i}, {cls}, mut a{i}, mut a{i}_at)"
+                checks.append(f" && (given[{i}] == 0 || {use})" if param.default else f" && {use}")
                 passed += [f"a{i}", f"a{i}_at"]
                 continue
             slot = len(wanted)

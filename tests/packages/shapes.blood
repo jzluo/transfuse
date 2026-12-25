@@ -170,8 +170,13 @@ pub fn Counter.break_down(mut c: Counter) { c.n = [c.n][5] }
 pub fn Counter.look_down(c: Counter) -> i64 { [c.n][5] }
 pub fn Counter.finish(move c: Counter) -> str { "${c.label}:${c.n}" }
 pub fn Counter.absorb(mut c: Counter, other: Counter) { c.n += other.n }
+pub fn Counter.joined(move c: Counter, other: Counter) -> Counter {
+    c.n += other.n
+    c
+}
 pub fn Counter.name(c: Counter) -> view str { c.label }
-pub fn sum(a: Counter, b: Counter) -> i64 { a.n + b.n }
+pub fn sum(a: Counter, b: Counter = Counter.at(5)) -> i64 { a.n + b.n }
+pub fn finish_at(least: i64, move c: Counter = Counter.at(5)) -> str requires c.n >= least { (move c).finish() }
 pub fn counters(n: i64) -> Vec<Counter> { [Counter { n: i, step: 1, label: "c$i" } for i in 0..n] }
 pub fn labelled(n: i64) -> Option<(str, Counter)> { if n > 0 { .Some(("n", Counter.at(n))) } else { .None } }
 

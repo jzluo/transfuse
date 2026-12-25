@@ -218,8 +218,14 @@ def test_an_array_inside_an_object_that_never_changes_is_seen_in_place():
         points[0, 0] = 5.0
     with pytest.raises(ValueError, match="WRITEABLE"):
         points.flags.writeable = True
+    assert np.shares_memory(points, arrays.points_of(curve))
     del curve
     assert points.tolist() == [[0.0, 1.0], [1.0, 3.0]]
+
+
+def test_an_array_inside_a_default_value_is_copied():
+    made = [arrays.points_of() for _ in range(20)]
+    assert all(points.shape == (5000, 2) and (points == 1).all() for points in made)
 
 
 def test_an_array_inside_an_object_that_changes_is_copied():
@@ -284,6 +290,16 @@ def test_a_method_takes_arrays():
     x = np.linspace(0, 1, 5000).reshape(50, 100)
     np.testing.assert_allclose(curve.height(x), 2 * x)
     assert curve.height(0.5) == 1.0
+
+
+def test_a_function_with_an_optional_object_takes_arrays():
+    x = np.linspace(0, 1, 5)
+    curve = arrays.Curve([[0.0, 0.0], [1.0, 2.0]])
+    np.testing.assert_allclose(arrays.eased(x), x)
+    np.testing.assert_allclose(arrays.eased(x, curve), 2 * x)
+    assert (arrays.eased(0.5), arrays.eased(0.5, curve)) == (0.5, 1.0)
+    with pytest.raises(TypeError, match="'c': expected a Curve, got int"):
+        arrays.eased(x, 1)
 
 
 def test_elements_that_a_function_refuses():

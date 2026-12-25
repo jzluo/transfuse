@@ -134,6 +134,9 @@ pub fn Curve.at(c: Curve, xs: nd.View1<f64>) -> nd.Array1<f64> requires c.points
 }
 pub fn Curve.height(c: Curve, x: f64) -> f64 { c.at(nd.View1.from_slice([x])).at(0) }
 pub fn Curve.points(c: Curve) -> nd.View2<f64> { c.points.view() }
+/// Evaluates `c` at `x`, defaulting to a straight line from (0, 0) to (1, 1).
+pub fn eased(x: f64, c: Curve = Curve { points: nd.Array2.from_vec(2, 2, [0.0, 0.0, 1.0, 1.0]) }) -> f64 { c.height(x) }
+pub fn points_of(c: Curve = Curve { points: nd.Array2.filled<f64>(5000, 2, 1.0) }) -> nd.View2<f64> { c.points.view() }
 
 /// Counts how often each value from 0 on was seen.
 pub struct Histogram { priv counts: nd.Array1<u64> }

@@ -79,6 +79,11 @@ fn with_ref<T: std.Portable + std.Shareable + std.Storable, R>(page: u64, at: u6
     out
 }
 
+/// Calls `f` with the stored object at `(page, at)`, or with `other[0]` when `page` is 0.
+fn with_either<T: std.Portable + std.Shareable + std.Storable, R>(page: u64, at: u64, other: Vec<T>, f: T -> R from { f }) -> R {
+    if page == 0 { f(other[0]) } else { with_ref(page, at, f) }
+}
+
 // Empties the slot during mutation so a trap leaves it empty.
 fn with_mut<T: std.Portable + std.Shareable + std.Storable, R>(page: u64, at: u64, f: (mut T) -> R from { f }) -> R {
     let value = take<T>(page, at)

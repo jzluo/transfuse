@@ -33,6 +33,17 @@ pub fn Meter.add(mut m: Meter, by: u64) -> u64 {
 }
 pub fn meters(a: Vec<Meter>, b: Option<Meter>) -> u64 { a.len() }
 
+/// A generic Blood-backed list with a single element type `T`.
+pub struct Pile<T> { priv xs: Vec<T> }
+pub fn Pile.new<T: nd.Scalar + std.Copy>(top: T, xs: Vec<T>) -> Pile<T> {
+    let all = xs.clone()
+    all.push(top.clone())
+    Pile { xs: all }
+}
+pub fn Pile.flags<T: nd.Scalar>(p: Pile<T>) -> Pile<bool> { Pile { xs: [true for _ in p.xs] } }
+pub fn Pile.size<N>(p: Pile<N>, others: Vec<Pile<N>>) -> u64 { p.xs.len() }
+pub fn Pile.plus<T: nd.Scalar + std.Copy>(p: Pile<T>, by: nd.View1<T>) -> T { p.xs[0] }
+
 /// @python def spread(first, /, *rest, scale, **named)
 pub fn spread(first: i64, rest: Vec<i64>, scale: i64, named: Map<str, i64>) -> u64 { rest.len() + named.len() }
 pub fn smallest<T: nd.Real + std.Copy>(a: nd.View1<T>, or_else: T) -> T requires a.len() > 0 { a.at(0) }

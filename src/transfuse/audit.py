@@ -129,6 +129,10 @@ def _function(bridge: Bridge, binding: Binding, types: dict[str, dict]) -> dict:
             p["name"] for p, ty in params if "service" in p or crossing.kind(ty) == "closure"
         ],
         "params": [p for p, _ in params],
+        # Concrete type arguments for a generic function version, and the constructed type for
+        # `__init__`.
+        "types": [str(ty) for ty in binding.types],
+        "makes": str(function.returns) if binding.kind == "init" else "",
         "fails": function.fails,
         "requires": function.requires,
     }
@@ -179,7 +183,7 @@ def _collect(bridge: Bridge, ty: Type, types: dict[str, dict]) -> None:
     key, kind = str(ty), crossing.kind(ty)
     if key in types:
         return
-    inside = [plain(arg) for arg in ty.args]
+    inside = [plain(arg) for arg in ty.args] if kind != "object" else []
     if kind in ("record", "union", "enum", "object"):
         cls = crossing.classes[ty.name]
         types[key] = {"kind": kind, **_place(bridge, cls.namespace, cls.name)}

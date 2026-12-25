@@ -116,24 +116,27 @@ fn Choice.pin(mut c: Choice, mut known: Known, o: u64, codes: [u32], i: u64, by:
     }
 }
 
+/// Narrows the choice using a nested Blood-backed object `o`. `rooms` maps each version to its
+/// expected room, and `classes` lists every class accepted by at least one version.
+fn Choice.peek(mut c: Choice, o: u64, classes: [u32], rooms: [u32]) needs { Py } {
+    let room = Py.room_in(o, class_among(o, classes))
+    if room >= 0 { c.narrow(places_of(room.to_u32(), rooms)) }
+}
+
 /// Restricts `c.left` to `some`, unless their intersection is empty.
 fn Choice.narrow(mut c: Choice, some: u64) { if c.left & some != 0 { c.left = c.left & some } }
 
-/// Returns the smallest version that holds every number, as an index from 1, or a version whose
+/// Returns the smallest single-bit version mask that holds every number, or a version whose
 /// argument conversion will fail if none fit. Each mask in `usual` gives the default-dtype versions
 /// for one numeric type parameter when no explicit dtype constrains it.
 fn Choice.best(mut c: Choice, known: [Known], usual: [u64]) -> u64 needs { Py } {
     let found = c.smallest(known, usual)
     let converts = false
     for one in known { if one.same != 0 && one.same & found == 0 { converts = true } }
+    if !converts || has_numpy() { return found }
     // Without NumPy, lists can be converted, but arrays can't.
-    if converts && !has_numpy() {
-        for one in known { c.narrow(one.same) }
-        found = c.smallest(known, usual)
-    }
-    let i: u64 = 1
-    while found >> i != 0 { i += 1 }
-    i
+    for one in known { c.narrow(one.same) }
+    c.smallest(known, usual)
 }
 
 fn Choice.smallest(c: Choice, known: [Known], usual: [u64]) -> u64 {

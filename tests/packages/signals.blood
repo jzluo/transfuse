@@ -1,0 +1,194 @@
+/// Generic classes whose values stay in Blood.
+namespace signals
+
+/// The real numbers `R` that go with a number type.
+pub trait Field<R> { fn size(a: Self) -> R }
+impl Field<f64> for f64 { fn size(a: f64) -> f64 { a.abs() } }
+impl Field<f32> for f32 { fn size(a: f32) -> f32 { a.abs() } }
+impl Field<f64> for nd.Complex128 { fn size(a: nd.Complex128) -> f64 { nd.Scalar.abs(a) } }
+impl Field<f32> for nd.Complex64 { fn size(a: nd.Complex64) -> f32 { nd.Scalar.abs(a).to_f32() } }
+
+/// Something with a loudness.
+pub trait Loud { fn loudness(a: Self) -> f64 }
+
+/// Samples of any type.
+@derive(Eq, Hash, Show)
+pub struct Signal<T> {
+    priv xs: Vec<T>
+    pub rate: f64
+    pub gain: T
+}
+
+/// Copies the samples of an array.
+pub fn Signal.new<T: nd.Scalar + std.Copy>(xs: nd.View1<T>, rate: f64 = 1.0) -> Signal<T> {
+    Signal { xs: xs.to_vec(), rate, gain: nd.Scalar.from_f64(1.0) }
+}
+/// @python @classmethod def one(cls, x)
+pub fn Signal.one<T: nd.Scalar + std.Copy>(x: T) -> Signal<T> {
+    Signal { xs: [x.clone()], rate: 1.0, gain: nd.Scalar.from_f64(1.0) }
+}
+pub fn words() -> Signal<str> { Signal { xs: ["a", "b"], rate: 2.0, gain: "c" } }
+pub fn counts() -> (Signal<u8>, Signal<i64>) { (Signal { xs: [1, 2], rate: 1.0, gain: 1 }, Signal { xs: [], rate: 1.0, gain: 1 }) }
+pub const SILENCE: Signal<f32> = Signal { xs: [], rate: 1.0, gain: 0.0 }
+
+// Methods of every signal.
+
+pub fn Signal.__len__<N>(s: Signal<N>) -> u64 { s.xs.len() }
+/// @python @property def length(self)
+pub fn Signal.length<N>(s: Signal<N>) -> f64 { s.xs.len().to_f64() / s.rate }
+/// @python @length.setter def length(self, value)
+pub fn Signal.set_length<N>(mut s: Signal<N>, value: f64) { s.rate = s.xs.len().to_f64() / value }
+pub fn Signal.joined<N: std.Copy>(move a: Signal<N>, b: Signal<N>) -> Signal<N> {
+    for x in b.xs { a.xs.push(x.clone()) }
+    a
+}
+
+// Methods that need a bound.
+
+pub fn Signal.values<T: nd.Scalar + std.Copy>(s: Signal<T>) -> nd.Array1<T> { nd.Array1.from_vec(s.xs.clone()) }
+pub fn Signal.push<T: nd.Scalar + std.Copy>(mut s: Signal<T>, x: T) { s.xs.push(x.clone()) }
+pub fn Signal.__add__<T: nd.Scalar + std.Copy>(a: Signal<T>, b: Signal<T>) -> Signal<T> requires a.xs.len() == b.xs.len() {
+    Signal { xs: [a.xs[i].add(b.xs[i]) for i in 0..a.xs.len()], rate: a.rate, gain: a.gain.clone() }
+}
+pub fn Signal.plus<T: nd.Scalar + std.Copy>(s: Signal<T>, by: nd.View1<T>) -> nd.Array1<T> requires by.len() == s.xs.len() {
+    nd.Array1.from_vec([s.xs[i].add(by.at(i)) for i in 0..by.len()])
+}
+/// Multiplies the first sample by `x`.
+pub fn Signal.louder<T: nd.Scalar + std.Copy>(s: Signal<T>, x: T) -> T { s.xs[0].mul(x) }
+pub fn Signal.mapped<T: nd.Scalar + std.Copy>(s: Signal<T>, f: T -> T) -> Signal<T> {
+    Signal { xs: [f(x) for x in s.xs], rate: s.rate, gain: s.gain.clone() }
+}
+impl<T: Field<R>, R: nd.Real> Loud for Signal<T> {
+    fn loudness(a: Signal<T>) -> f64 {
+        let most = 0.0
+        for x in a.xs { most = std.num.max(most, x.size().to_f64()) }
+        most
+    }
+}
+impl Loud for [f64] { fn loudness(a: [f64]) -> f64 { a[0].abs() } }
+pub fn Signal.first(s: Signal<nd.Complex64>) -> f32 { s.xs[0].re }
+/// How many samples two signals have.
+pub fn Signal.__or__<N, M>(a: Signal<N>, b: Signal<M>) -> u64 { a.xs.len() + b.xs.len() }
+pub fn Signal.__ior__<N: std.Copy>(move a: Signal<N>, b: Signal<N>) -> Signal<N> { (move a).joined(b) }
+
+// Other places for a signal.
+
+/// One signal for each sample.
+pub fn Signal.split<N: std.Copy>(s: Signal<N>) -> Vec<Signal<N>> {
+    [Signal { xs: [x.clone()], rate: s.rate, gain: s.gain.clone() } for x in s.xs]
+}
+
+/// A `Signal<bool>` can only be created from another signal, not from a constructor.
+pub fn Signal.is_loud<T: Field<R> + std.Copy, R: nd.Real>(s: Signal<T>, least: R) -> Signal<bool> {
+    Signal { xs: [x.size().to_f64() >= least.to_f64() for x in s.xs], rate: s.rate, gain: true }
+}
+pub fn Signal.count(s: Signal<bool>) -> u64 { s.xs.filter { x => x }.len() }
+pub fn longest<N: std.Copy>(among: Vec<Signal<N>>) -> Option<Signal<N>> {
+    if among.is_empty() { return .None }
+    let at: u64 = 0
+    for i in 1..among.len() { if among[i].xs.len() > among[at].xs.len() { at = i } }
+    .Some(Signal { xs: among[at].xs.clone(), rate: among[at].rate, gain: among[at].gain.clone() })
+}
+pub fn total<T: nd.Scalar + std.Copy>(by: nd.View1<T>, s: Signal<T>, other: Option<Signal<T>> = .None) -> T {
+    let sum: T = nd.Scalar.from_f64(0.0)
+    for x in s.xs { sum = sum.add(x) }
+    if other is .Some(o) { for x in o.xs { sum = sum.add(x) } }
+    for i in 0..by.len() { sum = sum.add(by.at(i)) }
+    sum
+}
+/// Two signals in a record.
+pub struct Stereo<T> { pub left: Signal<T>, pub right: Signal<T> }
+pub fn stereo<T: nd.Scalar + std.Copy>(xs: nd.View1<T>) -> Stereo<T> { Stereo { left: Signal.new(xs), right: Signal.one(xs.at(0)) } }
+pub fn swapped<T: nd.Scalar>(move s: Stereo<T>) -> Stereo<T> { Stereo { left: s.right, right: s.left } }
+
+// A class with fewer versions than the array dtypes that construct it.
+
+@derive(Eq, Ord)
+pub struct Spectrum<R> { priv sizes: Vec<R> }
+pub fn Spectrum.new<T: Field<R> + nd.Scalar + std.Copy, R: nd.Real>(xs: nd.View1<T>) -> Spectrum<R> {
+    Spectrum { sizes: [xs.at(i).size() for i in 0..xs.len()] }
+}
+/// `Spectrum<R>` leaves two choices for `T` (real and complex).
+pub fn Spectrum.weighted<T: Field<R> + nd.Scalar + std.Copy, R: nd.Real>(s: Spectrum<R>, by: nd.View1<T>) -> nd.Array1<T> {
+    nd.Array1.from_vec([by.at(i).mul(nd.Scalar.from_f64(s.sizes[i].to_f64())) for i in 0..by.len()])
+}
+/// Lends its numbers to Python, since no function changes a spectrum.
+pub fn Spectrum.sizes<R: nd.Real>(s: Spectrum<R>) -> nd.View1<R> { nd.View1.from_slice(s.sizes) }
+/// The two objects decide together.
+pub fn Spectrum.of<T: Field<R> + std.Copy, R: nd.Real>(s: Spectrum<R>, other: Signal<T>) -> bool {
+    s.sizes.len() == other.xs.len() && s.sizes[0].to_f64() == other.xs[0].size().to_f64()
+}
+
+pub fn Spectrum.__pow__(s: Spectrum<f64>, by: f64 = 2.0) -> Spectrum<f64> { Spectrum { sizes: [x.pow(by) for x in s.sizes] } }
+/// The numbers of both.
+pub fn extended<R: nd.Real + std.Copy>(xs: nd.View1<R>, s: Spectrum<R> = Spectrum { sizes: [] }) -> nd.Array1<R> {
+    let all = xs.to_vec()
+    for x in s.sizes { all.push(x.clone()) }
+    nd.Array1.from_vec(move all)
+}
+pub fn scaled<R: nd.Real + nd.Scalar + std.Copy>(x: R, s: Spectrum<R> = Spectrum { sizes: [] }) -> nd.Array1<R> {
+    nd.Array1.from_vec([x.mul(y) for y in s.sizes])
+}
+/// Every `nd.Scalar` type except `nd.Complex128`.
+priv trait Narrow { fn bits(a: Self) -> u64 }
+impl Narrow for f32 { fn bits(a: f32) -> u64 { 32 } }
+impl Narrow for f64 { fn bits(a: f64) -> u64 { 64 } }
+impl Narrow for nd.Complex64 { fn bits(a: nd.Complex64) -> u64 { 64 } }
+pub fn chain<T: Narrow + Field<R> + nd.Scalar + std.Copy, R: nd.Real>(a: nd.View1<T>, b: nd.View1<T>, limits: Vec<Spectrum<R>> = []) -> nd.Array1<T> {
+    let all = a.to_vec()
+    for x in b.to_vec() { all.push(x.clone()) }
+    nd.Array1.from_vec(move all)
+}
+
+/// Python can only have a `Mark<f32>` or a `Mark<f64>`, which `marks` returns.
+pub struct Mark<T> { priv x: T }
+pub fn marks() -> (Mark<f32>, Mark<f64>) { (Mark { x: 1.0 }, Mark { x: 2.0 }) }
+pub fn marked<T: std.Copy>(x: T, mark: Option<Mark<T>> = .None) -> nd.Array1<T> {
+    let all: Vec<T> = [x.clone()]
+    if mark is .Some(m) { all.push(m.x.clone()) }
+    nd.Array1.from_vec(move all)
+}
+
+/// Pairs an element type with a container class `N` that holds it.
+pub trait Within<N> { fn numbers(n: N) -> Vec<Self> }
+impl Within<Signal<f32>> for f32 { fn numbers(n: Signal<f32>) -> Vec<f32> { n.xs.clone() } }
+impl Within<Spectrum<f64>> for f64 { fn numbers(n: Spectrum<f64>) -> Vec<f64> { n.sizes.clone() } }
+pub fn numbers<T: nd.Real + Within<N>, N>(n: N) -> nd.Array1<T> { nd.Array1.from_vec(Within.numbers(n)) }
+pub fn all_numbers<T: nd.Real + Within<N> + std.Copy, N>(all: Vec<N>) -> nd.Array1<T> {
+    let out: Vec<T> = []
+    for n in all {
+        let some: Vec<T> = Within.numbers(n)
+        for x in some { out.push(x.clone()) }
+    }
+    nd.Array1.from_vec(move out)
+}
+
+/// Keeps Python objects next to values of any type.
+pub struct Shelf<T> { priv things: Vec<(T, python.Kept)>, pub rows: Set<Vec<i64>> = Set.new() }
+pub fn Shelf.new<T: nd.Scalar + std.Copy>(key: nd.View1<T>, thing: python.Kept) -> Shelf<T> {
+    Shelf { things: [(key.at(i), thing) for i in 0..key.len()] }
+}
+pub fn Shelf.last<N>(s: Shelf<N>) -> python.Kept requires s.things.len() > 0 { s.things[s.things.len() - 1].1 }
+pub fn Shelf.clear<N>(mut s: Shelf<N>) { s.things = [] }
+
+/// Values in values.
+pub struct Pile<T> { priv items: Vec<T> }
+pub fn Pile.of(s: Signal<f64>) -> Pile<Signal<f64>> { Pile { items: [Signal { xs: s.xs.clone(), rate: s.rate, gain: s.gain }] } }
+pub fn Pile.top<N>(move p: Pile<N>) -> N fails { NotFound } { p.items.pop()? }
+pub fn Pile.put<N>(mut p: Pile<N>, move x: N) { p.items.push(move x) }
+/// Each pile makes a deeper one, which has to end somewhere.
+pub fn Pile.deeper<N>(move p: Pile<N>) -> Pile<Vec<N>> { Pile { items: [p.items] } }
+
+// Not callable from Python.
+
+pub struct Lost<T> { priv x: T }
+pub fn find<T: std.Copy>(l: Lost<T>) -> T { l.x }
+pub struct Stamp<T> { pub count: i64 }
+pub fn stamped<T: nd.Real>(s: Stamp<T>) -> nd.Array1<T> { nd.Array1.from_vec([]) }
+pub fn mixed<T: nd.Scalar, U>(s: Signal<T>, us: Vec<U>) -> u64 { us.len() }
+/// Maps a sample to a payload type that is private for `f64`.
+pub trait Made<P> { fn made(a: Self) -> P }
+priv struct Large { pub x: f64 }
+impl Made<Large> for f64 { fn made(a: f64) -> Large { Large { x: a } } }
+impl Made<f32> for f32 { fn made(a: f32) -> f32 { a } }
+pub fn parts<T: Made<P> + nd.Real + std.Copy, P>(xs: nd.View1<T>, like: Option<Signal<T>>) -> Vec<P> { [xs.at(i).made() for i in 0..xs.len()] }

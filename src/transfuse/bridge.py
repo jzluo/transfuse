@@ -23,6 +23,7 @@ from .crossing import (
     ARRAYS,
     ELEMENTS,
     HOST_ERRORS,
+    MAX_VERSIONS,
     NEEDS,
     USER,
     VIEWS,
@@ -69,11 +70,13 @@ from .signature import (
     raw_type,
 )
 from .versions import (
-    MAX_VERSIONS,
+    MADE,
     USUAL,
     Choice,
+    Goal,
     TooManyVersions,
     deciders,
+    default,
     find_versions,
     numbers,
     size,
@@ -135,6 +138,9 @@ class Binding:
     different order there."""
     rule: Rule | None = None
     """What to check before the call."""
+    bounds: tuple[tuple[Type, Type], ...] = ()
+    """Extra `(owner, trait)` bounds for a generic function beyond those declared on its type
+    parameters."""
 
     @property
     def source(self) -> str:
@@ -234,6 +240,9 @@ class Constant:
     """The class it belongs to, or None if it belongs to the module."""
 
 
+_LEASES = {"": "READ", "mut": "CHANGE", "move": "CONSUME"}
+"""Runtime lease mode for each Blood parameter mode."""
+
 _TARGETS = {"list": "a list", "map": "a dict", "set": "a set"}
 """The mutable Python types that a `mut` argument is written back to, by kind."""
 
@@ -297,6 +306,8 @@ class Bridge:
         self.traits: dict[str, list[Class]] = {}
         """The classes that implement each trait."""
         self._callbacks: dict[str, tuple[str, str]] = {}
+        self._left_out: dict[str, dict[str, str]] = {}
+        """Skipped versions for each generic function, mapped to the reason each was excluded."""
         self._read()
 
     # Choosing what Python can use.
@@ -320,11 +331,52 @@ class Bridge:
                 self.skipped[name] = str(reason)
         self._read_other_types()
         self._read_traits()
+        self._settle()
+
+    def _settle(self) -> None:
+        """Adds field/trait members to classes and resolves versions of generic functions,
+        repeating until no new classes or generic object types are discovered."""
         done: set[str] = set()
-        while left := [c for path, c in self.crossing.classes.items() if path not in done]:
-            for cls in left:  # the fields can add more classes
-                self._read_class(cls)
-                done.add(cls.path)
+        reasons: dict[str, str] = {}
+        before, now = (-1, -1), (0, 0)
+        while before != now:
+            before = now
+            while left := [c for path, c in self.crossing.classes.items() if path not in done]:
+                for cls in left:  # the fields can add more classes
+                    self._read_class(cls)
+                    done.add(cls.path)
+            for error in self.crossing.errors.values():
+                for case in error.definition.cases:
+                    self.visible_fields(case)
+            for i, binding in enumerate(self.bindings):
+                if binding.function.generics:
+                    versions, key = (), self.key(binding)
+                    try:
+                        versions = self._find_versions(binding)
+                    except Unsupported as reason:
+                        reasons[key] = str(reason)
+                    self.bindings[i] = replace(binding, versions=versions)
+            now = len(self.crossing.classes), len(self.crossing.made)
+        found, self.bindings = self.bindings, []
+        quiet = set()
+        for binding in found:
+            key, first = self.key(binding), len(self.bindings)
+            from_trait = binding.expression and binding.bounds
+            if from_trait:  # versions that lack a built-in trait aren't worth a mention
+                quiet.add(key)
+            if binding.function.generics and not binding.versions:
+                self.skipped |= {} if from_trait else {key: reasons[key]}
+                continue
+            binding = replace(binding, rule=self._rule(binding))
+            versions = tuple(
+                replace(v, index=first + i, rule=binding.rule)
+                for i, v in enumerate(binding.versions)
+            )
+            self.bindings += versions
+            self.bindings.append(replace(binding, index=len(self.bindings), versions=versions))
+        for key, left_out in self._left_out.items():
+            others = {k: v for k, v in self.skipped.items() if k not in left_out}
+            self.skipped = others | ({} if key in quiet or key in others else left_out)
 
     def _read_other_types(self) -> None:
         """Adds public data types that aren't used here, since another package's functions might."""
@@ -352,16 +404,20 @@ class Bridge:
         for trait, owner in self.catalog.implementations(self.package):
             namespace = trait.rpartition(".")[0]
             try:
-                cls = self.crossing.register(owner)
+                cls = self.crossing.register(Type(owner))
             except Unsupported:
                 continue
+            generics = cls.definition.generics
+            if generics and cls.kind != "object":
+                continue
+            this = Type(owner, tuple(map(Type, generics)))
             self.traits.setdefault(trait, []).append(cls)
             has = {b.name for b in self.bindings if b.owner == owner}
             for function, doc in self.catalog.traits[trait]:
 
-                def full(ty: Type, namespace=namespace, owner=owner) -> Type:
+                def full(ty: Type, namespace=namespace, this=this) -> Type:
                     ty = self.catalog.resolve(ty, namespace, ["Self"])
-                    return ty.substitute({"Self": Type(owner)})
+                    return ty.substitute({"Self": this})
 
                 name = f"{owner.removeprefix(f'{cls.definition.namespace}.')}.{function.name}"
                 if function.name in has or name in self.skipped or function.generics:
@@ -373,11 +429,14 @@ class Bridge:
                     params=params,
                     returns=full(function.returns),
                     fails=tuple(self.catalog.find(e, namespace) for e in function.fails),
+                    generics=tuple((name, ()) for name in generics),
                 )
                 bound = bool(params) and plain(params[0].type).name == owner
                 kind = "method" if bound else "static"
+                bounds = ((this, Type(trait)),) if generics else ()
+                binding = Binding(function, 0, cls.namespace, doc, kind, owner, "", trait)
                 try:
-                    self._bind(Binding(function, 0, cls.namespace, doc, kind, owner, trait=trait))
+                    self._bind(replace(binding, bounds=bounds))
                 except Unsupported as reason:
                     self.skipped[name] = str(reason)
 
@@ -414,7 +473,7 @@ class Bridge:
         kind, owner = "function", ""
         if owner_name:
             owner = f"{namespace}.{owner_name}"
-            cls = self.crossing.register(owner)
+            cls = self.crossing.register(Type(owner))
             is_method = bool(function.params) and plain(function.params[0].type).name == owner
             kind = "method" if is_method else "static"
             look = self.catalog.look(path)
@@ -477,39 +536,47 @@ class Bridge:
         return replace(binding, look=look, order=tuple(range(len(names))))
 
     def _bind(self, binding: Binding) -> None:
-        function = binding.function
-        if not function.generics:
+        """Records a binding, checking it now unless its versions depend on discovered object
+        types. `_settle` attaches the concrete versions of generic bindings."""
+        if not binding.function.generics:
             self._check(binding)
-            rule = self._rule(binding)
-            self.bindings.append(replace(binding, index=self._next_index(), rule=rule))
-            return
-        versions = self._find_versions(binding)
-        rule, first = self._rule(binding), self._next_index()
-        versions = tuple(replace(v, index=first + i, rule=rule) for i, v in enumerate(versions))
-        self.bindings += versions
-        self.bindings.append(replace(binding, index=self._next_index(), versions=versions))
+        elif not self._objects(binding):
+            self._find_versions(binding)  # raises if there are none
+        self.bindings.append(binding)
 
-    def _find_versions(self, binding: Binding) -> list[Binding]:
+    def _objects(self, binding: Binding) -> list[Type]:
+        """Blood-backed object types that appear in `binding`'s parameters and use its type
+        parameters."""
+        names = {name for name, _ in binding.function.generics}
+        params = (p.type for p in binding.function.params)
+        objects = [ty for param in params for ty in self.crossing.objects_in(param)]
+        return [ty for ty in objects if ty.names & names]
+
+    def _find_versions(self, binding: Binding) -> tuple[Binding, ...]:
         """The versions of a generic function that can cross to Python."""
-        function = binding.function
+        function, made = binding.function, self.crossing.made
+        objects = self._objects(binding)
+        for ty in objects:
+            if all(ty.name != other.name for other in made):
+                raise Unsupported(f"nothing here gives Python a `{ty.name}`")
+        generics = self.catalog.bounds(function.generics, binding.namespace)
+        goals = [Goal(ty, MADE) for ty in objects] + [Goal(*bound) for bound in binding.bounds]
         try:
-            choices = find_versions(
-                self.catalog, self.catalog.bounds(function.generics, binding.namespace)
-            )
+            choices = find_versions(self.catalog, generics, goals, made, MAX_VERSIONS)
         except TooManyVersions:
             raise Unsupported(f"it has more than {MAX_VERSIONS} versions") from None
         if choices is None:
             raise Unsupported("it is generic, without the bound `nd.Real` or `nd.Scalar`")
         found: list[tuple[Choice, Binding]] = []
         left_out: dict[str, str] = {}
-        refused: list[str] = []
+        refused: list[tuple[Binding, str]] = []
         for choice in choices:
             params = tuple(replace(p, type=p.type.substitute(choice)) for p in function.params)
             returns = function.returns.substitute(choice)
             version = replace(function, params=params, returns=returns, generics=())
             types = tuple(choice.values())
             infers = any(map(self.catalog.is_private, types))
-            version = replace(binding, function=version, types=types, infers=infers)
+            version = replace(binding, function=version, types=types, infers=infers, versions=())
             key = self.key(version)
             why = self.skipped.get(key, "")
             try:
@@ -519,21 +586,45 @@ class Bridge:
                 why = str(reason)
             if why:
                 left_out[key] = why
-                refused += [why] if NO_IMPL not in why else []
+                refused += [(version, why)] if NO_IMPL not in why else []
                 continue
-            for other, same in found:
-                if [p.type for p in same.function.params] == [p.type for p in params]:
-                    name = next(name for name in choice if choice[name] != other[name])
-                    raise Unsupported(f"its type parameter `{name}` can't be inferred")
             found.append((choice, version))
+        self._left_out[self.key(binding)] = left_out
         if not found:
             raise Unsupported(
                 next(iter(left_out.values()), "no supported type satisfies its bounds")
             )
-        if refused:  # calls meant for that version could silently convert to another one
-            raise Unsupported(refused[0])
-        self.skipped |= left_out
-        return [version for _, version in found]
+        wanted = [[p.type for p in version.function.params] for _, version in found]
+        telling = map(self.crossing.telling, zip(*wanted, strict=True))
+        alike: dict[tuple[tuple[Type, ...], ...], list[tuple[Choice, Binding]]] = {}
+        for one, *told in zip(found, *telling, strict=True):
+            alike.setdefault(tuple(told), []).append(one)
+        versions = [self._default_of(function, some) for some in alike.values()]
+        # If a version is missing, calls meant for it could silently convert to another version.
+        others = [self._given_objects(version) for version in versions]
+        for version, why in refused:
+            if self._given_objects(version) in others:
+                raise Unsupported(why)
+        return tuple(versions)
+
+    def _default_of(self, function: Function, found: list[tuple[Choice, Binding]]) -> Binding:
+        """Picks one of several versions that take the same arguments. This is the default version
+        if only callbacks use the type parameters that differ. Raises `Unsupported` otherwise."""
+        names = [name for name in found[0][0] if len({choice[name] for choice, _ in found}) > 1]
+        used = [name for param in function.params for name in _open_names(param.type)]
+        called = {name for param in function.params for name in param.type.names}.difference(used)
+        unknown = [name for name in names if name in used or called.isdisjoint(names)]
+        if unknown:
+            raise Unsupported(f"its type parameter `{unknown[0]}` can't be inferred")
+        choices = [choice for choice, _ in found]
+        usual = default(choices, numbers(function.generics, choices))
+        return next(version for choice, version in found if choice is usual)
+
+    def _given_objects(self, version: Binding) -> list[Type]:
+        """Required Blood-backed object types for this version (objects are never converted across
+        versions)."""
+        params = (p.type for p in version.function.params if not p.default)
+        return [ty for param in params for ty in self.crossing.objects_in(param, always=True)]
 
     def key(self, binding: Binding) -> str:
         """The name of a binding in `skipped`."""
@@ -551,21 +642,27 @@ class Bridge:
         ):
             return [b for b in self.bindings if b.index == int(m[1])]
         if m := re.fullmatch(r"drop_(\d+)", name):
-            path = self.crossing.rooms[int(m[1])]
+            room = str(self.crossing.rooms[int(m[1])])
             return [
                 b for b in self.bindings
-                if b.owner == path or path in str(b.function.returns)
-                or any(path in str(p.type) for p in b.function.params)
+                if b.owner == room or room in str(b.function.returns)
+                or any(room in str(p.type) for p in b.function.params)
             ]  # fmt: skip
         seen = (*seen, block)
         users = [b for b in blocks if b not in seen and name and re.search(rf"\b{name}[(<]", b)]
         return [binding for user in users for binding in self.using(user, blocks, seen)]
 
-    def _next_index(self) -> int:
-        return self.bindings[-1].index + 1 if self.bindings else 0
-
     def _check(self, binding: Binding) -> None:
-        function = binding.function
+        """Raises `Unsupported` if a concrete binding can't cross to Python, and then restores
+        `crossing.made`."""
+        made = dict(self.crossing.made)
+        try:
+            self._check_types(binding.function)
+        except Unsupported:
+            self.crossing.made = made
+            raise
+
+    def _check_types(self, function: Function) -> None:
         self.crossing.python = PYTHON in function.needs
         if len(function.params) >= MAX_PARAMETERS:
             raise Unsupported(f"it has more than {MAX_PARAMETERS - 1} parameters")
@@ -621,7 +718,7 @@ class Bridge:
             crossing.check_out(ty)
             return "value"
         if kind == "object":
-            crossing.register(ty.name)
+            crossing.register(ty)
             return kind
         if kind in ("scalar", "str"):
             return kind
@@ -651,7 +748,8 @@ class Bridge:
 
     def _read_constant(self, path: str, item: dict) -> None:
         namespace = path.rpartition(".")[0]
-        owner = self.crossing.register(namespace) if self.catalog.definition(namespace) else None
+        is_type = self.catalog.definition(namespace) is not None
+        owner = self.crossing.register(Type(namespace)) if is_type else None
         if owner:
             namespace = namespace.rpartition(".")[0]
         ty = self.catalog.resolve(parse_constant(item["sig"]), namespace)
@@ -666,47 +764,50 @@ class Bridge:
 
     def _read_class(self, cls: Class) -> None:
         """Adds the methods and properties that a class gets from its fields and its traits."""
+        names = cls.definition.generics
+        if names and cls.kind != "object":
+            return
         has = {b.name for b in self.bindings if b.owner == cls.path}
-        ty = Type(cls.path)
-        this = Param("self", ty)
+        ty = Type(cls.path, tuple(map(Type, names)))
+        generics = tuple((name, ()) for name in names)
 
-        def add(name: str, others: list[Param], returns: Type, expression: str, kind="method"):
+        def add(name: str, others: list[Param], returns: Type, expression: str, kind="method",
+                trait: str = "") -> None:  # fmt: skip
             if name in has and kind == "method":
                 return
-            params = (replace(this, mode="mut") if kind == "setter" else this, *others)
+            this = Param("self", ty, "mut" if kind == "setter" else "")
             owner = cls.path.removeprefix(f"{cls.definition.namespace}.")
-            function = Function(f"{owner}.{name}", params, returns)
+            function = Function(f"{owner}.{name}", (this, *others), returns, generics=generics)
             binding = Binding(function, 0, cls.namespace, "", kind, cls.path, expression)
             if self.key(binding) in self.skipped:
                 return
             try:
-                self._bind(binding)
+                self._bind(replace(binding, bounds=((ty, Type(trait)),) if trait and names else ()))
             except Unsupported:
                 pass
 
-        implements = {
-            t for t in ("Eq", "Ord", "Hash", "Show") if self.catalog.implements(cls.path, t)
-        }
-        if cls.definition.generics:
-            return
+        def implements(trait: str) -> bool:
+            if names:
+                return any(impl.owner.name == cls.path for impl in self.catalog.impls(trait))
+            return self.catalog.implements(cls.path, trait)
+
+        other = [Param("other", ty)]
         if cls.kind == "object":
             for f in cls.definition.cases[0].fields:
                 if not f.private and field_name(f.name) in (f.name, python_name(f.name)):
                     add(f.name, [], Type("view", (f.type,)), f"{{0}}{member(f.name)}", "getter")
                     add(f.name, [Param("value", f.type, "move")], UNIT,
                         f"{{0}}{member(f.name)} = {{1}}", "setter")  # fmt: skip
-            other = [Param("other", ty)]
-            if "Eq" in implements:
-                add("__eq__", other, Type("bool"), "{0} == {1}")
-            if "Hash" in implements:
-                add("__hash__", [], Type("i64"), "std.Hash.hash({0}).to_i64()")
-        if cls.kind != "record" and "Ord" in implements:
+            if implements("Eq"):
+                add("__eq__", other, Type("bool"), "{0} == {1}", trait="Eq")
+            if implements("Hash"):
+                add("__hash__", [], Type("i64"), "std.Hash.hash({0}).to_i64()", trait="Hash")
+        if cls.kind != "record" and implements("Ord"):
             for name, sign in (("lt", "<"), ("le", "<="), ("gt", ">"), ("ge", ">=")):
-                add(f"__{name}__", [Param("other", ty)], Type("bool"), f"{{0}} {sign} {{1}}")
-        if "Show" in implements and cls.kind != "enum":
-            add("__str__", [], Type("str"), '"${{{0}}}"')
-            if cls.kind == "object":
-                add("__repr__", [], Type("str"), '"${{{0}}}"')
+                add(f"__{name}__", other, Type("bool"), f"{{0}} {sign} {{1}}", trait="Ord")
+        if cls.kind != "enum" and implements("Show"):
+            for name in ("__str__", "__repr__") if cls.kind == "object" else ("__str__",):
+                add(name, [], Type("str"), '"${{{0}}}"', trait="Show")
 
     # Writing Blood code.
 
@@ -864,14 +965,13 @@ class Bridge:
 
     def _object_lane(self, lane: Lane, ty: Type, mode: str, i: int, default: str) -> None:
         name, of = f"a{i}", raw_type(ty)
-        index = self.crossing.register(ty.name).index
-        how = {"": "READ", "mut": "CHANGE", "move": "CONSUME"}[mode]
+        index, room = self.crossing.register(ty).index, self.crossing.room(ty)
         given = f"Py.arg(tf, {i}) != 0 && " if default else ""
         lane.before = [
             f"let {name}: u64 = 0",
             f"let {name}_at: u64 = 0",
-            f"if {given}!take_object(tf, {i}, {index}, {how}, mut {name}, mut {name}_at) "
-            "{ return 0 }",
+            f"if {given}!take_object(tf, {i}, {index}, {room}, {_LEASES[mode]}, mut {name}, "
+            f"mut {name}_at) {{ return 0 }}",
         ]
         if mode == "move":
             value, undo = f"take<{of}>({name}, {name}_at)", f"put_back({name}, {name}_at, {{}})"
@@ -1237,9 +1337,10 @@ class Bridge:
         for k, param in enumerate(function.params):
             i = binding.place(k)
             if self._number_or_object(param) == "object":
-                cls = self.crossing.register(plain(param.type).name).index
+                ty = plain(param.type)
+                place = f"{self.crossing.register(ty).index}, {self.crossing.room(ty)}"
                 objects += [f"let a{i}: u64 = 0", f"let a{i}_at: u64 = 0"]
-                use = f"use_object(tf, {i}, {cls}, mut a{i}, mut a{i}_at)"
+                use = f"use_object(tf, {i}, {place}, mut a{i}, mut a{i}_at)"
                 checks.append(f" && (given[{i}] == 0 || {use})" if param.default else f" && {use}")
                 passed += [f"a{i}", f"a{i}_at"]
                 continue
@@ -1271,35 +1372,30 @@ class Bridge:
 
     def _enter(self, binding: Binding) -> list[str]:
         """Generate `enter_N`, which matches Python arguments and dispatches the binding. For a
-        generic function, `pick_N` selects one version and delegates to its `run_N`."""
+        generic function, `narrow` and `pick_N` select one version, whose `run_N` makes the call."""
         index, versions, out = binding.index, binding.ranked, []
         size = max(len(binding.python_params) + binding.bound, 1)
+        loans = max(self._kinds(b).count("object") for b in versions or [binding])
         if versions:
             for version in versions:
                 before, run = self._run(version)
-                body = [*before, "let out: u64 = 0", *run, "Frame.end(tf, out)"]
                 head = f"priv fn run_{version.index}(tf: u64, given: [u64]) -> u64"
+                body = [*before, "let out: u64 = 0", *run, "Frame.end(tf, out)"]
                 head = f"{head} needs {{ {_ENTERS} }} {{"
                 out.append("\n".join([*self._wants(version), head, *indent(body), "}"]))
-            out.append(self._picker(binding))
-            runs = [f"return run_{version.index}(tf, given)" for version in versions]
-            before = []
-            run = [
-                f"match picked(tf, Inner.pick_{index}(tf, {(1 << len(versions)) - 1})) {{",
-                *(f"    {i} => {{ {run} }}" for i, run in enumerate(runs, 1)),
-                "    _ => {}",
-                "}",
-            ]
+            before, run = [], self._choose(binding)
+            out += [self._picker(binding)] if any("Inner.pick_" in line for line in run) else []
         else:
             before, run = self._run(binding)
         body = [
             "let call = NEW_CALL",
             f"let given: [u64; {size}] = [0; {size}]",
+            *([f"let loans: [Loan; {loans}] = [NO_LOAN; {loans}]"] * bool(loans)),
             *before,
             f"let tf = open(mut call, {index}, mut given)",
             "let out: u64 = 0",
             f"if matched(tf, {index}, mut given, o, args, keywords) {{",
-            *indent(run),
+            *indent([*(["Frame.use_loans(tf, mut loans)"] * bool(loans)), *run]),
             "}",
             "Frame.end(tf, out)",
         ]
@@ -1309,6 +1405,11 @@ class Bridge:
         )
         wants = [] if versions else self._wants(binding)
         return [*out, "\n".join([*wants, head, *indent(body), "}"])]
+
+    def _kinds(self, binding: Binding) -> list[str]:
+        params = binding.function.params
+        self.crossing.python = PYTHON in binding.function.needs
+        return [self._param_kind(params, k) for k in range(len(params))]
 
     def _wants(self, binding: Binding) -> list[str]:
         """Generates the `WANTED_N` table of borrowed arrays and strings, if any."""
@@ -1322,16 +1423,10 @@ class Bridge:
         lanes = self.lanes(binding)
         shown = binding.python_params
         wanted = sum(bool(lane.wanted) for lane in lanes)
-        kinds = [self._param_kind(function.params, k) for k in range(len(function.params))]
-        loans = kinds.count("object")
         passed = ", ".join(["tf", *(p for lane in lanes for p in lane.passed)])
         run = f"out = result(tf, Inner.call_{index}({passed}))"
-        before = [
-            *([f"let arrays: [Array; {wanted}] = [NO_ARRAY; {wanted}]"] * bool(wanted)),
-            *([f"let loans: [Loan; {loans}] = [NO_LOAN; {loans}]"] * bool(loans)),
-        ]
+        before = [f"let arrays: [Array; {wanted}] = [NO_ARRAY; {wanted}]"] if wanted else []
         inside = [
-            *(["Frame.use_loans(tf, mut loans)"] if loans else []),
             *(["Frame.use_python(tf)"] if PYTHON in function.needs else []),
             f"if lend(tf, given, mut arrays, WANTED_{index}) {{ {run} }}" if wanted else run,
         ]
@@ -1345,6 +1440,50 @@ class Bridge:
             ]
         return before, inside
 
+    def _choose(self, binding: Binding) -> list[str]:
+        """Blood statements that select a version of a generic function and return its result.
+
+        Object arguments narrow the candidates first because objects are never converted. Holding
+        their leases prevents another thread from replacing them with a different version via
+        `__init__`. Broadcasting releases those leases and raises `TypeError` if an object's
+        version changed before it is reacquired."""
+        versions, tests = binding.ranked, []
+        decided: list[tuple[int, ...]] = [()] * len(versions)
+        for k in self._deciding(binding):
+            param, i = binding.function.params[k], binding.place(k)
+            types = [plain(v.function.params[k].type) for v in versions]
+            classes, rooms = self.crossing.classes_of(types), [*map(self.crossing.room, types)]
+            test = f"narrow(tf, {i}, {classes}, {_LEASES[param.mode]}, {rooms}, mut left)"
+            tests.append(f"(given[{i}] == 0 || {test})" if param.default else test)
+            if not param.default:  # an optional parameter may be omitted and decide nothing
+                decided = [(*before, room) for before, room in zip(decided, rooms, strict=True)]
+        run = [
+            "match left {",
+            *(
+                f"    {1 << i} => {{ return run_{version.index}(tf, given) }}"
+                for i, version in enumerate(versions)
+            ),
+            "    _ => {}",
+            "}",
+        ]
+        if len(set(decided)) < len(versions):
+            pick = f"picked(tf, Inner.pick_{binding.index}(tf, left))"
+            run.insert(0, f"if !is_single(left) {{ left = {pick} }}")
+        run = [f"if {' && '.join(tests)} {{", *indent(run), "}"] if tests else run
+        return [f"let left: u64 = {(1 << len(versions)) - 1}", *run]
+
+    def _deciding(self, binding: Binding) -> list[int]:
+        """Indices of parameters that take a Blood-backed object whose type varies across
+        versions."""
+        kinds = [self._kinds(version) for version in binding.versions]
+        params = [version.function.params for version in binding.versions]
+        return [
+            k
+            for k in range(len(binding.function.params))
+            if all(some[k] == "object" for some in kinds)
+            and len({plain(some[k].type) for some in params}) > 1
+        ]
+
     def _picker(self, binding: Binding) -> str:
         """Generate `pick_N`, which selects one version from the candidate bit mask `left`."""
         versions, index = binding.ranked, binding.index
@@ -1352,7 +1491,8 @@ class Bridge:
         order = binding.numbers
         linked = deciders(generics, order)
         weighs = []
-        params = enumerate(binding.function.params)
+        done = self._deciding(binding)
+        params = [(k, p) for k, p in enumerate(binding.function.params) if k not in done]
         for k, param in sorted(params, key=lambda kp: kp[1].mode != "mut"):
             o = f"Py.arg(tf, {binding.place(k)})"
             types = [plain(v.function.params[k].type) for v in versions]
@@ -1533,7 +1673,7 @@ class Bridge:
         tables = self._tables(prelude, epilogue)
         drops += [
             f'@export("tf_drop_{i}")\n'
-            f"pub fn drop_{i}(page: u64, at: u64) {{ drop_place<{raw_path(ty)}>(page, at) }}"
+            f"pub fn drop_{i}(page: u64, at: u64) {{ drop_place<{raw_type(ty)}>(page, at) }}"
             for i, ty in enumerate(self.crossing.rooms)
         ]
         code = [
@@ -1569,6 +1709,11 @@ class Bridge:
             place = f"module: {module}, cls: {cls}, name: {blood_string(name)}"
             constants.append(f"ConstantDef {{ {place}, value: {constant.value} }}")
         classes = [self._class_def(cls, case, namespaces) for cls, case in self.class_rows()]
+        rooms = [
+            f"RoomDef {{ name: {blood_string(self.crossing.title(ty))}, "
+            f"keeps: {_bool(self.crossing.keeps(ty))} }}"
+            for ty in self.crossing.rooms
+        ]
         skipped = {blood_string(k): blood_string(v) for k, v in self.skipped.items()}
         sources = {
             "PRELUDE": prelude,
@@ -1596,6 +1741,7 @@ class Bridge:
             *self._members(namespaces),
             _lookup("module_def(i: u32) -> ModuleDef", modules),
             _lookup("class_def(i: u32) -> ClassDef", classes),
+            _lookup("room_def(i: u32) -> RoomDef", rooms),
             _lookup("constant_def(i: u32) -> ConstantDef", constants),
             _lookup("error_case(i: u64) -> Case", self._cases()),
             _lookup(
@@ -1609,19 +1755,20 @@ class Bridge:
         shape = case or (cls.definition.cases[0] if cls.kind == "record" else None)
         fields = ", ".join(blood_string(field_name(f.name)) for f in shape.fields) if shape else ""
         members = {b.name for b in self.members(cls.path)} if not case else set()
-        stays = cls.kind == "object"
+        stays, title = cls.kind == "object", self.crossing.shown(cls)
+        rooms = [ty for ty in self.crossing.rooms if ty.name == cls.path]
         parts = {
             "kind": f".{'Variant' if case else cls.kind.capitalize()}",
             "module": namespaces.index(cls.namespace),
             "name": blood_string(f"{cls.name}.{case.name}" if case else cls.name),
+            "title": blood_string(f"{title}.{case.name}" if case else title),
             "fields": f"[{fields}]",
             "key": blood_string(self._shared_as(cls, case)),
             "own": _bool(cls.path.startswith(f"{self.package}.")),
             "hashable": _bool("__hash__" in members or "__eq__" not in members),
             "doc": f"c{blood_string(cls.doc if stays else '')}",
-            "room": self.crossing.room(cls.path) if stays else -1,
             "constructible": _bool("__init__" in members),
-            "keeps": _bool(stays and self.crossing.keeps(Type(cls.path))),
+            "keeps": _bool(stays and any(map(self.crossing.keeps, rooms))),
         }
         return f"ClassDef {{ {', '.join(f'{k}: {v}' for k, v in parts.items())} }}"
 
@@ -1749,6 +1896,8 @@ class Bridge:
         if binding.kind == "method":
             if name in OPERATORS:
                 yield "OPERATOR"
+            if name in ("__eq__", "__ne__") or name in OPERATORS and name.startswith("__i"):
+                yield "REPLACEABLE"
             if name == "__next__" and function.returns.name == "Option":
                 yield "NEXT"
             if name == "__exit__" and len(function.params) == 1:
@@ -1942,6 +2091,14 @@ def _grid_service(elements: list[str]) -> str:
 def _makes(look: Look | None) -> bool:
     """Whether `new` is the constructor, and not renamed by an `@python` line."""
     return look is None or look.name in ("new", "__init__")
+
+
+def _open_names(ty: Type) -> Iterator[str]:
+    """Yields type names in `ty`, skipping closure (`->`) types."""
+    if ty.name != "->":
+        yield ty.name
+        for arg in ty.args:
+            yield from _open_names(arg)
 
 
 def _slice_axes(params: tuple[Param, ...], i: int) -> int:

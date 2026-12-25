@@ -170,6 +170,14 @@ impl Made<f32> for f32 { fn made(a: f32) -> f32 { a } }
 pub fn remade<T: Made<P> + nd.Scalar + std.Copy, P>(a: nd.View1<T>, times: u64 = 1) -> nd.Array1<T> requires times > 0 { a.to_array() }
 pub fn parts<T: Made<P> + nd.Scalar + std.Copy, P>(a: nd.View1<T>) -> Vec<P> { [a.at(i).made() for i in 0..a.len()] }
 pub fn unsaid<T: Field<R> + nd.Scalar + std.Copy, R: std.Copy>(a: nd.View1<R>) -> T { nd.Scalar.from_f64(0.0) }
+/// Maps a numeric type to a non-numeric type `N` (`str` or `Vec<str>`).
+priv trait Titled<N> { fn title(a: Self) -> N }
+impl Titled<str> for f32 { fn title(a: f32) -> str { "one" } }
+impl Titled<Vec<str>> for f64 { fn title(a: f64) -> Vec<str> { ["one", "two"] } }
+pub fn unsaid_title<T: Titled<N> + nd.Scalar + std.Copy, N>(title: (i64, N)) -> nd.Array1<T> { nd.Array1.from_vec([]) }
+pub fn unsaid_call<T: Titled<N> + nd.Scalar + std.Copy, N>(f: T -> T, title: N) -> T { f(nd.Scalar.from_f64(1.0)) }
+/// Only the callback uses `T`, so it defaults to `f64`.
+pub fn called<T: nd.Scalar + std.Copy>(f: T -> T) -> nd.Array1<T> { nd.Array1.from_vec([f(nd.Scalar.from_f64(1.0))]) }
 
 // Arrays inside other values.
 

@@ -41,6 +41,7 @@ def test_every_mistake_is_found_with_a_simple_example(report):
     example, error = found.pop("depth")
     assert example.startswith("tried.depth(n=") and "ended the process" in error
     assert found == {}  # in particular, no function rejects its generated arguments
+    assert {"Pile.size", "Pile.plus", "Pile.flags"} <= {*report.checked}
     assert "tried.third(xs=[])\n      IndexError" in str(report)
 
 

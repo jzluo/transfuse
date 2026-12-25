@@ -1,8 +1,9 @@
 """Find the versions of a generic function (the concrete types for its type parameters).
 
-A parameter bounded by `nd.Real` or `nd.Scalar` ranges over the matching float and complex types.
-Other parameters follow from trait bounds: given `impl Native<Wide> for f64`, the bound
-`T: Native<N>` binds `N` to `Wide` when `T` is `f64`.
+A parameter bounded by `nd.Real` or `nd.Scalar` ranges over the matching float and complex types. A
+parameter inside a Blood-backed object type ranges over the versions reachable from Python. Other
+parameters follow from trait bounds: given `impl Native<Wide> for f64`, the bound `T: Native<N>`
+binds `N` to `Wide` when `T` is `f64`.
 """
 
 from __future__ import annotations
@@ -26,8 +27,6 @@ RANKED = (
     *("nd.Complex64", "nd.Complex128", "nd.DateTime64", "nd.TimeDelta64"),
 )
 """Array element types in ranking order, from narrowest to widest."""
-MAX_VERSIONS = 64
-"""Maximum versions for one generic function (tracked in a 64-bit mask at runtime)."""
 _MAX_DEPTH = 32
 """Maximum recursion depth when following transitive trait bounds."""
 
@@ -40,51 +39,57 @@ class TooManyVersions(Exception):
 
 
 @dataclass(frozen=True)
-class _Goal:
-    """A bound that has to hold: `owner` implements `trait`."""
+class Goal:
+    """A trait bound to satisfy: `owner` must implement `trait`."""
 
     owner: Type
     trait: Type
     depth: int = 0
 
 
+MADE = Type("made")
+"""Sentinel `Goal.trait` matching `owner` against reachable Blood-backed object types."""
+
+
 @dataclass
 class _Search:
     catalog: Catalog
+    made: Iterable[Type]
     names: set[str]
     """All type-parameter names in scope, including fresh names introduced from `impl`s."""
     fresh: Iterator[int] = field(default_factory=count)
 
-    def solve(self, goals: Sequence[_Goal], chosen: Choice) -> Iterator[Choice]:
+    def solve(self, goals: Sequence[Goal], chosen: Choice) -> Iterator[Choice]:
         """Yields type assignments satisfying all `goals`. A goal whose types are all unknown waits
         for other goals to constrain them."""
-        goals = [_Goal(fill(g.owner, chosen), fill(g.trait, chosen), g.depth) for g in goals]
-        ready = [g for g in goals if g.trait.name in GENERIC_OVER or not self._is_open(g)]
+        goals = [Goal(fill(g.owner, chosen), fill(g.trait, chosen), g.depth) for g in goals]
+        first = [g for g in goals if g.trait == MADE or g.trait.name in GENERIC_OVER]
+        ready = first or [g for g in goals if not self._is_open(g)]
         if not ready:
             yield chosen
             return
-        goal = min(ready, key=lambda g: g.trait.name not in GENERIC_OVER)
+        goal = ready[0]
         rest = [g for g in goals if g is not goal]
         for more, found in self._ways(goal, chosen):
             yield from self.solve([*rest, *more], found)
 
-    def _is_open(self, goal: _Goal) -> bool:
+    def _is_open(self, goal: Goal) -> bool:
         """Whether `goal.owner` and all `goal.trait.args` are still unbound type parameters."""
         return all(ty.name in self.names for ty in (goal.owner, *goal.trait.args))
 
-    def _ways(self, goal: _Goal, chosen: Choice) -> Iterator[tuple[list[_Goal], Choice]]:
+    def _ways(self, goal: Goal, chosen: Choice) -> Iterator[tuple[list[Goal], Choice]]:
         """Yields `(subgoals, chosen)` pairs for every way to satisfy `goal`."""
-        if goal.trait.name in GENERIC_OVER:
-            for name in GENERIC_OVER[goal.trait.name]:
-                if (found := self._match(goal.owner, Type(name), chosen)) is not None:
+        if goal.trait == MADE or goal.trait.name in GENERIC_OVER:
+            numbers = map(Type, GENERIC_OVER.get(goal.trait.name, ()))
+            for ty in self.made if goal.trait == MADE else numbers:
+                if (found := self._match(goal.owner, ty, chosen)) is not None:
                     yield [], found
             return
-        impls = self.catalog.impls(goal.trait.name)
-        if impls is None:
-            # Built-in traits: the compiler refuses the versions that lack them.
+        if not self.catalog.lists_impls(goal.trait.name, goal.owner):
             if self.catalog.can_implement(goal.owner, goal.trait.name):
                 yield [], chosen
             return
+        impls = self.catalog.impls(goal.trait.name)
         for impl in impls if goal.depth < _MAX_DEPTH else ():
             own = {name: Type(f"{name}'{next(self.fresh)}") for name, _ in impl.generics}
             self.names |= {ty.name for ty in own.values()}
@@ -114,10 +119,10 @@ class _Search:
         return chosen
 
 
-def bounds(generics: Generics, names: Choice, depth: int = 0) -> list[_Goal]:
+def bounds(generics: Generics, names: Choice, depth: int = 0) -> list[Goal]:
     """Builds `Goal`s for `generics`, substituting `names` for its type parameters."""
     return [
-        _Goal(names[name], trait.substitute(names), depth)
+        Goal(names[name], trait.substitute(names), depth)
         for name, some in generics
         for trait in some
     ]
@@ -132,20 +137,23 @@ def fill(ty: Type, chosen: Choice) -> Type:
     return ty.map(value)
 
 
-def find_versions(catalog: Catalog, generics: Generics) -> list[Choice] | None:
-    """Returns all type assignments for `generics` satisfying its bounds, or None if any type
-    parameter remains unconstrained. Raises `TooManyVersions` if more than `MAX_VERSIONS` exist."""
+def find_versions(
+    catalog: Catalog, generics: Generics, more: Iterable[Goal], made: Iterable[Type], most: int
+) -> list[Choice] | None:
+    """Returns all type assignments for `generics` satisfying its bounds and `more`, or None if any
+    type parameter remains unconstrained. `made` lists reachable Blood-backed generic object types.
+    Raises `TooManyVersions` if more than `most` versions exist."""
     names = [name for name, _ in generics]
-    search = _Search(catalog, set(names))
+    search = _Search(catalog, made, set(names))
     out: list[Choice] = []
-    goals = bounds(generics, {name: Type(name) for name in names})
+    goals = [*bounds(generics, {name: Type(name) for name in names}), *more]
     for chosen in search.solve(goals, {}):
         version = {name: fill(Type(name), chosen) for name in names}
         if any(ty.names & search.names for ty in version.values()):
             return None
         if version not in out:
             out.append(version)
-        if len(out) > MAX_VERSIONS:
+        if len(out) > most:
             raise TooManyVersions
     return out
 
@@ -165,6 +173,14 @@ def numbers(generics: Generics, choices: Sequence[Choice]) -> list[str]:
 def size(choice: Choice, names: Iterable[str]) -> list[int]:
     """A sort key that puts choices with smaller types for `names` first."""
     return [RANKED.index(choice[name].name) for name in names]
+
+
+def default(choices: Sequence[Choice], names: Sequence[str]) -> Choice:
+    """Returns the default version in `choices`. It has `USUAL` types for as many of `names` as
+    possible, and then the smallest types."""
+    for name in names:
+        choices = [choice for choice in choices if choice[name].name in USUAL] or choices
+    return min(choices, key=lambda choice: size(choice, names))
 
 
 def deciders(generics: Generics, order: Sequence[str]) -> dict[str, int]:

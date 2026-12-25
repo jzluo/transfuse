@@ -79,7 +79,8 @@ def epilogue(bridge: Bridge) -> str:
             lines.append(f"_wait({place}, {python_name(binding.name)!r})")
     if lines:
         lines.insert(0, _WAIT)
-    if arrays := [b for b in bridge.bindings if _is_array(bridge, b)]:
+    whole = [b for b in bridge.bindings if b.index not in bridge.versions]
+    if arrays := [b for b in whole if _is_array(bridge, b)]:
         lines.append(_ARRAY)
         for binding in arrays:
             cls = bridge.crossing.classes[binding.owner]

@@ -9,6 +9,9 @@ struct ClassDef {
     kind: ClassKind
     module: i64
     name: str
+    /// Name shown in error messages. It is the full Blood path if another class shares `name` and
+    /// this one isn't in the package's root namespace.
+    title: str
     /// Field names for a record or variant.
     fields: Vec<str>
     /// Cross-extension sharing key, or empty if the class cannot be shared.
@@ -19,10 +22,17 @@ struct ClassDef {
     hashable: bool
     // Remaining fields apply only to `ClassKind.Object`.
     doc: std.ffi.CStr
-    /// Index into `drop_of` and `tf_rooms`.
-    room: i32
     constructible: bool
     /// Whether instances can retain Python objects (requires GC support).
+    keeps: bool
+}
+
+/// Storage pool metadata for one Blood type held by Python (objects, including each version of a
+/// generic class, and owned array buffers).
+struct RoomDef {
+    /// Type name for error messages, such as "Signal<f64>".
+    name: str
+    /// Whether stored values can hold Python objects.
     keeps: bool
 }
 
@@ -53,7 +63,7 @@ const ARGUMENTS: u64 = 130
 pub fn module() -> u64 {
     provide { Py, Frame, Entries } {
         Py.reserve(CLASSES, ROOMS, SLOT_TEXTS + TEXTS)
-        for room in 0..ROOMS { Py.set_room(room, drop_of(room)) }
+        for room in 0..ROOMS { Py.set_room(room, drop_of(room), room_def(room).keeps) }
         Frame.make_module(NAME, DOC, Entries.exec())
     }
 }
@@ -98,10 +108,13 @@ fn fill_module(root: u64, value: u64) needs { Py, Entries, std.Unsafe } fails { 
         some(settled(SLOT_PLACES, Ref { at: Py.new_dict() }))?
     }
     let ok = set_attribute(root, "__blood_source__", Ref.to(Py.slot(SLOT_PLACES)))
-    for cls in 0..CLASSES {
-        let def = class_def(cls)
-        if def.kind is .Variant { continue }
-        ok = ok && set_attribute(Py.list_at(modules.at, def.module), def.name, Ref.to(Py.class(cls)))
+    // Bind this package's classes last so they shadow dependency classes with the same name.
+    for own in [false, true] {
+        for cls in 0..CLASSES {
+            let def = class_def(cls)
+            if def.kind is .Variant || def.own != own { continue }
+            ok = ok && set_attribute(Py.list_at(modules.at, def.module), def.name, Ref.to(Py.class(cls)))
+        }
     }
     for i in 0..CONSTANTS {
         let def = constant_def(i)
@@ -202,7 +215,7 @@ fn add_class(def: ClassDef, cls: u32, move made: Ref) needs { Py, Entries, std.U
         (move kind).drop()
         fail Stop {}
     }
-    Py.set_class(cls, (move kind).give(), (move parts).give(), def.room, def.keeps)
+    Py.set_class(cls, (move kind).give(), (move parts).give())
 }
 
 /// Attaches methods and properties defined for class `cls` onto type `kind`.

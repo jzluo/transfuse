@@ -283,7 +283,7 @@ fn get_pairs(tf: u64, o: u64) -> Held needs { Py } fails { Stop } {
 
 /// Reads a record's fields into a held tuple in field order.
 fn get_fields(tf: u64, o: u64, cls: u32) -> Held needs { Py } fails { Stop } {
-    if !is_a(o, Py.class(cls)) { fail not_a(tf, cls, o) }
+    if !is_a(o, Py.class(cls)) { fail not_a(tf, [cls], o) }
     let names = Py.fields(cls)
     let out = Items.tuple(Py.tuple_len(names).to_u64())
     for i in 0..Py.tuple_len(names) { out.add(Ref { at: Py.get(o, Py.tuple_at(names, i)) }) }
@@ -294,19 +294,22 @@ fn get_fields(tf: u64, o: u64, cls: u32) -> Held needs { Py } fails { Stop } {
 fn get_member(tf: u64, o: u64, cls: u32) -> i64 needs { Py } fails { Stop } {
     let members = Py.fields(cls)
     for i in 0..Py.tuple_len(members) { if Py.tuple_at(members, i) == o { return i } }
-    fail not_a(tf, cls, o)
+    fail not_a(tf, [cls], o)
 }
 
 /// Returns the variant index of `o` in union `cls` (variant classes follow `cls` immediately).
 fn get_variant(tf: u64, o: u64, cls: u32, count: u32) -> u32 needs { Py } fails { Stop } {
     for i in 0..count { if is_a(o, Py.class(cls + 1 + i)) { return i } }
-    fail not_a(tf, cls, o)
+    fail not_a(tf, [cls], o)
 }
 
-fn not_a(tf: u64, cls: u32, got: u64) -> Stop needs { Py } {
-    let name = class_def(cls).name
-    let article = if "AEIOU".contains(std.text.from_scalar(name.byte(0).to_u32())) { "an" } else { "a" }
-    wrong_type(tf, "${article} ${name}", got)
+/// Raises TypeError when `got` isn't an instance of any class in `classes`.
+fn not_a(tf: u64, classes: [u32], got: u64) -> Stop needs { Py } {
+    let expected = std.text.join([class_def(cls).title.clone() for cls in classes], " or ")
+    let article = if "AEIOUaeiou".contains(std.text.from_scalar(expected.byte(0).to_u32())) { "an" } else { "a" }
+    let name = type_name(got)
+    for cls in 0..CLASSES { if Py.class(cls) == Py.type_of(got) { name = class_def(cls).title } }
+    refuse(tf, TYPE_ERROR, "expected ${article} ${expected}, got ${name}")
 }
 
 /// Runtime tag distinguishing alternatives in an `either` union (such as `int | str`).
@@ -357,7 +360,7 @@ fn Form.name(form: Form) -> str {
         .Path => "path", .Array => "array",
         .Parts(what) => ["date", "time", "datetime", "datetime", "timedelta", "UUID", "IPv4Address", "IPv6Address", "slice"][what.to_u64()],
         .Text(what) => text_name(what),
-        .Class(cls) => class_def(cls).name,
+        .Class(cls) => class_def(cls).title,
     }
 }
 

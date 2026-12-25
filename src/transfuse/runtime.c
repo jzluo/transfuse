@@ -33,10 +33,11 @@
 
 /* Function flags read by C. calls.blood defines additional flags used only in Blood. */
 enum {
-    TF_OPERATOR = 1,   /* returns NotImplemented for an operand of the wrong type */
-    TF_NEXT = 2,       /* None ends the iteration */
-    TF_HOLDS_GIL = 64, /* runs with the GIL held, for `needs { python.Python }` */
-    TF_CALLS_C = 1024, /* needs a service with C functions */
+    TF_OPERATOR = 1,       /* returns NotImplemented for an operand of the wrong type */
+    TF_NEXT = 2,           /* None ends the iteration */
+    TF_HOLDS_GIL = 64,     /* runs with the GIL held, for `needs { python.Python }` */
+    TF_CALLS_C = 1024,     /* needs a service with C functions */
+    TF_REPLACEABLE = 2048, /* an operator Python can fall back from (==, !=, in-place) */
 };
 
 /* Location of a Blood-owned value: page handle and slot index (page 0 means empty). */
@@ -48,13 +49,12 @@ typedef struct {
 static struct tf_class {
     PyObject *type;
     PyObject *names; /* interned field names for a record, or enum members */
-    int room;        /* index in tf_rooms for this class's Blood storage */
-    int keeps;       /* whether instances can hold Python objects */
 } *tf_classes;
 
 /* Per-type storage pools for Blood values owned by Python objects. */
 static struct tf_room {
     void (*drop)(uint64_t page, uint64_t at);
+    bool keeps; /* whether the values can hold Python objects */
     _Atomic(int) locked;
     tf_place *free; /* free slot stack */
     size_t count, room;
@@ -98,10 +98,11 @@ typedef struct {
 typedef struct {
     TF_HEAD
     tf_place place;
-    tf_keeps *keeps;         /* only for a class that keeps objects */
+    int room;                /* index in tf_rooms (distinguishes generic class versions);
+                                stable while a call holds a lease on the object */
+    tf_keeps *keeps;         /* allocated only when a stored value can hold Python objects */
     _Atomic(int64_t) users;  /* how many calls and arrays read it, or a state below */
     atomic_int stuck;        /* a trapped call was reading it, and never released it */
-    int cls;
     PyObject *weakrefs;
 } tf_object;
 
@@ -118,13 +119,18 @@ typedef struct {
 enum { TF_CHANGING = -1, TF_CONSUMED = -2, TF_LOST = -3 };
 enum { TF_READ, TF_CHANGE, TF_CONSUME };
 
-/* Status codes from tf_use (error messages live in objects.blood). */
-enum { TF_USABLE, TF_NOT_ONE, TF_IS_CONSUMED, TF_IS_LOST, TF_IN_USE, TF_NEVER_MADE, TF_IS_STUCK };
+/* Status codes for acquiring an object (error messages live in objects.blood).
+   TF_IN_OTHER_ROOM is offset by the object's actual room index. */
+enum {
+    TF_USABLE, TF_NOT_ONE, TF_IS_CONSUMED, TF_IS_LOST, TF_IN_USE, TF_NEVER_MADE, TF_IS_STUCK,
+    TF_IN_OTHER_ROOM,
+};
 
 typedef struct {
     tf_object *object;
-    int mode;
-    int scanned; /* the objects that it keeps have been scanned */
+    int arg;         /* index in call->given */
+    uint8_t mode;
+    uint8_t scanned; /* whether the Python objects that it keeps have been scanned */
 } tf_loan;
 
 _Static_assert(sizeof(tf_loan) == 2 * 8, "Loan in calls.blood has another size");
@@ -642,9 +648,10 @@ static void tf_assume_kept(tf_call *call, tf_object *object)
 static void tf_release_loans(tf_call *call)
 {
     for (int i = 0; call->entered && i < call->loan_count; i++) {
+        tf_object *object = call->loans[i].object;
         if (call->loans[i].mode == TF_CHANGE && !call->loans[i].scanned &&
-            call->loans[i].object->keeps != NULL) {
-            tf_assume_kept(call, call->loans[i].object);
+            tf_rooms[object->room].keeps) {
+            tf_assume_kept(call, object);
         }
     }
     for (int i = 0; i < call->loan_count; i++) {
@@ -810,7 +817,7 @@ void tf_found(uint64_t tf, const uint64_t *ids, size_t count, uint64_t walked)
    end of the call, since that can run any code. */
 static void tf_take_scan(tf_call *call, tf_object *object)
 {
-    if (!tf_classes[object->cls].keeps) {
+    if (object->keeps == NULL && !tf_rooms[object->room].keeps) {
         return;
     }
     if (object->keeps == NULL) {
@@ -858,19 +865,18 @@ void tf_end_scan(uint64_t tf, uint64_t i)
     }
 }
 
-/* Binds `(page, at)` to `self` inside `__init__`, returning a `tf_use` status code on failure. */
-int32_t tf_wrap_self(uint64_t tf, uint32_t cls, uint64_t page, uint64_t at)
+/* Binds `(page, at)` in `room` to `self` inside `__init__`, returning a status code on failure. */
+int32_t tf_wrap_self(uint64_t tf, uint32_t room, uint64_t page, uint64_t at)
 {
     tf_call *call = TF_CALL(tf);
-    int room = tf_classes[cls].room;
     tf_object *self = (tf_object *)call->given[0];
     int64_t idle = 0;
     if (call->failed || !atomic_compare_exchange_strong(&self->users, &idle, TF_CHANGING)) {
-        tf_drop(room, (tf_place){page, at});
+        tf_drop((int)room, (tf_place){page, at});
         return call->failed ? TF_USABLE : TF_IN_USE;
     }
-    tf_drop(room, self->place);
-    self->cls = (int)cls;
+    tf_drop(self->room, self->place);
+    self->room = (int)room;
     self->place = (tf_place){page, at};
     atomic_store(&self->stuck, 0);
     tf_take_scan(call, self);
@@ -878,21 +884,20 @@ int32_t tf_wrap_self(uint64_t tf, uint32_t cls, uint64_t page, uint64_t at)
     return TF_USABLE;
 }
 
-/* Allocates a Python wrapper object of class `cls` for the Blood value at `(page, at)`. */
-uint64_t tf_wrap(uint64_t tf, uint32_t cls, uint64_t page, uint64_t at)
+/* Allocates a Python wrapper object of class `cls` for the Blood value at `(page, at)` in `room`. */
+uint64_t tf_wrap(uint64_t tf, uint32_t cls, uint32_t room, uint64_t page, uint64_t at)
 {
     tf_call *call = TF_CALL(tf);
-    int room = tf_classes[cls].room;
     if (page == 0) {
         return 0;
     }
     PyTypeObject *type = (PyTypeObject *)TF_OBJECT_OF(tf_maker(tf, cls));
     tf_object *object = call->failed ? NULL : (tf_object *)PyType_GenericAlloc(type, 0);
     if (object == NULL) {
-        tf_drop(room, (tf_place){page, at});
+        tf_drop((int)room, (tf_place){page, at});
         return 0;
     }
-    object->cls = (int)cls;
+    object->room = (int)room;
     object->place = (tf_place){page, at};
     tf_take_scan(call, object);
     return TF_ID(object);
@@ -956,32 +961,88 @@ static int tf_use(PyObject *value, uint32_t cls, uint32_t mode)
     return why;
 }
 
-/* Acquires argument `i` for the duration of the call and records the loan. */
-int32_t tf_take_object(uint64_t tf, uint64_t i, uint32_t cls, uint32_t mode, uint64_t *page,
-                       uint64_t *at)
+/* Acquires argument `i` until the end of the call, unless the call already has it. */
+static int tf_hold_argument(tf_call *call, uint64_t i, uint32_t cls, uint32_t mode)
 {
-    tf_call *call = TF_CALL(tf);
-    tf_object *object = (tf_object *)call->given[i];
+    for (int k = 0; k < call->loan_count; k++) {
+        if (call->loans[k].arg == (int)i) {
+            return TF_USABLE;
+        }
+    }
     int why = tf_use(call->given[i], cls, mode);
     if (why == TF_USABLE) {
-        call->loans[call->loan_count++] = (tf_loan){object, (int)mode, 0};
+        call->loans[call->loan_count++] =
+            (tf_loan){(tf_object *)call->given[i], (int)i, (uint8_t)mode, 0};
+    }
+    return why;
+}
+
+/* Acquires argument `i`, whose value has to be in `room`. */
+int32_t tf_take_object(uint64_t tf, uint64_t i, uint32_t cls, uint32_t room, uint32_t mode,
+                       uint64_t *page, uint64_t *at)
+{
+    tf_call *call = TF_CALL(tf);
+    int why = tf_hold_argument(call, i, cls, mode);
+    if (why == TF_USABLE) {
+        tf_object *object = (tf_object *)call->given[i];
+        if (object->room != (int)room) {
+            return TF_IN_OTHER_ROOM + object->room;
+        }
         *page = object->place.page;
         *at = object->place.at;
     }
     return why;
 }
 
-/* Temporarily borrows a nested Blood-backed object while copying it. */
-int32_t tf_borrow_object(uint64_t Py_UNUSED(tf), uint64_t o, uint32_t cls, uint64_t *page,
-                         uint64_t *at)
+/* Acquires argument `i` and writes its room index to `*room`. */
+int32_t tf_find_room(uint64_t tf, uint64_t i, uint32_t cls, uint32_t mode, uint32_t *room)
+{
+    tf_call *call = TF_CALL(tf);
+    int why = tf_hold_argument(call, i, cls, mode);
+    if (why == TF_USABLE) {
+        *room = (uint32_t)((tf_object *)call->given[i])->room;
+    }
+    return why;
+}
+
+/* Returns the room index for a nested instance of `cls`, or -1 if `o` isn't usable. */
+int32_t tf_room_in(uint64_t o, uint32_t cls)
+{
+    if (tf_use(TF_OBJECT_OF(o), cls, TF_READ) != TF_USABLE) {
+        return -1;
+    }
+    tf_object *object = (tf_object *)TF_OBJECT_OF(o);
+    int room = object->room;
+    atomic_fetch_sub(&object->users, 1);
+    return room;
+}
+
+/* Temporarily borrows a nested Blood-backed object in `room` so the caller can copy it. */
+int32_t tf_borrow_object(uint64_t o, uint32_t cls, uint32_t room, uint64_t *page, uint64_t *at)
 {
     int why = tf_use(TF_OBJECT_OF(o), cls, TF_READ);
     if (why == TF_USABLE) {
-        tf_place place = ((tf_object *)TF_OBJECT_OF(o))->place;
-        *page = place.page;
-        *at = place.at;
+        tf_object *object = (tf_object *)TF_OBJECT_OF(o);
+        if (object->room != (int)room) {
+            why = TF_IN_OTHER_ROOM + object->room;
+            atomic_fetch_sub(&object->users, 1);
+            return why;
+        }
+        *page = object->place.page;
+        *at = object->place.at;
     }
     return why;
+}
+
+/* Clears TF_OPERATOR so a TypeError surfaces directly when both operands share a class with
+   mismatched type arguments; Python's fallback error would only name the class. */
+void tf_insist(uint64_t tf, uint32_t count)
+{
+    tf_call *call = TF_CALL(tf);
+    if (call->flags & TF_OPERATOR && !(call->flags & TF_REPLACEABLE) && count > 1 &&
+        call->given[1] != NULL && Py_TYPE(call->given[0]) == Py_TYPE(call->given[1])) {
+        call->flags &= ~TF_OPERATOR;
+    }
 }
 
 void tf_return_object(uint64_t tf, uint64_t o)
@@ -1026,7 +1087,7 @@ static void tf_object_dealloc(PyObject *self)
     if (object->weakrefs != NULL) {
         PyObject_ClearWeakRefs(self);
     }
-    tf_drop(tf_classes[object->cls].room, object->place);
+    tf_drop(object->room, object->place);
     if (object->keeps != NULL) {
         tf_list_clear(&object->keeps->held);
         PyMem_Free(object->keeps);
@@ -1380,14 +1441,15 @@ uint64_t tf_new_type(uint64_t name, const char *doc, bool constructible, bool ke
     return TF_ID(PyType_FromSpec(&spec));
 }
 
-void tf_set_class(uint32_t cls, uint64_t type, uint64_t names, int32_t room, bool keeps)
+void tf_set_class(uint32_t cls, uint64_t type, uint64_t names)
 {
-    tf_classes[cls] = (struct tf_class){TF_OBJECT_OF(type), TF_OBJECT_OF(names), room, keeps};
+    tf_classes[cls] = (struct tf_class){TF_OBJECT_OF(type), TF_OBJECT_OF(names)};
 }
 
-void tf_set_room(uint32_t room, void (*drop)(uint64_t page, uint64_t at))
+void tf_set_room(uint32_t room, void (*drop)(uint64_t page, uint64_t at), bool keeps)
 {
     tf_rooms[room].drop = drop;
+    tf_rooms[room].keeps = keeps;
 }
 
 /* Allocates the extension's class, room, and cache-slot tables once at module init. */

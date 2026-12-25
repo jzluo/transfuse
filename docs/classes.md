@@ -39,10 +39,12 @@ dice.roll()  # 2
 - `T.new` is the constructor. A function whose first parameter is a `T` is a method, any other
   `T.name` is a static method, and `pub const T.NAME` is a class attribute.
 - `Eq`, `Ord`, `Hash` and `Show` give `==`, `<`, `hash()` and `str()`.
-- A method named like `__getitem__`, `__next__`, `__add__`, `__call__` or `__exit__` does what it
-  does in Python. An operator that receives an incompatible type returns `NotImplemented`.
+- Special methods such as `__getitem__`, `__next__`, `__add__`, `__call__`, and `__exit__`
+  implement Python's protocols. An operator returns `NotImplemented` for an operand of the wrong
+  type. If both operands have the same generic class but their type arguments don't match, it raises
+  a `TypeError`. The exceptions are `==`, `!=` and the in-place operators.
 - An enum without values is an `enum.Enum`.
-- Python classes can inherit from one that stays in Blood.
+- Python classes can inherit from a class that stays in Blood.
 - A child namespace, such as `shapes.solid`, becomes a submodule.
 
 An object that stays in Blood can be used from several threads: calls that only read it can overlap,
@@ -51,6 +53,38 @@ and one that would conflict with a change raises a `RuntimeError`. A function th
 
 Inside another value, such as a list, a dataclass or a dict, these objects are copied, and so are
 the ones that Blood lends out with `-> view T`.
+
+## Generic structs
+
+A generic struct with a private field becomes a single Python class. Each instance keeps its
+concrete type argument, which doesn't have to be a number.
+
+```blood
+/// Values in order.
+pub struct Track<T> { priv xs: Vec<T> }
+pub fn Track.new<T: nd.Scalar + std.Copy>(xs: nd.View1<T>) -> Track<T> { Track { xs: xs.to_vec() } }
+pub fn Track.scaled<T: nd.Scalar + std.Copy>(t: Track<T>, by: T) -> nd.Array1<T> {
+    nd.Array1.from_vec([x.mul(by) for x in t.xs])
+}
+pub fn Track.add<T: std.Copy>(mut t: Track<T>, other: Track<T>) {
+    for x in other.xs { t.xs.push(x.clone()) }
+}
+pub fn Track.__len__<T>(t: Track<T>) -> u64 { t.xs.len() }
+pub fn labels() -> Track<str> { Track { xs: ["start", "end"] } }
+```
+
+```python
+import numpy as np
+from shapes import Track, labels
+
+small, large = Track(np.ones(2, "f4")), Track(np.ones(2, "f8"))
+small.scaled(2).dtype.name  # 'float32'
+small.add(large)  # raises TypeError
+len(labels())  # 2
+```
+
+An instance is never converted to another `T`; the remaining arguments in a call are converted to
+match its `T`, or rejected.
 
 ## Saying how something looks
 

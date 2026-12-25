@@ -27,6 +27,8 @@ INTS = ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
 FLOATS = ("f16", "f32", "f64")
 SCALARS = {*INTS, *FLOATS, "bool"}
 TYPES = ("struct", "enum", "refined")
+_LISTED = ("Eq", "Ord", "Hash", "Show")
+"""Built-in Blood traits whose `impl`s appear in a package's item list."""
 _LAYER = re.compile(
     r"^[ \t]*pub[ \t]+(?:shareable[ \t]+)?layer\b[^{=\n]*?(?:\bneeds\s*\{([^}]*)\}|\{|$)",
     re.MULTILINE,
@@ -56,7 +58,7 @@ class Catalog:
         self.items = {item["name"]: item for item in items}
         self._show = show
         self._read_others = others
-        self._impls: dict[str, list[Impl] | None] = {}
+        self._impls: dict[str, list[Impl]] = {}
         self._packages = {name.partition(".")[0] for name in self.items}
         """The packages whose definitions are all in `items`."""
         self._known: dict[str, Definition | None] = {}
@@ -104,16 +106,18 @@ class Catalog:
         self.load(p for p, item in self.items.items() if item["kind"] in kinds or item.get("doc"))
 
     def implementations(self, package: str) -> Iterator[tuple[str, str]]:
-        """Each trait of a package, with a type from any package that implements it."""
+        """Each non-generic public trait of `package` paired with each defined type that implements
+        it (including generic types that implement it for at least one set of type arguments)."""
+        found = {}
         for path, item in self.items.items():
-            if path.partition(".")[0] != package:
-                continue
-            found = re.fullmatch(r"impl ([\w.#]+) for ([\w.#]+)", item["sig"])
-            if item["kind"] == "impl" and found:
-                namespace = path.rpartition(".")[0]
-                trait, owner = (self.find(name, namespace) for name in found.groups())
-                if trait in self.traits:
-                    yield trait, owner
+            if item["kind"] == "impl" and path.partition(".")[0] == package:
+                impl, namespace = parse_impl(item["sig"]), path.rpartition(".")[0]
+                trait = self.find(impl.trait.name, namespace)
+                names = [name for name, _ in impl.generics]
+                owner = self.resolve(impl.owner, namespace, names).name
+                if trait in self.traits and not impl.trait.args and self.definition(owner):
+                    found[trait, owner] = None
+        yield from found
 
     @cached_property
     def _everything(self) -> dict[str, dict]:
@@ -134,44 +138,56 @@ class Catalog:
 
         def full(ty: Type) -> Type:
             args = tuple(self.resolve(arg, namespace, names) for arg in ty.args)
-            return Type(self._trait(ty.name, namespace, self.items), args)
+            items = self._items_for(f"{namespace}.{ty.name}")
+            return Type(self._trait(ty.name, namespace, items), args)
 
         return tuple((name, tuple(map(full, some))) for name, some in generics)
 
-    def impls(self, trait: str) -> list[Impl] | None:
-        """Every known `impl` of `trait`, with resolved names, or None for a built-in trait."""
+    def impls(self, trait: str) -> list[Impl]:
+        """Every known `impl` of `trait` (including external dependencies for external traits),
+        with resolved names."""
         if trait not in self._impls:
-            package, dot, name = trait.partition(".")
-            items = self._everything if dot and package not in self._packages else self.items
-            found = []
+            items, name = self._items_for(trait), trait.rpartition(".")[2]
+            self._impls[trait] = []
             for path, item in items.items():
-                if item["kind"] != "impl" or name.rpartition(".")[2] not in item["sig"]:
+                if item["kind"] != "impl" or name not in item["sig"]:
                     continue
                 impl, namespace = parse_impl(item["sig"]), path.rpartition(".")[0]
                 if self._trait(impl.trait.name, namespace, items) == trait:
-                    found.append(self._full_impl(impl, namespace))
-            known = items.get(trait, {}).get("kind") == "trait"
-            self._impls[trait] = found if known else None
+                    self._impls[trait].append(self._full_impl(impl, trait, namespace))
         return self._impls[trait]
 
-    def _full_impl(self, impl: Impl, namespace: str) -> Impl:
+    def _items_for(self, trait: str) -> dict[str, dict]:
+        """Returns `self.items` for local traits, or `self._everything` for external traits."""
+        package, dot, _ = trait.partition(".")
+        return self._everything if dot and package not in self._packages else self.items
+
+    def _full_impl(self, impl: Impl, trait: str, namespace: str) -> Impl:
         names = [name for name, _ in impl.generics]
         args = tuple(self.resolve(arg, namespace, names) for arg in impl.trait.args)
         owner = self.resolve(impl.owner, namespace, names)
         generics = self.bounds(impl.generics, namespace)
-        return Impl(replace(impl.trait, args=args), owner, generics)
+        definition = self.definition(owner.name)
+        if definition and trait in definition.derives:
+            generics = tuple((name, (*some, Type(trait))) for name, some in generics)
+        return Impl(Type(trait, args), owner, generics)
+
+    def lists_impls(self, trait: str, ty: Type) -> bool:
+        """Whether `impls(trait)` is complete for `ty` (so a missing `impl` means `ty` doesn't
+        implement `trait`)."""
+        if self._items_for(trait).get(trait, {}).get("kind") == "trait":
+            return True
+        return trait in _LISTED and ty.name.partition(".")[0] in self._packages
 
     def can_implement(self, ty: Type, trait: str) -> bool:
-        """Whether `ty` might implement a built-in trait. Returns True whenever the definition
+        """Whether `ty` might implement an unlisted trait. Returns True whenever the definition
         alone isn't enough to rule it out, leaving the final check to the Blood compiler."""
         definition = self.definition(ty.name)
-        if trait == "Copy":
-            if definition and "Copy" not in definition.derives:
-                return False
-            return ty.name not in ("str", "Vec", "Map", "Set")
-        if trait in ("Eq", "Ord", "Hash", "Show") and ty.name.partition(".")[0] in self._packages:
-            return self.implements(ty.name, trait)
-        return True
+        if trait != "Copy":
+            return True
+        if definition:
+            return "Copy" in definition.derives
+        return ty.name not in ("str", "Vec", "Map", "Set")
 
     def find(self, name: str, namespace: str) -> str:
         """The full path of a name used in `namespace`."""

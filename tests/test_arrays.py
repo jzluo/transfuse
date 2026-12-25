@@ -230,8 +230,10 @@ def test_type_parameter_inferred_from_trait_bounds():
         arrays.louder(a, 2, most=1)
     with pytest.raises(TypeError, match="expected a float, got complex"):
         arrays.louder(a, 2j)
-    with pytest.raises(AttributeError, match="type parameter `T` can't be inferred"):
-        arrays.unsaid([1.0])
+    assert arrays.called(lambda x: x / 3).tolist() == [1 / 3]
+    for name, unknown in ("unsaid", "T"), ("unsaid_title", "T"), ("unsaid_call", "N"):
+        with pytest.raises(AttributeError, match=f"type parameter `{unknown}` can't be inferred"):
+            getattr(arrays, name)
 
 
 def test_private_type_argument_in_a_trait_bound():

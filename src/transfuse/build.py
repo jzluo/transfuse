@@ -428,6 +428,10 @@ class _Build:
         self.env = {name: value for name, value in os.environ.items() if name != "BLOOD_CPU"}
         if cpu != "default":
             self.env["BLOOD_CPU"] = cpu
+        if not (os.environ.get("BLOOD_TOOLCHAIN") or source.toolchain):
+            # A newer `blood` can refuse this version in a manifest, but not in the environment.
+            self.env["BLOOD_TOOLCHAIN"] = BLOOD_VERSION
+            self.env.setdefault("BLOOD_TOOLCHAIN_AUTO", "1")
         self.blood = find_blood()
         self.cc = os.environ.get("BLOOD_CC") or "clang"
         self.work = work
@@ -539,9 +543,11 @@ class _Build:
                     old.unlink()
         for path, data in _with_added(wanted, workspace, added).items():
             _write_if_changed(path, data)
-        # If Blood has to download the version, this shows its progress.
-        version = [self.blood, "--version"]
-        subprocess.run(version, cwd=workspace, env=self.env, stdout=subprocess.DEVNULL)
+        # If Blood has to download the toolchain, this lets it show progress or prompt.
+        show = [self.blood, "--help"]
+        done = subprocess.run(show, cwd=workspace, env=self.env, stdout=subprocess.DEVNULL)
+        if done.returncode != 0:
+            self._blood(workspace, "--help")  # captures stderr and raises BuildError
         if lock:
             self._blood(workspace, "pkg", "fetch")
         return wanted

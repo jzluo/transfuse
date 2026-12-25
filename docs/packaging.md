@@ -90,11 +90,15 @@ shared library, users of the wheel need that library too.
 ## Blood version
 
 By default, transfuse builds with Blood 0.0.22, the version that it is tested with. If you have
-another version, Blood downloads this one on the first build, and keeps your default version.
+another version, Blood downloads this one on the first build, and keeps your default version. To
+stop it from downloading anything, set `BLOOD_TOOLCHAIN_AUTO=0`.
 
 To build with a different one, add `toolchain: "X.Y.Z"` to `workspace.blood`, or to `package.blood`
 if there is no workspace. The `BLOOD_TOOLCHAIN` environment variable overrides that. Set it to a
 version, or to `local` for the `blood` on your `PATH`.
+
+If the version you choose isn't installed, Blood asks before downloading it. When Blood can't
+prompt, such as in CI, run `blood toolchain install X.Y.Z` first or set `BLOOD_TOOLCHAIN_AUTO=1`.
 
 ## Which wheels to make
 

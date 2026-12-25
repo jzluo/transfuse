@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from transfuse.build import Source, build, cache_folder, find_blood
+from transfuse.build import BLOOD_VERSION, Source, build, cache_folder, find_blood
 
 PACKAGES = Path(__file__).parents[1] / "tests/packages"
 SETTINGS = '{"allow": ["large_copy_struct"]}'
@@ -22,6 +22,7 @@ def main() -> None:
         for path in [*PACKAGES.glob("*.blood"), *PACKAGES.glob("*/package.blood")]:
             build(Source.read(path.parent if path.name == "package.blood" else path))
         failed = False
+        os.environ["BLOOD_TOOLCHAIN"] = BLOOD_VERSION
         for workspace in sorted(cache_folder().glob("*/link")):
             (workspace / "blood-lint.json").write_text(SETTINGS, encoding="utf-8")
             failed |= subprocess.run([find_blood(), "lint"], cwd=workspace).returncode != 0

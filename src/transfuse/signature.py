@@ -204,7 +204,7 @@ class _Tokens:
 
 def _type(tokens: _Tokens) -> Type:
     start = tokens.at
-    # Closures also accept `|A, B| -> R`, `|A, B|` (unit return), and `=>` instead of `->`.
+    # Closures also accept `|A, B| -> R` and `|A, B|` (unit return).
     piped = tokens.take("|")
     if piped or tokens.take("("):
         # `(A, B) -> R` takes two parameters, and `((A, B)) -> R` takes a tuple.
@@ -213,7 +213,7 @@ def _type(tokens: _Tokens) -> Type:
     else:
         parsed = _type_atom(tokens)
         params = (parsed,)
-    arrow = tokens.take("->") or tokens.take("=>")
+    arrow = tokens.take("->")
     if arrow or piped:
         result = _type(tokens) if arrow else UNIT
         if tokens.take("from"):

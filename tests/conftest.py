@@ -16,7 +16,9 @@ def pytest_configure(config):
     if not hasattr(
         config, "workerinput"
     ):  # the workers of a parallel run share this process's folder
-        config.cache_folder = os.environ["TRANSFUSE_CACHE"] = tempfile.mkdtemp()
+        config.cache_folder = tempfile.mkdtemp()
+        os.environ["TRANSFUSE_CACHE"] = os.path.join(config.cache_folder, "transfuse")
+        os.environ["BLOOD_CACHE_DIR"] = os.path.join(config.cache_folder, "blood")
 
 
 def pytest_unconfigure(config):

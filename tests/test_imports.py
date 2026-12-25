@@ -1,6 +1,7 @@
 """Finding, building and rebuilding packages on import."""
 
 import importlib
+import os
 import subprocess
 import sys
 
@@ -8,6 +9,7 @@ import numpy as np
 import pytest
 
 import transfuse
+from transfuse.build import BLOOD_VERSION, find_blood
 
 TWICE = "namespace {name}\n\npub fn f(x: i64) -> i64 {{ x * {by} }}\n"
 
@@ -180,9 +182,17 @@ def test_an_unchanged_package_is_not_rebuilt(folder, monkeypatch):
 def test_clean_deletes_only_cached_builds(folder, monkeypatch):
     cache = folder / "cache"
     monkeypatch.setenv("TRANSFUSE_CACHE", str(cache))
+    monkeypatch.setenv("BLOOD_CACHE_DIR", str(folder / "blood"))
     (folder / "fresh.blood").write_text(TWICE.format(name="fresh", by=2))
     import fresh
 
+    (folder / "mine").mkdir()
+    (folder / "mine/package.blood").write_text('Package { name: "mine" }\n')
+    (folder / "mine/mine.blood").write_text(TWICE.format(name="mine", by=2))
+    env = os.environ | {"BLOOD_TOOLCHAIN": BLOOD_VERSION}
+    subprocess.run([find_blood(), "check"], cwd=folder / "mine", env=env, check=True)
+    stores = folder / "blood/v1/ws"
+    assert len([*stores.iterdir()]) == 3
     (cache / "other").mkdir()
     (cache / "other/lock").touch()
     (cache / "other/notes").touch()
@@ -190,6 +200,8 @@ def test_clean_deletes_only_cached_builds(folder, monkeypatch):
 
     assert [path.name for path in next(cache.glob("fresh-*")).iterdir()] == ["lock"]
     assert (cache / "other/notes").exists()
+    (store,) = stores.iterdir()
+    assert str(folder / "mine") in (store / "origin").read_text()
     assert importlib.reload(fresh).f(1) == 2
 
 

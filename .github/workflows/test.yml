@@ -10,7 +10,7 @@ concurrency: # a push to a pull request cancels the run of the previous push
 permissions:
   contents: read
 env:
-  BLOOD_VERSION: 0.0.22
+  BLOOD_VERSION: 0.0.23
 jobs:
   lint:
     runs-on: ubuntu-24.04
@@ -84,6 +84,8 @@ jobs:
           transfuse new /tmp/demo
           printf '[tool.transfuse]\ncpu = ["default", "generic"]\n' >> /tmp/demo/pyproject.toml
       - name: Build its wheels and import them
+        env:
+          PIP_NO_INDEX: 1 # Use the local wheel even if PyPI has the same version
         run: |
           cd /tmp/demo
           for python in cp311-cp311 cp314-cp314t cp315-cp315t; do

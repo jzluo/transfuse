@@ -39,13 +39,22 @@ from .manifest import (
 )
 from .signature import doc_comment
 
-BLOOD_VERSION = "0.0.22"
+BLOOD_VERSION = "0.0.23"
 """The version of Blood that transfuse is tested with, and that builds use by default."""
 BRIDGE = "transfuse_bridge"
 BUNDLED = Path(__file__).parent / "packages"
 """The Blood packages that come with transfuse, which other packages can depend on."""
-MACOS_TARGET = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or "15.0"
-"""The oldest macOS that an extension runs on. Blood reads the same variable."""
+
+
+def _macos_target() -> str:
+    target = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "")
+    valid = re.fullmatch(r"\d+(\.\d+){0,2}", target)
+    return target if valid and [*map(int, target.split("."))] >= [14, 4] else "15.0"
+
+
+MACOS_TARGET = _macos_target()
+"""The oldest macOS that an extension runs on. Blood reads `MACOSX_DEPLOYMENT_TARGET` and ignores
+versions before 14.4."""
 
 FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 ABI = "abi3" if not FREE_THREADED else "abi3t" if sys.version_info >= (3, 15) else ""
@@ -333,10 +342,22 @@ def run_tests(source: Source, arguments: list[str]) -> int:
         return _Build(source, work, current()).test(arguments)
 
 
+def _blood_stores() -> dict[Path, list[Path]]:
+    """Workspace stores in Blood's cache, grouped by each workspace's parent folder."""
+    cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    folder = Path(os.environ.get("BLOOD_CACHE_DIR") or Path(cache, "blood"))
+    stores: dict[Path, list[Path]] = {}
+    for origin in folder.glob("v1/ws/*/origin"):
+        workspace = Path(json.loads(origin.read_text(encoding="utf-8"))["physical_path"])
+        stores.setdefault(workspace.parent, []).append(origin.parent)
+    return stores
+
+
 def clear_cache() -> None:
     """Delete every cached build."""
     import fcntl
 
+    stores = _blood_stores()
     # Match only folders with the 16-character hex suffix added by `_work_folder`.
     for lock in cache_folder().glob(f"*-{'[0-9a-f]' * 16}/lock"):
         with lock.open() as file:
@@ -347,6 +368,8 @@ def clear_cache() -> None:
                     shutil.rmtree(path)
                 elif path != lock:
                     path.unlink()
+            for store in stores.get(lock.parent.resolve(), []):
+                shutil.rmtree(store)
 
 
 def _work_folder(source: Source) -> Path:
@@ -428,6 +451,10 @@ class _Build:
         self.env = {name: value for name, value in os.environ.items() if name != "BLOOD_CPU"}
         if cpu != "default":
             self.env["BLOOD_CPU"] = cpu
+        if not (os.environ.get("BLOOD_TOOLCHAIN") or source.toolchain):
+            # A newer `blood` can refuse this version in a manifest, but not in the environment.
+            self.env["BLOOD_TOOLCHAIN"] = BLOOD_VERSION
+            self.env.setdefault("BLOOD_TOOLCHAIN_AUTO", "1")
         self.blood = find_blood()
         self.cc = os.environ.get("BLOOD_CC") or "clang"
         self.work = work
@@ -539,9 +566,11 @@ class _Build:
                     old.unlink()
         for path, data in _with_added(wanted, workspace, added).items():
             _write_if_changed(path, data)
-        # If Blood has to download the version, this shows its progress.
-        version = [self.blood, "--version"]
-        subprocess.run(version, cwd=workspace, env=self.env, stdout=subprocess.DEVNULL)
+        # If Blood has to download the toolchain, this lets it show progress or prompt.
+        show = [self.blood, "--help"]
+        done = subprocess.run(show, cwd=workspace, env=self.env, stdout=subprocess.DEVNULL)
+        if done.returncode != 0:
+            self._blood(workspace, "--help")  # captures stderr and raises BuildError
         if lock:
             self._blood(workspace, "pkg", "fetch")
         return wanted

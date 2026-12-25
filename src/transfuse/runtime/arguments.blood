@@ -397,7 +397,7 @@ fn read_into(tf: u64, items: u64, code: u32, into: u64) needs { Py, std.Unsafe }
     }
 }
 
-fn fill<T: std.Copy>(items: u64, into: u64, get: |u64| -> T fails E) needs { Py, std.Unsafe } fails E {
+fn fill<T: std.Copy>(items: u64, into: u64, get: u64 -> T fails E) needs { Py, std.Unsafe } fails E {
     let to = std.ffi.MutPtr.from_raw<T>(into)
     for i in 0..Py.tuple_len(items) { to.write_at(i.to_u64(), get(Py.tuple_at(items, i))?) }
 }

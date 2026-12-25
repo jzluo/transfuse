@@ -197,6 +197,14 @@ module-name = "mixed._core"
     assert run(python, "-c", use, cwd=tmp_path) == "2 P(x=1)\n"
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS wheels tag an OS version")
+def test_a_wheel_is_not_tagged_for_an_unsupported_macos_version(project, tmp_path, monkeypatch):
+    monkeypatch.setenv("MACOSX_DEPLOYMENT_TARGET", "11.0")
+    run(sys.executable, "-m", "transfuse.cli", "build", "--out", str(tmp_path), cwd=project)
+    [wheel] = tmp_path.glob("*.whl")
+    assert wheel.stem.endswith("-macosx_15_0_arm64")
+
+
 def test_an_sdist_holds_what_a_build_needs(project, tmp_path):
     code = f"import transfuse.backend as b; print(b.build_sdist({str(tmp_path)!r}))"
     sdist = tmp_path / run(sys.executable, "-c", code, cwd=project).strip()

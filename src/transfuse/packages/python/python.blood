@@ -345,7 +345,7 @@ priv fn Object.reference(o: Object) -> Ref needs { Python } fails { Error } {
 }
 
 /// Builds a Python list of `n` items produced by `make`.
-priv fn filled(n: u64, make: |u64| -> Ref fails E) -> Ref needs { Python } fails { Error, E } {
+priv fn filled(n: u64, make: u64 -> Ref fails E) -> Ref needs { Python } fails { Error, E } {
     ready()?
     let out = new(Python.new_list(n.to_i64()))?
     errdefer (move out).drop()
@@ -389,7 +389,7 @@ pub fn i64_array(xs: [i64], move shape: Vec<u64> = []) -> Object needs { Python 
 
 /// Allocates a NumPy array of `n` elements (with `shape` or 1-D) and passes its buffer address to
 /// `write`.
-priv fn new_array(dtype: str, n: u64, shape: [u64], write: |u64| -> ()) -> Object needs { Python } fails { Error } {
+priv fn new_array(dtype: str, n: u64, shape: [u64], write: u64 -> ()) -> Object needs { Python } fails { Error } {
     let sizes: Vec<Object> = []
     let room: u64 = 1
     for size in shape {
@@ -664,7 +664,7 @@ priv fn Object.array(o: Object) -> Object needs { Python } fails { Error } {
 }
 
 /// Iterates over `o` (calling `ravel()` on multi-dimensional buffers) and converts each item.
-priv fn Object.numbers<T>(o: Object, read: |u64| -> T fails E) -> Vec<T> needs { Python } fails { Error, E } {
+priv fn Object.numbers<T>(o: Object, read: u64 -> T fails E) -> Vec<T> needs { Python } fails { Error, E } {
     // Iterating a multi-dimensional buffer yields sub-arrays rather than scalars.
     let flat = if Python.is_buffer(o.address()?) != 0 && o.has_attr("ravel")? { o.method("ravel", [])? } else { o }
     let all = flat.collected()?
@@ -746,7 +746,7 @@ priv fn Buffer.element(mut view: Buffer) -> str needs { Python } {
 }
 
 /// Copies all buffer elements into a contiguous `Vec<T>`.
-priv fn Buffer.read<T: std.Clone>(mut view: Buffer, move zero: T, copy: |mut [T], mut Buffer, i64| -> i32) -> Vec<T> needs { Python } fails { Error } {
+priv fn Buffer.read<T: std.Clone>(mut view: Buffer, move zero: T, copy: (mut [T], mut Buffer, i64) -> i32) -> Vec<T> needs { Python } fails { Error } {
     let size = view.len
     let out: Vec<T> = Vec.filled((size / view.itemsize).to_u64(), move zero)
     let _ = check(copy(mut out, mut view, size))?

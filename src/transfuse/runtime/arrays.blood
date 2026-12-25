@@ -231,7 +231,7 @@ fn Array.cover(mut a: Array) needs { std.Unsafe } {
 
 /// Calls `f` with the starting offset of each row along the last axis, in row-major order.
 @inline
-fn each_run(offset: i64, shape: [u64], steps: [i64], f: |i64| -> ()) {
+fn each_run(offset: i64, shape: [u64], steps: [i64], f: i64 -> ()) {
     for len in shape { if len == 0 { return } }
     let last = shape.len - 1
     let index: Vec<u64> = Vec.filled(last, 0)

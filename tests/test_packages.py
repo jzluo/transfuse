@@ -108,7 +108,7 @@ def test_a_source_distribution_has_the_neighbours_too(folder, monkeypatch):
 
 
 def test_packages_from_git_can_use_what_they_are_given(folder, monkeypatch):
-    monkeypatch.setenv("XDG_CACHE_HOME", str(folder / "cache"))
+    monkeypatch.setenv("BLOOD_CACHE_DIR", str(folder / "cache"))
     monkeypatch.setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
 
     def run(*command, cwd):
@@ -147,7 +147,7 @@ def test_packages_from_git_can_use_what_they_are_given(folder, monkeypatch):
     # A source distribution includes the workspace's settings.
     (folder / "out/seek-1").rename(folder / "out/seek")
     for place in "work", "out":
-        monkeypatch.setenv("XDG_CACHE_HOME", str(folder / f"{place}-cache"))
+        monkeypatch.setenv("BLOOD_CACHE_DIR", str(folder / f"{place}-cache"))
         monkeypatch.syspath_prepend(str(folder / place))
         sys.modules.pop("seek", None)
         module = importlib.import_module("seek")

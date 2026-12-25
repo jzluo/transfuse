@@ -120,7 +120,6 @@ You need one of each for every platform: macOS on Apple silicon, and Linux on x8
 compiled code needs and puts it in the tag, so `manylinux_2_28` runs on systems with glibc 2.28 or
 newer. That depends on the system that you build on. For a wheel that runs on older systems, build
 it in one of the [manylinux images](https://github.com/pypa/manylinux), as the workflow below does.
-Run your tests on a newer system: `transfuse test` can't link its test program in the 2.28 image.
 
 **macOS.** A wheel runs on macOS 15 and later.
 

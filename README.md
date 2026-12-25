@@ -9,7 +9,7 @@ Blood is pre-alpha without backward compatibility before 1.0.
 
 Requires Python 3.11+, [Blood](https://github.com/anomalyco/blood#get-started), and Clang. Part of
 transfuse is Blood code compiled into every extension, so builds default to a
-[tested version](docs/packaging.md#blood-version) (0.0.22), which Blood downloads on the first build
+[tested version](docs/packaging.md#blood-version) (0.0.23), which Blood downloads on the first build
 if another version is installed. You can override that per project or with `BLOOD_TOOLCHAIN`.
 
 Supported platforms are macOS 15+ on Apple silicon, and Linux on x86-64 and arm64. On Linux systems

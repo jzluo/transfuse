@@ -18,7 +18,8 @@ SETTINGS = '{"allow": ["large_copy_struct"]}'
 
 def main() -> None:
     with tempfile.TemporaryDirectory() as folder:
-        os.environ["TRANSFUSE_CACHE"] = folder
+        os.environ["TRANSFUSE_CACHE"] = os.path.join(folder, "transfuse")
+        os.environ["BLOOD_CACHE_DIR"] = os.path.join(folder, "blood")
         for path in [*PACKAGES.glob("*.blood"), *PACKAGES.glob("*/package.blood")]:
             build(Source.read(path.parent if path.name == "package.blood" else path))
         failed = False

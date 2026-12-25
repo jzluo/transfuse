@@ -39,13 +39,22 @@ from .manifest import (
 )
 from .signature import doc_comment
 
-BLOOD_VERSION = "0.0.22"
+BLOOD_VERSION = "0.0.23"
 """The version of Blood that transfuse is tested with, and that builds use by default."""
 BRIDGE = "transfuse_bridge"
 BUNDLED = Path(__file__).parent / "packages"
 """The Blood packages that come with transfuse, which other packages can depend on."""
-MACOS_TARGET = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or "15.0"
-"""The oldest macOS that an extension runs on. Blood reads the same variable."""
+
+
+def _macos_target() -> str:
+    target = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "")
+    valid = re.fullmatch(r"\d+(\.\d+){0,2}", target)
+    return target if valid and [*map(int, target.split("."))] >= [14, 4] else "15.0"
+
+
+MACOS_TARGET = _macos_target()
+"""The oldest macOS that an extension runs on. Blood reads `MACOSX_DEPLOYMENT_TARGET` and ignores
+versions before 14.4."""
 
 FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 ABI = "abi3" if not FREE_THREADED else "abi3t" if sys.version_info >= (3, 15) else ""

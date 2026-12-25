@@ -63,7 +63,7 @@ fn put_option<T>(x: Option<T>, f: T -> Ref from {}) -> Ref needs { Py } {
 }
 
 @inline
-fn take_option<T>(move x: Option<T>, f: |move T| -> Ref) -> Ref needs { Py } {
+fn take_option<T>(move x: Option<T>, f: (move T) -> Ref) -> Ref needs { Py } {
     if (move x) is .Some(value) { f(move value) } else { Ref.none() }
 }
 
@@ -75,14 +75,14 @@ fn put_list<T>(xs: [T], f: T -> Ref from {}) -> Ref needs { Py } {
 }
 
 @inline
-fn take_list<T>(move xs: Vec<T>, f: |move T| -> Ref) -> Ref needs { Py } {
+fn take_list<T>(move xs: Vec<T>, f: (move T) -> Ref) -> Ref needs { Py } {
     let out = Items.list(xs.len())
     for x in move xs { out.add(f(move x)) }
     (move out).done()
 }
 
 @inline
-fn take_deque<T>(move xs: std.VecDeque<T>, f: |move T| -> Ref) -> Ref needs { Py } {
+fn take_deque<T>(move xs: std.VecDeque<T>, f: (move T) -> Ref) -> Ref needs { Py } {
     let out = Items.list(xs.len())
     while xs.pop_front() is .Some(x) { out.add(f(move x)) }
     (move out).done()
@@ -98,7 +98,7 @@ fn put_map<K: std.Hash + std.Eq, V>(m: Map<K, V>, key: K -> Ref from {}, value: 
 }
 
 @inline
-fn take_map<K: std.Hash + std.Eq, V>(move m: Map<K, V>, key: |move K| -> Ref, value: |move V| -> Ref) -> Ref needs { Py } {
+fn take_map<K: std.Hash + std.Eq, V>(move m: Map<K, V>, key: (move K) -> Ref, value: (move V) -> Ref) -> Ref needs { Py } {
     let out = Pairs.new()
     for e in move (move m).into_entries() {
         let (k, v) = move e
@@ -108,7 +108,7 @@ fn take_map<K: std.Hash + std.Eq, V>(move m: Map<K, V>, key: |move K| -> Ref, va
 }
 
 @inline
-fn take_ordered<K: std.Hash + std.Eq, V>(move m: std.OrderedMap<K, V>, key: |move K| -> Ref, value: |move V| -> Ref) -> Ref needs { Py } {
+fn take_ordered<K: std.Hash + std.Eq, V>(move m: std.OrderedMap<K, V>, key: (move K) -> Ref, value: (move V) -> Ref) -> Ref needs { Py } {
     let out = Pairs.new()
     for e in move (move m).into_entries() {
         let (k, v) = move e

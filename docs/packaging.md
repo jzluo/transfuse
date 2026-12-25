@@ -89,7 +89,7 @@ shared library, users of the wheel need that library too.
 
 ## Blood version
 
-By default, transfuse builds with Blood 0.0.22, the version that it is tested with. If you have
+By default, transfuse builds with Blood 0.0.23, the version that it is tested with. If you have
 another version, Blood downloads this one on the first build, and keeps your default version. To
 stop it from downloading anything, set `BLOOD_TOOLCHAIN_AUTO=0`.
 
@@ -122,7 +122,7 @@ newer. That depends on the system that you build on. For a wheel that runs on ol
 it in one of the [manylinux images](https://github.com/pypa/manylinux), as the workflow below does.
 Run your tests on a newer system: `transfuse test` can't link its test program in the 2.28 image.
 
-**macOS.** A wheel runs on macOS 15 and later. Set `MACOSX_DEPLOYMENT_TARGET=14.0` for an older one.
+**macOS.** A wheel runs on macOS 15 and later.
 
 ## Older and newer processors
 

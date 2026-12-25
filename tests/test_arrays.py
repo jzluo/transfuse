@@ -194,6 +194,10 @@ def test_mut_array_fixes_generic_dtype(dtype):
             arrays.raise_all(a, np.ones(3, complex))
     with pytest.raises(TypeError, match="got an array of int64"):
         arrays.raise_all(np.ones(3, int), a)
+    # Pinning `T` via mut `a` overrides the float64 list without narrowing independent `U`.
+    large = 1 + 2**-30
+    for other in [large], np.array([large]):
+        assert arrays.raise_apart(a, [1, 2, 3.0], other).tolist() == [large]
 
 
 def test_generic_dtype_selected_from_nested_values():
@@ -211,6 +215,48 @@ def test_generic_dtype_selected_from_nested_values():
     assert arrays.lowest([], {}, None, arrays.Level.Off()).dtype == np.float64
     between = arrays.Level.Between(1, np.float32(2))
     assert arrays.lowest([], {}, None, between).dtype == np.float32
+
+
+def test_type_parameter_inferred_from_trait_bounds():
+    a = np.array([3 + 4j, -1])
+    for dtype in "FD":
+        made = arrays.magnitudes(a.astype(dtype))
+        assert made.tolist() == [5, 1] and made.dtype.char == dtype.lower()
+        assert arrays.magnitudes(a.real.astype(dtype.lower())).dtype.char == dtype.lower()
+        assert arrays.louder(a.astype(dtype), 2).tolist() == [True, False]
+    # As a float32, the number would be 1.
+    assert arrays.louder(np.ones(1, "F"), np.float64(1 - 2**-30)).tolist() == [True]
+    with pytest.raises(ValueError, match=r"requires a.len\(\) <= most"):
+        arrays.louder(a, 2, most=1)
+    with pytest.raises(TypeError, match="expected a float, got complex"):
+        arrays.louder(a, 2j)
+    with pytest.raises(AttributeError, match="type parameter `T` can't be inferred"):
+        arrays.unsaid([1.0])
+
+
+def test_private_type_argument_in_a_trait_bound():
+    exact = [1 + 2**-30]
+    assert arrays.remade(exact).tolist() == exact == arrays.remade(np.array(exact)).tolist()
+    assert arrays.remade(np.ones(1, "f")).dtype == np.float32
+    with pytest.raises(ValueError, match="requires times > 0"):
+        arrays.remade(exact, 0)
+    # Skipped entirely because keeping only the float32 version would silently narrow float64.
+    with pytest.raises(AttributeError, match=r"a `arrays.Large` can't cross to Python"):
+        arrays.parts(exact)
+
+
+def test_types_are_chosen_independently():
+    small, large = np.float32(1), 1 + 2**-30
+    for pair in (small, large), (large, small), (small, small), (large, large):
+        made = arrays.apart(pair)
+        assert [x.tolist() for x in made] == [[x] for x in pair]
+        assert [x.dtype for x in made] == [np.asarray(x).dtype for x in pair]
+
+
+def test_unsupported_dtype_widens_to_matching_impl():
+    for dtype, wide in ("f", "d"), ("d", "d"), ("F", "D"), ("D", "D"), ("l", "d"):
+        made = arrays.cumulative(np.arange(4, dtype=dtype))
+        assert made.tolist() == [0, 1, 3, 6] and made.dtype.char == wide
 
 
 def test_arrays_inside_other_values():

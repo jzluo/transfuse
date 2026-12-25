@@ -78,6 +78,11 @@ pub fn weighted<T: nd.Scalar + std.Copy>(a: nd.View1<T>, b: nd.View1<T>) -> T re
     for i in 0..a.len() { t = t.add(a.at(i).mul(b.at(i))) }
     t
 }
+/// Pairs a number type `Self` with a compatible weight type `R`.
+priv trait Weighs<R> { fn times(a: Self, by: R) -> Self }
+impl Weighs<f32> for f32 { fn times(a: f32, by: f32) -> f32 { a * by } }
+impl Weighs<f64> for f64 { fn times(a: f64, by: f64) -> f64 { a * by } }
+pub fn first<T: Weighs<R> + nd.Real + std.Copy, R: std.Copy>(a: nd.View1<T>, weights: nd.View1<R>) -> T { a.at(0).times(weights.at(0)) }
 /// Returns `b` if given, otherwise copies `a`.
 pub fn preferred<T: nd.Scalar + std.Copy>(a: nd.View1<T>, b: Option<nd.Array1<T>>) -> nd.Array1<T> {
     if b is .Some(x) { return x.clone() }

@@ -8,38 +8,44 @@ namespace transfuse_bridge
 struct Choice {
     /// Bit mask of candidate versions still available.
     left: u64
-    /// Versions matching every seen array's dtype without conversion.
-    same: u64
-    /// Those whose types hold every number seen so far without loss.
-    exact: u64
-    /// Versions whose numeric kind fits every seen value (bool < int < float < complex).
-    kinds: u64
-    /// Bit mask of numeric type parameters constrained by an explicit float32/float64/complex dtype
-    /// (plain Python scalars, bools, integers, and float16 don't count).
+    /// Bit mask of type parameters constrained by an explicit dtype (suppressing default dtypes).
     typed: u64
 }
 
-fn Choice.among(left: u64) -> Choice { Choice { left, same: left, exact: left, kinds: left, typed: 0 } }
+/// The versions that fit the numbers seen so far for one type parameter.
+@derive(Copy)
+struct Known {
+    /// Versions matching every seen array's dtype without conversion.
+    same: u64
+    /// Versions whose element type holds every seen value without loss.
+    exact: u64
+    /// Versions whose numeric kind fits every seen value (bool < int < float < complex).
+    kinds: u64
+}
 
-/// Whether remaining arguments can't change the chosen version.
-fn Choice.is_made(c: Choice) -> bool { is_single(c.left) || is_single(c.left & c.exact) }
+fn Known.among(left: u64) -> Known { Known { same: left, exact: left, kinds: left } }
 
-/// Updates the choice with numbers in `o`. `codes` gives the element type for each version, and `by`
-/// is the bit mask of the type parameters that it depends on.
-fn Choice.see(mut c: Choice, o: u64, codes: [u32], by: u64) needs { Py, std.Unsafe, Library } {
-    if c.is_made() { return }
+/// Updates `c` and `known` with the numbers in `o`, for type parameter `i`. `codes[k]` is its
+/// element type in version `k`, and `by` is a mask of the numeric type parameters linked to it.
+fn Choice.see(mut c: Choice, mut known: Known, o: u64, codes: [u32], i: u64, by: u64) needs { Py, std.Unsafe, Library } {
+    if is_single(c.left) { return }
     let .Some(seen) = numbers_in(o, codes) else { return }
     let exact: u64 = 0
     let kinds: u64 = 0
-    for i in 0..codes.len {
-        if rank(seen.code) > rank(codes[i]) { continue }
-        kinds = kinds | 1 << i
-        if seen.plain || casts(seen.code, codes[i]) { exact = exact | 1 << i }
+    for k in 0..codes.len {
+        if rank(seen.code) > rank(codes[k]) { continue }
+        kinds = kinds | 1 << k
+        if seen.plain || casts(seen.code, codes[k]) { exact = exact | 1 << k }
     }
-    if !seen.plain && !is_kind(o, IS_LIST | IS_TUPLE) { c.same = c.same & places_of(seen.code, codes) }
-    c.exact = c.exact & exact
-    c.kinds = c.kinds & kinds
-    if !seen.plain && rank(seen.code) >= 2 && seen.code != FLOAT16 { c.typed = c.typed | by }
+    // Ignore values that match no version so other arguments can still select a version.
+    if exact != 0 { known.exact = known.exact & exact }
+    if kinds != 0 { known.kinds = known.kinds & kinds }
+    if seen.plain { return }
+    let same = places_of(seen.code, codes)
+    if !is_kind(o, IS_LIST | IS_TUPLE) { known.same = known.same & same }
+    // Ints, bools and float16 only count as an explicit dtype if a version has that type.
+    if same != 0 { c.typed = c.typed | 1 << i }
+    if rank(seen.code) >= 2 && seen.code != FLOAT16 { c.typed = c.typed | by }
 }
 
 /// Converts argument `i` to an array if it comes from another array library or defines `__array__`,
@@ -103,8 +109,8 @@ fn open_operand(tf: u64, i: u64, code: u32) -> bool needs { Py, std.Unsafe, Libr
 
 /// Like `see`, for a `mut` parameter. Arrays can't be converted in place, so only versions matching
 /// the array's dtype remain.
-fn Choice.pin(mut c: Choice, o: u64, codes: [u32], by: u64) needs { Py, std.Unsafe, Library } {
-    if is_kind(o, IS_LIST | IS_TUPLE) { return c.see(o, codes, by) }
+fn Choice.pin(mut c: Choice, mut known: Known, o: u64, codes: [u32], i: u64, by: u64) needs { Py, std.Unsafe, Library } {
+    if is_kind(o, IS_LIST | IS_TUPLE) { return c.see(mut known, o, codes, i, by) }
     if numbers_in(o, codes) is .Some(seen) {
         c.narrow(places_of(seen.code, codes))
     }
@@ -116,15 +122,26 @@ fn Choice.narrow(mut c: Choice, some: u64) { if c.left & some != 0 { c.left = c.
 /// Returns the smallest version that holds every number, as an index from 1, or a version whose
 /// argument conversion will fail if none fit. Each mask in `usual` gives the default-dtype versions
 /// for one numeric type parameter when no explicit dtype constrains it.
-fn Choice.best(mut c: Choice, usual: [u64]) -> u64 needs { Py } {
-    c.narrow(c.kinds)
+fn Choice.best(mut c: Choice, known: [Known], usual: [u64]) -> u64 needs { Py } {
+    let found = c.smallest(known, usual)
+    let converts = false
+    for one in known { if one.same != 0 && one.same & found == 0 { converts = true } }
     // Without NumPy, lists can be converted, but arrays can't.
-    if c.exact & c.same == 0 && c.same != 0 && !has_numpy() { c.narrow(c.same) }
-    c.narrow(c.exact)
-    for i in 0..usual.len { if c.typed >> i & 1 == 0 { c.narrow(usual[i]) } }
+    if converts && !has_numpy() {
+        for one in known { c.narrow(one.same) }
+        found = c.smallest(known, usual)
+    }
     let i: u64 = 1
-    while c.left >> i << i == c.left { i += 1 }
+    while found >> i != 0 { i += 1 }
     i
+}
+
+fn Choice.smallest(c: Choice, known: [Known], usual: [u64]) -> u64 {
+    let some = c
+    for one in known { some.narrow(one.kinds) }
+    for one in known { some.narrow(one.exact) }
+    for i in 0..usual.len { if c.typed >> i & 1 == 0 { some.narrow(usual[i]) } }
+    some.left & (~some.left + 1)
 }
 
 // Helpers that unpack containers into a tuple for inspection, returning an empty tuple on type

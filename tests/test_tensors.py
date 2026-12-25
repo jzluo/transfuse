@@ -561,6 +561,8 @@ assert tensors.total(Producer()) == 9.0 == tensors.total([1, 2.0, 6])
 assert tensors.total(array.array("f", [0.1])) != 0.1 == tensors.total([0.1])
 assert tensors.total([1, 2j]) == 1 + 2j
 assert tensors.weighted(array.array("f", [1, 2]), [3.0, 4]) == 11.0
+two = array.array("f", [2])
+assert tensors.first(two, [3.0]) == tensors.first([3.0], two) == 6
 try:
     tensors.total2(Producer())
 except TypeError as error:

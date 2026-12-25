@@ -42,9 +42,9 @@ waves.row_sums([[1, 2], [3, 4]]).tolist()  # [3.0, 7.0]
 | `mut [T]` | a writable contiguous 1-D array | never |
 | `nd.Array1`, `Array2`, `ArrayN`, `Vec<T>` | an array, for Blood to own | yes |
 
-An array with another dtype, or a list, is converted first if NumPy counts that as safe. A `float64`
-array won't become `float32` behind your back. Integers can become smaller ones, and one that
-doesn't fit raises an `OverflowError`.
+Parameters that aren't `mut` also accept lists, and arrays with another dtype if NumPy considers the
+cast safe. A `float64` array won't silently become `float32`. Integer arrays can be converted to any
+other integer dtype, and a value that is out of range raises an `OverflowError`.
 
 The elements can be `i8` to `i64`, `u8` to `u64`, `f16`, `f32`, `f64`, `bool`, `nd.Complex64`,
 `nd.Complex128`, `nd.DateTime64` and `nd.TimeDelta64`. The last two are `datetime64[ns]` and
@@ -118,21 +118,47 @@ core, and the first element that fails raises the exception.
 
 ## Several dtypes
 
-A function with one type parameter, bounded by `nd.Real` or `nd.Scalar`, picks its version by the
-array's dtype. `nd.Real` covers `f32` and `f64`, and `nd.Scalar` adds the two complex types.
+A function with a type parameter bounded by `nd.Real` or `nd.Scalar` is compiled for each matching
+dtype, and each call uses the one that fits. `nd.Real` covers `f32` and `f64`, and `nd.Scalar` adds
+`nd.Complex64` and `nd.Complex128`.
 
 ```blood
-/// The sum of the squares.
-pub fn power<T: nd.Scalar + std.Copy>(xs: nd.View1<T>) -> T {
-    let sum: T = nd.Scalar.from_f64(0.0)
-    for i in 0..xs.len() { sum = sum.add(xs.at(i).mul(xs.at(i))) }
-    sum
+/// Adds `by` times `b` to `a`.
+pub fn mix<T: nd.Scalar + std.Copy>(a: nd.View1<T>, b: nd.View1<T>, by: T) -> nd.Array1<T> {
+    nd.Array1.from_vec([a.at(i).add(b.at(i).mul(by)) for i in 0..a.len()])
+}
+
+/// A number with a size of type `R`.
+pub trait HasSize<R> { fn size(z: Self) -> R }
+impl HasSize<f32> for nd.Complex64 { fn size(z: nd.Complex64) -> f32 { nd.Scalar.abs(z).to_f32() } }
+impl HasSize<f64> for nd.Complex128 { fn size(z: nd.Complex128) -> f64 { nd.Scalar.abs(z) } }
+
+/// The size of each number.
+pub fn sizes<T: nd.Scalar + HasSize<R> + std.Copy, R>(zs: nd.View1<T>) -> nd.Array1<R> {
+    nd.Array1.from_vec([zs.at(i).size() for i in 0..zs.len()])
 }
 ```
 
 ```python
-waves.power(np.ones(3, np.complex64))  # (3+0j)
+f4, f8 = np.ones(2, "f4"), np.ones(2, "f8")
+waves.mix(f4, f4, 0.5).dtype.name  # 'float32'
+waves.mix(f4, f8, 0.5).dtype.name  # 'float64'
+waves.mix(f4, f4, 2j).dtype.name  # 'complex64'
+waves.sizes(f4 * 1j).dtype.name  # 'float32'
 ```
+
+The dtype is chosen from all arguments that use the type parameter, following `np.result_type`:
+
+- Plain Python scalars don't change the dtype, except that a `complex` widens a real dtype to
+  complex (for example, `float32` becomes `complex64`).
+- A list uses the dtype `np.asarray` gives it, so a list of floats is `float64`.
+- If the arguments contain only integers, bools, or `float16`, the dtype defaults to `float64` (or
+  `complex128` for complex-only functions).
+- A `mut` array fixes the dtype, since it can't be converted in place.
+
+Other type parameters, such as `R`, are inferred from the trait bounds. If a dtype has no matching
+`impl`, arguments are converted to the smallest supported dtype that can hold them without loss, so
+`sizes` also accepts real arrays.
 
 ## Arrays in use
 

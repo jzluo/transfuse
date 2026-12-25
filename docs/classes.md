@@ -136,7 +136,8 @@ type.
 
 ## Traits
 
-A public trait is a `typing.Protocol`, and its functions are methods of the types that have it.
+A public trait without type parameters becomes a `typing.Protocol`, and its functions become
+methods on the types that implement it.
 
 ```blood
 /// Something with a surface.

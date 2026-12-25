@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import keyword
 import re
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import chain
 
 from .additions import Additions
 from .catalog import FLOATS, INTS, SCALARS, Catalog
@@ -310,7 +311,9 @@ class Crossing:
 
     def _defined_kind(self, ty: Type) -> str:
         definition = self.catalog.definition(ty.name)
-        if definition is None or definition.private or len(definition.generics) != len(ty.args):
+        if definition is None or len(definition.generics) != len(ty.args):
+            return ""
+        if self.catalog.is_private(ty):
             return ""
         look = self.catalog.look(ty.name)
         if look and look.kind == "type":
@@ -1150,25 +1153,56 @@ class Crossing:
 
     # Choosing a version of a generic function.
 
+    def telling(
+        self, types: Sequence[Type], around: tuple[Type, ...] = ()
+    ) -> list[tuple[Type, ...]]:
+        """Parts of each type in `types` that `weigh` can inspect to distinguish versions. `around`
+        tracks enclosing types to stop recursion on cyclic definitions."""
+        types = [plain(ty) for ty in types]
+        first, kind = types[0], self.kind(types[0])
+        if all(ty == first for ty in types):
+            return [()] * len(types)
+        if all(innermost(ty).name in ELEMENTS for ty in types):
+            return [(innermost(ty),) for ty in types]
+        if all(self.kind(ty) == "object" for ty in types):
+            return [(ty,) for ty in types]
+        inside: Iterable[Sequence[Type]] = ()
+        if first in around or len({(ty.name, len(ty.args)) for ty in types}) > 1:
+            pass
+        elif kind in ("record", "union", "either"):
+            cases = zip(*map(self.cases, types), strict=True)
+            fields = (zip(*(case.fields for case in same), strict=True) for same in cases)
+            inside = ([f.type for f in same] for same in chain(*fields))
+        elif kind in ("option", "box", "tuple", "map", "list", "set", "fixed"):
+            inside = zip(*(ty.args for ty in types), strict=True)
+        parts = [self.telling(some, (*around, first)) for some in inside]
+        return [tuple(chain(*(part[i] for part in parts))) for i in range(len(types))]
+
     def weigh(
-        self, types: Sequence[Type], o: str, by: int, changes: bool = False, depth: int = 0
+        self,
+        types: Sequence[Type],
+        o: str,
+        by: Type,
+        linked: Mapping[str, int],
+        changes: bool = False,
+        depth: int = 0,
     ) -> list[str]:
         """Blood statements that update `Choice` `c` for Python value `o`, whose concrete type per
-        version is in `types`. `by` is the bit mask of the type parameters that these depend on,
-        and `changes` is true for `mut` parameters."""
-        types = [plain(ty) for ty in types]
+        version is in `types`. `by` is the uninstantiated parameter type, `linked` maps type
+        parameters to numeric bit masks, and `changes` is true for `mut` parameters."""
+        types, by = [plain(ty) for ty in types], plain(by)
         first = types[0]
-        if all(ty == first for ty in types):
+        if len({*self.telling(types)}) == 1:
             return []
         numbers = [innermost(ty) for ty in types]
         if all(ty.name in ELEMENTS for ty in numbers):
             codes = ", ".join(str([*ELEMENTS].index(ty.name)) for ty in numbers)
-            return [f"c.{'pin' if changes else 'see'}({o}, [{codes}], {by})"]
-        if any((ty.name, len(ty.args)) != (first.name, len(first.args)) for ty in types):
-            return []
+            i, name = next((i, name) for i, name in enumerate(linked) if name in by.names)
+            see = "pin" if changes else "see"
+            return [f"c.{see}(mut known[{i}], {o}, [{codes}], {i}, {linked[name]})"]
         kind, items = self.kind(first), f"items{depth}"
         if kind in ("record", "union", "either"):
-            return [f"{self._weigher(types, by)}(mut c, {o})"]
+            return [f"{self._weigher(types, by, linked)}(mut c, mut known, {o})"]
         item = f"{items}.item(i{depth})"
         each = {
             "option": [o],
@@ -1180,8 +1214,10 @@ class Crossing:
         if each is None:
             return []
         inside = []
-        for e, parts in zip(each, zip(*(ty.args for ty in types), strict=True), strict=True):
-            inside += self.weigh(parts, e, by, depth=depth + 1)
+        # A type parameter can stand for the whole container, not just its element.
+        inner = by.args if by.name == first.name else [by] * len(first.args)
+        for e, one, *parts in zip(each, inner, *(ty.args for ty in types), strict=True):
+            inside += self.weigh(parts, e, one, linked, depth=depth + 1)
         match kind:
             case _ if not inside:
                 return []
@@ -1195,23 +1231,29 @@ class Crossing:
                 return _weigh_items(depth, f"pairs_in({o})", -1, inside)
         return _weigh_items(depth, f"items_in({o})", -1, inside)
 
-    def _weigher(self, types: Sequence[Type], by: int) -> str:
+    def _weigher(self, types: Sequence[Type], by: Type, linked: Mapping[str, int]) -> str:
         """Generates a helper that runs `weigh` over a struct's or enum's fields, and returns its
         name."""
-        name, new = self._helper("weigh", f"{', '.join(map(str, types))} by {by}")
+        bits = {(i, name): linked[name] for i, name in enumerate(linked) if name in by.names}
+        name, new = self._helper("weigh", f"{', '.join(map(str, types))} by {by} {bits}")
         if new:
             first, body = types[0], []
-            kind = self.kind(first)
-            for i, cases in enumerate(zip(*map(self.cases, types), strict=True)):
+            kind, whole = self.kind(first), by.name != first.name
+            opened = self.cases(first if whole else by)
+            for i, (one, *cases) in enumerate(zip(opened, *map(self.cases, types), strict=True)):
                 inside = []
-                for k, fields in enumerate(zip(*(case.fields for case in cases), strict=True)):
+                for k, (f, *fields) in enumerate(
+                    zip(one.fields, *(case.fields for case in cases), strict=True)
+                ):
                     e = "o" if kind == "either" else f"items0.item({k})"
-                    inside += self.weigh([f.type for f in fields], e, by, depth=1)
+                    of = by if whole else f.type
+                    inside += self.weigh([f.type for f in fields], e, of, linked, depth=1)
                 if inside and kind != "either":
                     cls = self.register(first.name).index + (1 + i if kind == "union" else 0)
                     inside = _weigh_items(0, f"fields_in(o, {cls})", len(cases[0].fields), inside)
                 body += inside
-            head = f"priv fn {name}(mut c: Choice, o: u64) needs {{ {LOOKS} }} {{"
+            takes = "mut c: Choice, mut known: [Known], o: u64"
+            head = f"priv fn {name}({takes}) needs {{ {LOOKS} }} {{"
             self._texts[name] = "\n".join([head, *indent(body), "}"])
         return name
 

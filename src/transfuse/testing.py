@@ -291,8 +291,10 @@ class _Blood:
             return st.nothing()  # so lists are empty, and enums use their other variants
         if (key, level) not in self._made:
             self._around.append(key)
-            self._made[key, level] = self._own(key, self.types[key])
-            self._around.pop()
+            try:
+                self._made[key, level] = self._own(key, self.types[key])
+            finally:
+                self._around.pop()
         return self._made[key, level]
 
     def _several(self, container: Callable, args: tuple[Type, ...], **size: int) -> Strategy:

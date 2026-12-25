@@ -50,6 +50,7 @@ def test_what_could_touch_something_outside_is_not_called(report):
         "sample": "can use the clock",
         "size": "can use files",
         "price": "needs an object for `prices`",
+        "Pile.trues": "a `tried.Pile<bool>` has no constructor",
     }
     assert "squares" in report.checked
     # Functions whose arguments set how much time or memory they use are retried with small ones.

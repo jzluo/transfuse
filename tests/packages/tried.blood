@@ -41,6 +41,9 @@ pub fn Pile.new<T: nd.Scalar + std.Copy>(top: T, xs: Vec<T>) -> Pile<T> {
     Pile { xs: all }
 }
 pub fn Pile.flags<T: nd.Scalar>(p: Pile<T>) -> Pile<bool> { Pile { xs: [true for _ in p.xs] } }
+pub fn Pile.trues(p: Pile<bool>) -> u64 { p.xs.filter { x => x }.len() }
+pub fn Pile.is_empty<N>(p: Pile<N>) -> bool { p.xs.is_empty() }
+pub fn Pile.clear<N>(mut p: Pile<N>) { p.xs = [] }
 pub fn Pile.size<N>(p: Pile<N>, others: Vec<Pile<N>>) -> u64 { p.xs.len() }
 pub fn Pile.plus<T: nd.Scalar + std.Copy>(p: Pile<T>, by: nd.View1<T>) -> T { p.xs[0] }
 

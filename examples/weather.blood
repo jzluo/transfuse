@@ -6,9 +6,9 @@ namespace weather
 
 /// One station's measurements, in the order of the file.
 pub struct Station {
-    name: str
-    days: Vec<str> = []
-    celsius: Vec<f64> = []
+    pub name: str
+    pub days: Vec<str> = []
+    pub celsius: Vec<f64> = []
 }
 
 /// The mean of the last `n` temperatures up to each day.

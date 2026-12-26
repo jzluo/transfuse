@@ -46,7 +46,6 @@ from .crossing import (
 from .look import Look, LookError
 from .services import (
     HOST_SERVICES,
-    IO_KINDS,
     LOG,
     PROVIDED,
     PYTHON,
@@ -1614,13 +1613,10 @@ class Bridge:
         for case in self.catalog.known(path).cases:
             index = self.error_cases.index((path, case))
             if path == "std.sys.IoError":
-                kinds = " ".join(f".{kind} => {i}," for i, kind in enumerate(IO_KINDS))
                 yield "\n".join([
                     f"{path} {{ kind, path }} => {{",
-                    f"    let known: i64 = match kind {{ {kinds} .Other {{ .. }} => -1 }}",
-                    "    let code: i32 = if kind is .Other { code } { code } else { 0 }",
                     "    Py.lock(tf)",
-                    "    raise_os(known, code, path)",
+                    "    raise_os(kind, path)",
                     "    return 0",
                     "}",
                 ])  # fmt: skip

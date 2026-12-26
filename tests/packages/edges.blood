@@ -50,7 +50,7 @@ pub fn length(c: Chain) -> u64 {
     }
 }
 pub fn append(mut xs: Vec<i64>, x: i64) { xs.push(x) }
-pub fn fail_with(code: i32) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other { code }, path: "p" } }
+pub fn fail_with(code: i32) fails { std.sys.IoError } { fail std.sys.io_of(code, "p") }
 
 pub struct Ticket { priv number: u64 }
 pub fn Ticket.new(number: u64) -> Ticket { Ticket { number } }

@@ -10,7 +10,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
-#include <errno.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -540,14 +539,6 @@ static void tf_throw(PyObject *raised)
 {
     PyErr_SetObject((PyObject *)Py_TYPE(raised), raised);
     Py_DECREF(raised);
-}
-
-/* The errno of each `std.sys.IoKind` that has one, in the order of the bridge. */
-int tf_errno(int64_t kind)
-{
-    static const int known[] = {ENOENT, EACCES,    EEXIST,    ENOTDIR, EISDIR, EINVAL,
-                                ENOTEMPTY, ETIMEDOUT, EPIPE, EIO,     EAGAIN};
-    return known[kind];
 }
 
 /* Reports that the caller violated the function's `requires`, which the wrapper checks before the

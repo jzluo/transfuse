@@ -89,7 +89,7 @@ shared library, users of the wheel need that library too.
 
 ## Blood version
 
-By default, transfuse builds with Blood 0.0.23, the version that it is tested with. If you have
+By default, transfuse builds with Blood 0.0.24, the version that it is tested with. If you have
 another version, Blood downloads this one on the first build, and keeps your default version. To
 stop it from downloading anything, set `BLOOD_TOOLCHAIN_AUTO=0`.
 
@@ -164,6 +164,6 @@ includes parts of transfuse and of Blood's standard library. Both have the MIT l
 
 ## What isn't supported
 
-- **Windows.** Blood's support for it is experimental, and its releases don't include it.
+- **Windows.** Blood's support for it is experimental.
 - **Cross-compilation.** Each wheel must be built on its target platform.
 - **PyPy, and Linux with musl**, such as Alpine.

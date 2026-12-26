@@ -37,11 +37,6 @@ LOG = "std.Log"
 PROVIDED = {*HOST_SERVICES, TASKS, PYTHON, LOG}
 """The services that don't need an argument from Python."""
 
-IO_KINDS = (
-    "NotFound Denied Exists NotDir IsDir Invalid NotEmpty TimedOut BrokenPipe UnexpectedEof "
-    "WouldBlock"
-).split()
-
 
 def default_layers(
     catalog: Catalog, path: str, around: tuple[str, ...] = ()
@@ -255,12 +250,7 @@ class Services:
             yield f"{path} {{ at: 0 }}"
             return
         if path == "std.sys.IoError":
-            yield "let (known, code, path) = raised_os(tf, raised)?"
-            yield "let kind: std.sys.IoKind = match known {"
-            yield from (f"    {k} => .{kind}," for k, kind in enumerate(IO_KINDS))
-            yield "    _ => .Other { code },"
-            yield "}"
-            yield f"{path} {{ kind, path }}"
+            yield "raised_os(tf, raised)?"
             return
         yield f"let fields = raised_fields({i}, raised).hold(tf)?"
         yield "defer (move fields).drop()"

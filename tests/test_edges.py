@@ -1,5 +1,6 @@
 """Calls that fail, or nearly do. The Blood side is in packages/edges.blood."""
 
+import errno
 import logging
 import threading
 import time
@@ -66,7 +67,12 @@ def test_a_change_needs_somewhere_to_go():
         edges.append((1, 2), 3)
 
 
-@pytest.mark.parametrize("code", [-(2**31), -1, 5, 12345])
+KNOWN = "ENOENT EACCES EPERM EEXIST ENOTDIR EISDIR EINVAL ENOTEMPTY ETIMEDOUT EPIPE EAGAIN EIO"
+
+
+@pytest.mark.parametrize(
+    "code", [-(2**31), -1, 12345, *(getattr(errno, name) for name in KNOWN.split())]
+)
 def test_error_numbers_of_the_system(code):
     with pytest.raises(OSError) as raised:
         edges.fail_with(code)

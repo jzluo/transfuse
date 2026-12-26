@@ -94,11 +94,30 @@ fn raise_not_found(tf: u64) needs { Py } {
     }
 }
 
-/// Raises OSError from a `std.sys.IoKind` index (`kind >= 0`) or raw errno (`kind < 0`).
-fn raise_os(kind: i64, code: i32, path: str) needs { Py } {
-    let number = if kind >= 0 { Py.errno(kind) } else { code }
+/// Raises OSError for `kind`, with `path` as its filename.
+fn raise_os(kind: std.sys.IoKind, path: str) needs { Py } {
+    let number = errno_of(kind)
     let why = try { Py.error_text(number).to_str()? } catch { std.Malformed { .. } => "?" }
     throw(call(Py.known(OS_ERROR), tuple3(put_int(number.to_i64()), put_str(why), put_str(path))))
+}
+
+/// The errno that `std.sys.io_of` maps to `kind`, or EIO for `.UnexpectedEof`.
+fn errno_of(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .NotPermitted => std.os.EPERM
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .UnexpectedEof => std.os.EIO
+        .Other { code } => code
+    }
 }
 
 // Callbacks.
@@ -139,22 +158,16 @@ fn raised_fields(i: u64, raised: u64) -> Ref needs { Py } {
     (move out).done()
 }
 
-/// Extracts `(io_kind_index, errno, filename)` from an OSError (`KINDS_OF_IO` if unmapped).
-fn raised_os(tf: u64, raised: u64) -> (i64, i32, str) needs { Py } fails { Stop } {
+/// Converts an OSError to `std.sys.IoError`.
+fn raised_os(tf: u64, raised: u64) -> std.sys.IoError needs { Py } fails { Stop } {
     let code = Ref { at: Py.get_named(raised, c"errno") }.some()?
     defer (move code).drop()
-    let number = if is_kind(code.at, IS_INT) { get_i32(tf, code.at)? } else { Py.errno(EIO) }
+    let number = if is_kind(code.at, IS_INT) { get_i32(tf, code.at)? } else { std.os.EIO }
     let path = Ref { at: Py.get_named(raised, c"filename") }.some()?
     let text = if path.at == Py.known(NONE) { "" } else { shown(path.at) }
     (move path).drop()
-    let kind: i64 = 0
-    while kind < KINDS_OF_IO && Py.errno(kind) != number { kind += 1 }
-    (kind, number, text)
+    std.sys.io_of(number, text)
 }
-
-// Number of IoKind entries in Py.errno, and the index of EIO.
-const KINDS_OF_IO: i64 = 11
-const EIO: i64 = 9
 
 // Traps: runtime failures caught by Blood (such as bounds checks and failed contracts).
 

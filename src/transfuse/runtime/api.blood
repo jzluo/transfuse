@@ -123,7 +123,6 @@ shareable extern service Py {
     fn has_entered(tf: u64) -> bool = "tf_has_entered_blood"
     fn keep(tf: u64, o: u64) -> u64 = "tf_keep"
     fn unkeep(tf: u64, o: u64) = "tf_unkeep"
-    fn errno(kind: i64) -> i32 = "tf_errno"
     fn fetch_object() -> u64 = "tf_fetch"
     fn deeper(tf: u64) -> i32 = "tf_deeper"
     fn shallower(tf: u64) = "tf_shallower"

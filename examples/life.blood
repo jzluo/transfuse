@@ -2,7 +2,7 @@
 namespace life
 
 /// The grid's length isn't a multiple of `width`.
-pub struct NotAGrid { cells: u64, width: u64 }
+pub struct NotAGrid { pub cells: u64, pub width: u64 }
 
 /// Advance `cells` by one generation, reading `cells` and writing `next`.
 pub fn step(cells: [u8], mut next: [u8], width: u64) fails { NotAGrid } {

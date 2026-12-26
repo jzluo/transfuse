@@ -1,5 +1,6 @@
 """Calls that fail, or nearly do. The Blood side is in packages/edges.blood."""
 
+import errno
 import logging
 import threading
 import time
@@ -61,12 +62,24 @@ def test_deep_values():
         edges.chain(100_000)
 
 
+def test_a_generic_type_can_contain_itself():
+    tree = edges.Tree(1, [edges.Tree(2, []), edges.Tree(3, [edges.Tree(4, [])])])
+    assert edges.grown(tree) == edges.Tree(
+        2, [edges.Tree(4, []), edges.Tree(6, [edges.Tree(8, [])])]
+    )
+
+
 def test_a_change_needs_somewhere_to_go():
     with pytest.raises(TypeError, match="'xs': expected a list, got tuple"):
         edges.append((1, 2), 3)
 
 
-@pytest.mark.parametrize("code", [-(2**31), -1, 5, 12345])
+KNOWN = "ENOENT EACCES EPERM EEXIST ENOTDIR EISDIR EINVAL ENOTEMPTY ETIMEDOUT EPIPE EAGAIN EIO"
+
+
+@pytest.mark.parametrize(
+    "code", [-(2**31), -1, 12345, *(getattr(errno, name) for name in KNOWN.split())]
+)
 def test_error_numbers_of_the_system(code):
     with pytest.raises(OSError) as raised:
         edges.fail_with(code)

@@ -40,7 +40,7 @@ pub fn charge(amount: f64) -> str needs { Till } {
     let first = try { "${Till.charge(amount)?}" } catch {
         Refusal.Closed => "closed"
         Refusal.TooMany { limit } => "at most $limit"
-        std.sys.IoError { kind, path } => "${kind is .NotFound} $path"
+        std.sys.IoError { kind, path } => "$path: $kind"
     }
     let second = try { Till.charge(amount)? } catch {
         Refusal.Closed => -2

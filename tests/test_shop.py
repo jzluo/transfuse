@@ -1,5 +1,6 @@
 """Python objects that provide Blood services. The Blood side is in packages/shop.blood."""
 
+import errno
 import json
 import logging
 import re
@@ -63,7 +64,10 @@ def test_an_exception_becomes_the_error_that_it_stands_for():
     full = shop.Refusal("the till is full", variant="TooMany", limit=9)
     assert shop.charge(1, till=Till(full, 5)) == "at most 9, 5"
     assert shop.charge(1, till=Till(shop.Refusal(variant="Closed"), full)) == "closed, -2"
-    assert shop.charge(1, till=Till(FileNotFoundError(2, "gone", "a/b"), 1)) == "true a/b, 1"
+    gone = FileNotFoundError(errno.ENOENT, "gone", "a/b")
+    assert shop.charge(1, till=Till(gone, 1)) == "a/b: No such file or directory, 1"
+    refused = PermissionError(errno.EPERM, "refused", "a/b")
+    assert shop.charge(1, till=Till(refused, 1)) == "a/b: Operation not permitted, 1"
     with pytest.raises(shop.Refusal) as caught:
         shop.Register().sell("tea", prices=Prices(tea=1), till=Till(full))
     assert (caught.value.variant, caught.value.limit) == ("TooMany", 9)

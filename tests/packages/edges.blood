@@ -49,8 +49,11 @@ pub fn length(c: Chain) -> u64 {
         .Link { next } => 1 + length(next[0]),
     }
 }
+pub struct Tree<T> { pub value: T, pub kids: Vec<Tree<T>> }
+pub fn grown(t: Tree<i64>) -> Tree<i64> { Tree { value: t.value * 2, kids: [grown(k) for k in t.kids] } }
+
 pub fn append(mut xs: Vec<i64>, x: i64) { xs.push(x) }
-pub fn fail_with(code: i32) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Other { code }, path: "p" } }
+pub fn fail_with(code: i32) fails { std.sys.IoError } { fail std.sys.io_of(code, "p") }
 
 pub struct Ticket { priv number: u64 }
 pub fn Ticket.new(number: u64) -> Ticket { Ticket { number } }

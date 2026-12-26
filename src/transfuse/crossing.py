@@ -417,8 +417,7 @@ class Crossing:
     def register(self, ty: Type) -> Class:
         """Registers and returns the Python class for a struct or enum (`ty.args` may be empty)."""
         path = ty.name
-        known = self.classes.get(path)
-        kind = known.kind if known else self.class_kind(path)
+        kind = self.classes[path].kind if path in self.classes else self.class_kind(path)
         if kind == "text":
             raise Unsupported(f"in Python a `{path}` is a `{self.text_class(ty)}`")
         if kind not in ("record", "enum", "union", "object"):
@@ -427,8 +426,8 @@ class Crossing:
             raise Unsupported(f"`{ty}` can't share a Python class with other versions of `{path}`")
         if kind == "object" and self.keeps(ty):
             self._scanner(ty)  # raises if the type can't be scanned
-        if known:
-            return known
+        if path in self.classes:  # the checks above can register a type that contains itself
+            return self.classes[path]
         definition = self.catalog.known(path)
         self.classes[path] = self._class(path, kind, definition)
         self._slots += 1 + (len(definition.cases) if kind == "union" else 0)

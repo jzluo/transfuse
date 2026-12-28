@@ -58,10 +58,10 @@ pub fn Signal.louder<T: nd.Scalar + std.Copy>(s: Signal<T>, x: T) -> T { s.xs[0]
 pub fn Signal.mapped<T: nd.Scalar + std.Copy>(s: Signal<T>, f: T -> T) -> Signal<T> {
     Signal { xs: [f(x) for x in s.xs], rate: s.rate, gain: s.gain.clone() }
 }
-impl<T: Field<R>, R: nd.Real> Loud for Signal<T> {
+impl<T: nd.Scalar> Loud for Signal<T> {
     fn loudness(a: Signal<T>) -> f64 {
         let most = 0.0
-        for x in a.xs { most = std.num.max(most, x.size().to_f64()) }
+        for x in a.xs { most = std.num.max(most, x.abs()) }
         most
     }
 }

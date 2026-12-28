@@ -56,13 +56,10 @@ def _enclosed(text: str, start: int, brackets: str) -> str:
     return ""
 
 
-def dependencies(manifest: str) -> list[str]:
-    """The text of each `Dep { ... }` in `deps`."""
-    return blocks(list_field(manifest, "deps"), "Dep")
-
-
-def dependency_names(manifest: str) -> set[str]:
-    return set(re.findall(r'\bname:\s*"([^"]+)"', " ".join(dependencies(manifest))))
+def dependencies(manifest: str) -> dict[str, str]:
+    """The text of each `Dep { ... }` in `deps`, by package name."""
+    found = blocks(list_field(manifest, "deps"), "Dep")
+    return {name[1]: text for text in found if (name := re.search(r'\bname:\s*"([^"]+)"', text))}
 
 
 def native_paths(manifest: str) -> list[str]:

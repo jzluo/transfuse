@@ -70,6 +70,25 @@ def test_packages_that_depend_on_a_neighbour(folder):
         sys.path.remove(str(folder / "work/lib"))
 
 
+def test_types_from_a_dependency_of_a_dependency(folder):
+    _package(folder / "lib/place", "place", PLACE)
+    way = (
+        "pub struct Way { pub end: place.Place }\n"
+        "pub fn Way.to(x: f64) -> Way { Way { end: place.Place { x } } }"
+    )
+    _package(folder / "lib/way", "way", way, ', deps: [Dep { name: "place" }]')
+    trip = "pub fn start(x: f64) -> way.Way { way.Way.to(x) }"
+    _package(folder / "lib/trip", "trip", trip, ', deps: [Dep { name: "way" }]')
+    (folder / "workspace.blood").write_text('Workspace { members: ["lib/*"] }\n')
+    sys.path.insert(0, str(folder / "lib"))
+    try:
+        import trip
+
+        assert trip.start(2) == trip.Way(trip.Spot(2))
+    finally:
+        sys.path.remove(str(folder / "lib"))
+
+
 def test_python_objects_in_the_private_fields_of_a_neighbour(folder):
     deps = ', deps: [Dep { name: "python", allow_ffi: true }%s]'
     stack = (

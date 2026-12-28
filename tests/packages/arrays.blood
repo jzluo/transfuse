@@ -63,11 +63,11 @@ pub fn norm(xs: [nd.Complex128]) -> f64 {
 pub fn add_to(mut a: [f64], layout: nd.Layout2, x: f64) {
     for i in 0..layout.rows { for j in 0..layout.cols { a[layout.at(i, j)] += x } }
 }
-pub fn swap(mut a: [f64], in_a: nd.Layout1, mut b: [f64], in_b: nd.Layout1) {
+pub fn swap<T: nd.Scalar + std.Copy>(mut a: [T], in_a: nd.Layout1, mut b: [T], in_b: nd.Layout1) {
     for i in 0..in_a.len {
-        let x = a[in_a.at(i)]
-        a[in_a.at(i)] = b[in_b.at(i)]
-        b[in_b.at(i)] = x
+        let x = a[in_a.at(i)].clone()
+        a[in_a.at(i)] = b[in_b.at(i)].clone()
+        b[in_b.at(i)] = move x
     }
 }
 pub fn accumulate(mut into: [f64], at: nd.Layout1, from_: nd.View1<f64>) {

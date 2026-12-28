@@ -66,8 +66,9 @@ pub struct Array {
     grid: u64
     /// Heap-allocated contiguous copy, or 0.
     owned: u64
-    /// Original `data` and `offset` to write back to when releasing a writable copy.
+    /// Original `data`, `length` and `offset` to write back to when releasing a writable copy.
     home: u64
+    home_length: u64
     home_offset: u64
     /// Claim ID in the global claims table, or 0.
     claim: u64
@@ -92,8 +93,8 @@ pub struct Wanted {
 
 const NO_ARRAY: Array = Array {
     dims: [0; 16], data: 0, length: 0, offset: 0, size: 0, ndim: 0, shape: 0, strides: 0, arg: 0, writable: false,
-    viewed: false, tangled: false, rough: false, grid: 0, owned: 0, home: 0, home_offset: 0, claim: 0, later: 0,
-    view: NO_BUFFER,
+    viewed: false, tangled: false, rough: false, grid: 0, owned: 0, home: 0, home_length: 0, home_offset: 0, claim: 0,
+    later: 0, view: NO_BUFFER,
 }
 
 const NO_BUFFER: Buffer = Buffer {
@@ -233,6 +234,7 @@ fn Array.cover(mut a: Array) needs { std.Unsafe } {
 
 /// Calls `f` with the starting offset of each row along the last axis, in row-major order.
 @inline
+@overflow(trap)
 fn each_run(offset: i64, shape: [u64], steps: [i64], f: i64 -> ()) {
     for len in shape { if len == 0 { return } }
     let last = shape.len - 1
@@ -253,82 +255,114 @@ fn each_run(offset: i64, shape: [u64], steps: [i64], f: i64 -> ()) {
     }
 }
 
-/// Packs strided elements from `from` into a contiguous buffer `to`.
-fn pack_into<T: std.Copy>(from: std.ffi.Ptr<T>, offset: i64, shape: [u64], steps: [i64], to: std.ffi.MutPtr<T>) needs { std.Unsafe } {
+/// Copies one element of `size` bytes.
+@inline(always)
+@overflow(wrap)
+fn copy_element(size: u64, from: [u8], mut to: [u8]) { for i in 0..size { to[i] = from[i] } }
+
+/// Packs strided elements of `size` bytes each from `from` into `to`, one after the other.
+@inline(always)
+@overflow(wrap)
+fn pack_elements(size: u64, from: [u8], offset: u64, shape: [u64], steps: [i64], mut to: [u8]) {
     let len = shape[shape.len - 1]
-    let step = steps[steps.len - 1]
+    let stride = steps[steps.len - 1].to_u64() * size
     let done: u64 = 0
-    each_run(offset, shape, steps, { at =>
-        if step == 1 {
-            for i in 0..len { to.write_at(done + i, from.read_at(at.to_u64() + i)) }
+    each_run(offset.to_i64(), shape, steps, { at =>
+        let first = at.to_u64() * size
+        if stride == size {
+            let _ = std.slice.copy_from(mut to[done..done + len * size], from[first..first + len * size])
         } else {
-            for i in 0..len { to.write_at(done + i, from.read_at((at + i.to_i64() * step).to_u64())) }
+            for i in 0..len {
+                let (start, into) = (first + i * stride, done + i * size)
+                copy_element(size, from[start..start + size], mut to[into..into + size])
+            }
         }
-        done += len
+        done += len * size
     })
 }
 
-/// Scatters contiguous elements from `from` back into strided memory `to`.
-fn unpack_into<T: std.Copy>(from: std.ffi.Ptr<T>, to: std.ffi.MutPtr<T>, offset: i64, shape: [u64], steps: [i64]) needs { std.Unsafe } {
+/// Scatters contiguous elements of `size` bytes each from `from` back into strided places in `to`.
+@inline(always)
+@overflow(wrap)
+fn unpack_elements(size: u64, from: [u8], mut to: [u8], offset: u64, shape: [u64], steps: [i64]) {
     let len = shape[shape.len - 1]
-    let step = steps[steps.len - 1]
+    let stride = steps[steps.len - 1].to_u64() * size
     let done: u64 = 0
-    each_run(offset, shape, steps, { at =>
-        for i in 0..len { to.write_at((at + i.to_i64() * step).to_u64(), from.read_at(done + i)) }
-        done += len
+    each_run(offset.to_i64(), shape, steps, { at =>
+        let first = at.to_u64() * size
+        for i in 0..len {
+            let (start, into) = (done + i * size, first + i * stride)
+            copy_element(size, from[start..start + size], mut to[into..into + size])
+        }
+        done += len * size
     })
 }
 
-/// Packs strided elements of `size` bytes each from `from` into contiguous memory at `to`.
-fn copy_elements(size: u64, from: u64, offset: u64, shape: [u64], steps: [i64], to: u64) needs { std.Unsafe } {
-    let at = offset.to_i64()
+// The functions below are exports so that callers can pass addresses for the slices. A constant
+// `size` lets the compiler copy each element with a single load and store.
+
+@export("tf_pack")
+pub fn pack(size: u64, from: [u8], offset: u64, shape: [u64], steps: [i64], mut to: [u8]) {
     match size {
-        1 => pack_into<u8>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
-        2 => pack_into<u16>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
-        4 => pack_into<u32>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
-        8 => pack_into<u64>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
-        _ => pack_into<Complex<f64>>(std.ffi.Ptr.from_raw(from), at, shape, steps, std.ffi.MutPtr.from_raw(to)),
+        1 => pack_elements(1, from, offset, shape, steps, mut to),
+        2 => pack_elements(2, from, offset, shape, steps, mut to),
+        4 => pack_elements(4, from, offset, shape, steps, mut to),
+        8 => pack_elements(8, from, offset, shape, steps, mut to),
+        _ => pack_elements(16, from, offset, shape, steps, mut to),
     }
 }
 
-/// Copies all elements into contiguous memory at `to`, normalizing rough bools to 0 or 1.
-fn Array.copy_to(a: Array, to: u64) needs { std.Unsafe } {
-    let (shape, steps) = a.axes()
-    copy_elements(a.size, a.data, a.offset, shape, steps, to)
-    if a.rough {
-        let bytes = std.ffi.MutPtr.from_raw<u8>(to)
-        for i in 0..a.count() { bytes.write_at(i, if bytes.read_at(i) != 0 { 1 } else { 0 }) }
+@export("tf_unpack")
+pub fn unpack(size: u64, from: [u8], mut to: [u8], offset: u64, shape: [u64], steps: [i64]) {
+    match size {
+        1 => unpack_elements(1, from, mut to, offset, shape, steps),
+        2 => unpack_elements(2, from, mut to, offset, shape, steps),
+        4 => unpack_elements(4, from, mut to, offset, shape, steps),
+        8 => unpack_elements(8, from, mut to, offset, shape, steps),
+        _ => unpack_elements(16, from, mut to, offset, shape, steps),
     }
 }
 
-/// Writes a modified contiguous copy back into the original array's memory.
-fn Array.write_home(a: Array) needs { std.Unsafe } {
-    let (shape, steps) = a.axes()
-    let at = a.home_offset.to_i64()
-    match a.size {
-        1 => unpack_into<u8>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
-        2 => unpack_into<u16>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
-        4 => unpack_into<u32>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
-        8 => unpack_into<u64>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
-        _ => unpack_into<Complex<f64>>(std.ffi.Ptr.from_raw(a.data), std.ffi.MutPtr.from_raw(a.home), at, shape, steps),
-    }
-}
-
-/// Whether a bool array contains any byte other than 0 or 1 (invalid for Blood `bool`).
-fn Array.has_rough_bools(a: Array) -> bool needs { std.Unsafe } {
-    let (shape, steps) = a.axes()
-    let from = std.ffi.Ptr.from_raw<u8>(a.data)
-    let len = shape[shape.len() - 1]
-    let step = steps[steps.len() - 1]
+/// Whether any strided byte is something other than 0 or 1 (invalid for Blood `bool`).
+@export("tf_has_rough")
+@overflow(wrap)
+pub fn has_rough(from: [u8], offset: u64, shape: [u64], steps: [i64]) -> bool {
+    let len = shape[shape.len - 1]
+    let step = steps[steps.len - 1].to_u64()
     let seen: u8 = 0
-    each_run(a.offset.to_i64(), shape, steps, { at =>
+    each_run(offset.to_i64(), shape, steps, { at =>
+        let first = at.to_u64()
         if step == 1 {
-            for i in 0..len { seen = seen | from.read_at(at.to_u64() + i) }
+            for x in from[first..first + len] { seen = seen | x }
         } else {
-            for i in 0..len { seen = seen | from.read_at((at + i.to_i64() * step).to_u64()) & 0xFE }
+            for i in 0..len { seen = seen | from[first + i * step] }
         }
     })
     seen > 1
+}
+
+/// Normalizes rough bools to 0 or 1.
+@export("tf_smooth")
+pub fn smooth(mut bools: [u8]) { for i in 0..bools.len { bools[i] = if bools[i] != 0 { 1 } else { 0 } } }
+
+/// Copies all elements into contiguous memory at `to`, normalizing rough bools.
+fn Array.copy_to(a: Array, to: u64) needs { Py, std.Unsafe } {
+    let (shape, steps) = a.axes()
+    let bytes = count_of(shape) * a.size
+    Py.pack(a.size, a.data, a.length * a.size, a.offset, shape, steps, to, bytes)
+    if a.rough { Py.smooth(to, bytes) }
+}
+
+/// Writes a modified contiguous copy back into the original array's memory.
+fn Array.write_home(a: Array) needs { Py, std.Unsafe } {
+    let (shape, steps) = a.axes()
+    Py.unpack(a.size, a.data, a.length * a.size, a.home, a.home_length * a.size, a.home_offset, shape, steps)
+}
+
+/// Whether a bool array contains any byte other than 0 or 1.
+fn Array.has_rough_bools(a: Array) -> bool needs { Py, std.Unsafe } {
+    let (shape, steps) = a.axes()
+    Py.has_rough(a.data, a.length, a.offset, shape, steps)
 }
 
 /// Replaces the array's data with a contiguous copy while keeping the claim on the original
@@ -347,6 +381,7 @@ fn Array.pack(mut a: Array) needs { Py, std.Unsafe } fails { Stop } {
     }
     if a.writable {
         a.home = a.data
+        a.home_length = a.length
         a.home_offset = a.offset
     }
     a.owned = owned

@@ -14,7 +14,7 @@ import subprocess
 import sys
 import sysconfig
 import tomllib
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -206,15 +206,23 @@ def _package_files(folder: Path) -> dict[str, bytes]:
     named = [Path(os.path.normpath(folder / path)) for path in native_paths(text)]
     named = [place for place in named if place.is_relative_to(folder)]
     suffixes = (".blood", ".c", ".h", ".inc", ".m") if named else (".blood",)
-    found = [path for place in named for path in (place, *place.rglob("*")) if path.is_file()]
+    found = {p for p in _walk(folder) if p.suffix in suffixes or p.name == "package.lock"}
+    found |= {path for place in named for path in (place, *_walk(place)) if path.is_file()}
+    found.discard(folder / "workspace.blood")
+    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in sorted(found)}
+
+
+def _walk(folder: Path) -> Iterator[Path]:
+    """The files in `folder`, skipping hidden entries, `_SKIPPED_FOLDERS` and nested packages."""
     for parent, folders, names in os.walk(folder):
-        folders[:] = [f for f in sorted(folders) if f[0] != "." and f not in _SKIPPED_FOLDERS]
-        found += [
-            Path(parent, name)
-            for name in names
-            if name.endswith(suffixes) or name == "package.lock"
+        folders[:] = [
+            name
+            for name in folders
+            if name[0] != "."
+            and name not in _SKIPPED_FOLDERS
+            and not Path(parent, name, "package.blood").is_file()
         ]
-    return {path.relative_to(folder).as_posix(): path.read_bytes() for path in sorted({*found})}
+        yield from (Path(parent, name) for name in names if name[0] != ".")
 
 
 def _members(workspace: Path) -> dict[str, Path]:

@@ -106,6 +106,11 @@ prompt, such as in CI, run `blood toolchain install X.Y.Z` first or set `BLOOD_T
 compiled code and type stubs, so users don't need Blood or transfuse to install it. To install from
 the source distribution, they need Blood and Clang.
 
+A source distribution includes the package's Blood files and everything in the folders its manifest
+lists for C code, along with the same files from each nearby package it depends on. Other packages
+in subfolders, hidden files and build folders such as `target` and `dist` are left out.
+`.gitignore` isn't read, since Blood compiles ignored `.blood` files too.
+
 The Python that runs `transfuse build` decides who the wheel is for:
 
 | Built with | The wheel is for |

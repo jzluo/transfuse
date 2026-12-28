@@ -14,9 +14,9 @@ from math import prod
 from typing import TYPE_CHECKING
 
 from .bridge import Binding
-from .crossing import ELEMENTS, innermost, plain
+from .crossing import innermost, plain
 from .signature import Param, Type
-from .versions import USUAL, Choice, deciders, default
+from .versions import Choice, deciders, default, is_usual
 
 if TYPE_CHECKING:
     from .declare import Names
@@ -161,13 +161,14 @@ class _Hints:
     def __init__(self, binding: Binding, names: Names, arrays: bool = False, needed: int = -1):
         self.binding = binding
         self.names = names
-        generics = names.bridge.catalog.bounds(binding.function.generics, binding.namespace)
-        self.numbers = binding.numbers
+        crossing, self.catalog = names.bridge.crossing, names.bridge.catalog
+        generics = self.catalog.bounds(binding.function.generics, binding.namespace)
+        self.numbers = names.bridge.numbers(binding)
         self.linked = deciders(generics, self.numbers)
         self.choices = binding.choices or [{}]
 
         def many(ty: Type) -> Type:
-            numbers = all(plain(ty.substitute(c)).name in ELEMENTS for c in self.choices)
+            numbers = all(crossing.element(ty.substitute(c)) for c in self.choices)
             return Type("nd.ArrayN", (ty,)) if arrays and numbers else ty
 
         self.returns = many(plain(binding.function.returns))
@@ -318,7 +319,7 @@ class _Hints:
             if all(self._holds(choice[name], row.choice[name]) for name in names)
             and all(choice[name] == row.choice[name] for name in fixed)
         ]
-        usual = default(left, self.numbers)
+        usual = default(self.catalog, left, self.numbers)
         return replace(row, returns=self.result(usual), choice=usual)
 
     def _holds(self, ty: Type, other: Type) -> bool:
@@ -419,7 +420,7 @@ class _Hints:
             [name], rows = self._parameters(argument.param.type), []
             for choice in self.choices:
                 same = [c for c in self.choices if all(c[n] == choice[n] for n in self.known)]
-                large = [c for c in same if c[name].name in USUAL]
+                large = [c for c in same if is_usual(self.catalog, c[name])]
                 if choice in large or not any(self._holds(c[name], choice[name]) for c in large):
                     continue
                 exact, wide = self._row(choice).hints, self._row(choice, wide=True).hints

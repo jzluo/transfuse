@@ -39,6 +39,7 @@ _SHAPES = {"?", "[]", "[;]", "()", "->", "view", "move"}
 _BUILT_IN = {*SCALARS, *_SHAPES, "str", "Vec", "Option", "Map", "Set"}
 # These have special conversions, so their definitions are never needed.
 _SPECIAL_PACKAGES = ("nd.", "python.", "exact.")
+_COMPLEX = {"f32": Type("nd.Complex64"), "f64": Type("nd.Complex128")}
 _SPECIAL = {
     "std.bytes.Bytes", "std.path.OsPath", "std.bigint.BigInt", "std.time.Date",
     "std.time.TimeOfDay", "std.time.DateTime", "std.time.Timestamp", "std.time.Duration",
@@ -265,6 +266,23 @@ class Catalog:
             base = full(found.base) if found.base else None
             self._resolved[path] = replace(found, cases=cases, base=base)
         return self._resolved[path]
+
+    def number(self, ty: Type) -> Type:
+        """`nd.Complex64` or `nd.Complex128` for a struct that has the same fields and layout, and
+        otherwise `ty`."""
+        definition = self.definition(ty.name)
+        if definition is None or not definition.in_c_layout or self.is_private(ty):
+            return ty
+        look = self.look(ty.name)
+        if definition.kind != "struct" or definition.linear or look:
+            return ty
+        values = dict(zip(definition.generics, ty.args, strict=False))
+        fields = definition.cases[0].fields
+        parts = {str(f.type.substitute(values)) for f in fields}
+        names = [(f.name, f.private) for f in fields]
+        if names != [("re", False), ("im", False)] or len(parts) != 1:
+            return ty
+        return _COMPLEX.get(parts.pop(), ty)
 
     def is_private(self, ty: Type) -> bool:
         """Whether a type or one of its arguments is private, so the bridge can't name it."""

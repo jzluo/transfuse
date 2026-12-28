@@ -150,6 +150,8 @@ class Definition:
     linear: bool = False
     private: bool = False
     """Whether the type is private to its namespace."""
+    in_c_layout: bool = False
+    """Whether it is `@repr(C)`, with the usual alignment."""
     base: Type | None = None
     """The underlying type of a refined type."""
     rule: str = ""
@@ -342,14 +344,16 @@ class Service:
     """Its functions, with their doc comments."""
     default: str = ""
     """The name of its default layer, or empty."""
+    shareable: bool = False
+    """Whether several threads can call it at once."""
 
 
 def parse_service(text: str) -> Service | None:
     """Parse a `service`, or return None if the text isn't one."""
     found = re.search(
-        r"^\s*pub\s+(?:shareable\s+)?service\s+[\w.#]+(?:\s+default\s+([\w.#]+))?", text, re.M
+        r"^\s*pub\s+(shareable\s+)?service\s+[\w.#]+(?:\s+default\s+([\w.#]+))?", text, re.M
     )
-    return Service(parse_trait(text), found[1] or "") if found else None
+    return Service(parse_trait(text), found[2] or "", bool(found[1])) if found else None
 
 
 def parse_trait(text: str) -> list[tuple[Function, str]]:
@@ -397,17 +401,16 @@ def parse_constant(text: str) -> Type:
     return _type(tokens)
 
 
-def _attributes(tokens: _Tokens) -> list[str]:
-    """Skips attributes, and returns the traits that they derive."""
-    derives = []
+def _attributes(tokens: _Tokens) -> dict[str, list[str]]:
+    """Reads attributes, mapping each name to its arguments."""
+    found: dict[str, list[str]] = {}
     tokens.skip_newlines()
     while tokens.take("@"):
         name = tokens.next()
         inner = tokens.group() if tokens.peek() == "(" else []
-        if name == "derive":
-            derives += [t.rsplit(".", 1)[-1] for t in inner if t != ","]
+        found.setdefault(name, []).extend(t for t in inner if t != ",")
         tokens.skip_newlines()
-    return derives
+    return found
 
 
 def _fields(tokens: _Tokens) -> tuple[Field, ...]:
@@ -437,12 +440,13 @@ def doc_comment(text: str) -> str:
 def parse_definition(text: str) -> Definition:
     """Parse a `struct`, `enum` or refined `type`, with the `namespace` line above it."""
     tokens = _Tokens(text, newlines=True)
-    namespace, derives, linear, private = "", [], False, False
+    namespace, linear, private = "", False, False
+    attributes: dict[str, list[str]] = {}
     while tokens.peek() not in ("struct", "enum", "type"):
         if tokens.take("namespace"):
             namespace = tokens.next().replace("r#", "")
         elif tokens.peek() == "@":
-            derives += _attributes(tokens)
+            attributes |= _attributes(tokens)
         else:
             linear |= tokens.peek() == "linear"
             private |= tokens.peek() == "priv"
@@ -459,7 +463,9 @@ def parse_definition(text: str) -> Definition:
     tokens.skip_newlines()
     tokens.expect("{")
     cases = (Case("", _fields(tokens)),) if kind == "struct" else _variants(tokens)
-    return Definition(kind, namespace, cases, generics, tuple(derives), linear, private)
+    derives = tuple(trait.rsplit(".", 1)[-1] for trait in attributes.get("derive", ()))
+    in_c_layout = attributes.get("repr") == ["C"] and "align" not in attributes
+    return Definition(kind, namespace, cases, generics, derives, linear, private, in_c_layout)
 
 
 def _variants(tokens: _Tokens) -> tuple[Case, ...]:

@@ -155,6 +155,9 @@ shareable extern service Py {
     fn unpack(size: u64, from: u64, from_len: u64, to: u64, to_len: u64, offset: u64, shape: [u64], steps: [i64]) = "tf_unpack"
     fn has_rough(from: u64, len: u64, offset: u64, shape: [u64], steps: [i64]) -> bool = "tf_has_rough"
     fn smooth(at: u64, len: u64) = "tf_smooth"
+    fn words(mut xs: [u64]) -> u64 = "tf_address"
+    fn put_grid(tf: u64, lender: i64, code: u32, data: u64, len: u64, offset: u64, shape: [u64], strides: [i64]) -> u64 = "tf_put_grid"
+    fn copy_array(from: u64, count: u64, into: u64, len: u64) -> bool = "tf_copy_array"
     fn axes(at: u64) -> u64 = "tf_axes"
     fn axis(at: u64, axis: u64) -> u64 = "tf_axis"
 

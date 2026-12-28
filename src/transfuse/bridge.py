@@ -25,14 +25,13 @@ from .crossing import (
     ELEMENTS,
     HOST_ERRORS,
     MAX_VERSIONS,
-    NEEDS,
+    RAW,
     USER,
     VIEWS,
     Class,
     Crossing,
     Unsupported,
     blood_string,
-    element_of,
     error_field,
     field_name,
     indent,
@@ -71,13 +70,13 @@ from .signature import (
 )
 from .versions import (
     MADE,
-    USUAL,
     Choice,
     Goal,
     TooManyVersions,
     deciders,
     default,
     find_versions,
+    is_usual,
     numbers,
     size,
 )
@@ -193,18 +192,6 @@ class Binding:
         """Maps each type parameter to its concrete type, for each version."""
         names = [name for name, _ in self.function.generics]
         return [dict(zip(names, v.types, strict=True)) for v in self.versions]
-
-    @property
-    def numbers(self) -> list[str]:
-        """Type parameters that resolve to an array element type in every version."""
-        return numbers(self.function.generics, self.choices)
-
-    @property
-    def ranked(self) -> list[Binding]:
-        """The versions of a generic function, from the smallest number types to the largest."""
-        sizes = [size(choice, self.numbers) for choice in self.choices]
-        pairs = zip(sizes, self.versions, strict=True)
-        return [version for _, version in sorted(pairs, key=lambda pair: pair[0])]
 
     def arrange(self, params: list[str], first: str = "self") -> list[str]:
         """The parameters of a `def`, given the text of each one after `self`."""
@@ -617,7 +604,7 @@ class Bridge:
         if unknown:
             raise Unsupported(f"its type parameter `{unknown[0]}` can't be inferred")
         choices = [choice for choice, _ in found]
-        usual = default(choices, numbers(function.generics, choices))
+        usual = default(self.catalog, choices, numbers(self.catalog, function.generics, choices))
         return next(version for choice, version in found if choice is usual)
 
     def _given_objects(self, version: Binding) -> list[Type]:
@@ -625,6 +612,17 @@ class Bridge:
         versions)."""
         params = (p.type for p in version.function.params if not p.default)
         return [ty for param in params for ty in self.crossing.objects_in(param, always=True)]
+
+    def numbers(self, binding: Binding) -> list[str]:
+        """Type parameters that resolve to an array element type in every version."""
+        return numbers(self.catalog, binding.function.generics, binding.choices)
+
+    def ranked(self, binding: Binding) -> list[Binding]:
+        """The versions of a generic function, from the smallest number types to the largest."""
+        names = self.numbers(binding)
+        sizes = [size(self.catalog, choice, names) for choice in binding.choices]
+        pairs = zip(sizes, binding.versions, strict=True)
+        return [version for _, version in sorted(pairs, key=lambda pair: pair[0])]
 
     def key(self, binding: Binding) -> str:
         """The name of a binding in `skipped`."""
@@ -704,11 +702,11 @@ class Bridge:
         crossing = self.crossing
         kind = crossing.kind(ty)
         if ty.name in ("nd.Layout1", "nd.Layout2"):
-            if not is_layout(params, i) or element_of(plain(params[i - 1].type)) is None:
+            if not is_layout(params, i) or not crossing.element_of(plain(params[i - 1].type)):
                 raise Unsupported("a layout must come right after the slice that it describes")
             return "layout"
         if param.mode == "mut":
-            if ty.name == "[]" and element_of(ty):
+            if ty.name == "[]" and crossing.element_of(ty):
                 return "slice"
             if kind == "object":
                 return kind
@@ -723,7 +721,7 @@ class Bridge:
             return kind
         if kind in ("scalar", "str"):
             return kind
-        if kind == "bytes" or (kind == "list" and element_of(ty)):
+        if kind == "bytes" or (kind == "list" and crossing.element_of(ty)):
             return "slice"
         if kind in ("view", "array"):
             crossing.check_out(ty)
@@ -927,9 +925,9 @@ class Bridge:
         ndim = _slice_axes(params, k)
         strided = k + 1 < len(params) and is_layout(params, k + 1)
         mut = param.mode == "mut"
-        lane.wanted = _wanted(i, _code(blood_element), ndim, mut, not strided)
+        lane.wanted = _wanted(i, self._code(blood_element), ndim, mut, not strided)
         lane.passed = _range(slot)
-        lane.params = [f"{'mut ' if mut else ''}{name}: [{blood_element}]"]
+        lane.params, lane.before, lane.within = self._slice(name, blood_element, mut)
         if mut:
             lane.argument = f"mut {name}"
         elif ty.name == "[]":
@@ -942,6 +940,17 @@ class Bridge:
         else:
             choose(f"{name}.to_vec()")
 
+    def _slice(self, name: str, item: Type, mut: bool = False) -> tuple[list[str], list[str], str]:
+        """Parameters and setup `(params, before, within)` for passing a slice of `item` to an
+        `@export`. Types outside `ELEMENTS` are passed as an address and length."""
+        if item.name in ELEMENTS:
+            return [f"{'mut ' if mut else ''}{name}: [{item}]"], [], ""
+        params, at = [f"{name}_data: u64", f"{name}_len: u64"], f"({name}_data, {name}_len"
+        of = raw_type(item)
+        if mut:
+            return params, [], f"with_slice{at}, {{ mut {name}: [{of}] => "
+        return params, [f"let {name}: [{of}] = slice_at{at})"], ""
+
     def _layout_lane(self, lane: Lane, params, k: int, i: int, slot: int) -> None:
         name = f"a{i}"
         lane.passed, lane.params = _grid(name, slot)
@@ -951,10 +960,11 @@ class Bridge:
     def _view_lane(self, lane: Lane, ty: Type, i: int, slot: int, choose) -> None:
         name = f"a{i}"
         ndim = VIEWS.get(ty.name, ARRAYS.get(ty.name))
-        lane.wanted = _wanted(i, _code(ty.args[0]), ndim or -1)
+        lane.wanted = _wanted(i, self._code(ty.args[0]), ndim or -1)
         passed, params = _grid(name, slot)
         lane.passed = [*_range(slot), *passed]
-        lane.params = [f"{name}: [{ty.args[0]}]", *params]
+        lane.params, lane.before, _ = self._slice(name, ty.args[0])
+        lane.params += params
         if ndim:
             layout = _layout_fields(f"nd.Layout{ndim}", name)
             view = f"nd.View{ndim}.strided({name}, {layout})"
@@ -964,6 +974,10 @@ class Bridge:
                 f"{name}_strides.to_vec())"
             )
         choose(view if ty.name in VIEWS else f"{view}.to_array()")
+
+    def _code(self, element: Type) -> str:
+        """Runtime element-type index for `element`."""
+        return str([*ELEMENTS].index(self.crossing.element(element)))
 
     def _object_lane(self, lane: Lane, ty: Type, mode: str, i: int, default: str) -> None:
         name, of = f"a{i}", raw_type(ty)
@@ -1073,7 +1087,8 @@ class Bridge:
         returns = "" if gives == UNIT else f" -> {raw_type(gives)}"
         failing = " fails { Stop }" if fails else ""
         head = (
-            f"priv fn {name}(caller: u64, i: u64{params}){returns} needs {{ {NEEDS} }}{failing} {{"
+            f"priv fn {name}(caller: u64, i: u64{params}){returns} "
+            f"needs {{ {crossing.needs(*takes, gives)} }}{failing} {{"
         )
         return "\n".join([head, *indent(body), "}"])
 
@@ -1145,7 +1160,7 @@ class Bridge:
         return "\n".join([
             f'@export("tf_call_{binding.index}")',
             f"priv fn call_{binding.index}({', '.join(params)}) -> u64 {{",
-            f"    provide {{ {NEEDS} }} {{",
+            f"    provide {{ {RAW} }} {{",
             *indent([*before, *body], 2),
             "    }",
             "}",
@@ -1222,14 +1237,14 @@ class Bridge:
             and not binding.name.startswith("__")
             and not binding.expression
             and all(self.catalog.externs.get(need) for need in function.needs)
-            and plain(function.returns).name in ELEMENTS
+            and self.crossing.element(function.returns) != ""
             and "number" in kinds
             and "" not in kinds
             and self.key(binding) not in self.simple
         )
 
     def _number_or_object(self, param: Param) -> str:
-        if plain(param.type).name in ELEMENTS and param.mode != "mut":
+        if self.crossing.element(param.type) and param.mode != "mut":
             return "number"
         is_object = self.crossing.kind(param.type) == "object"
         return "object" if is_object and not param.mode else ""
@@ -1238,8 +1253,8 @@ class Bridge:
         """The Blood code that broadcasts a function: `loop_N` handles a range of elements, and
         `each_N` splits all of them between threads."""
         function, index = binding.function, binding.index
-        element = plain(function.returns).name
-        takes, gives, read, gather = [], [], [], []
+        element = plain(function.returns)
+        takes, gives, opened, read, gather = [], [], [], [], []
         arguments, passed, defaults, withins = [], ["tf"], [], []
         for k, param in enumerate(function.params):
             i, ty = binding.place(k), plain(param.type)
@@ -1256,7 +1271,7 @@ class Bridge:
                 arguments.append(f"v{i}")
                 passed.append(f"v{i}")
                 continue
-            params = [f"a{i}: [{ty}]", f"a{i}_at: u64", f"a{i}_steps: [i64]"]
+            params = [f"a{i}_at: u64", f"a{i}_steps: [i64]"]
             zero = f"a{i}[0]"
             fill = f"gather(a{i}, a{i}_at, a{i}_steps, index, n, mut x{i})"
             if param.default:
@@ -1264,10 +1279,12 @@ class Bridge:
                 default = self._default(binding, param)
                 zero = f"if a{i}_given {{ {zero} }} else {{ {default} }}"
                 fill = f"if a{i}_given {{ {fill} }}"
-            takes += params
-            gives += params
-            passed += [p.partition(":")[0] for p in params]
-            read.append(f"let x{i}: Vec<{ty}> = Vec.filled(room, {zero})")
+            slice_params, lines, _ = self._slice(f"a{i}", ty)
+            opened += lines
+            takes += [*slice_params, *params]
+            gives += [f"a{i}: [{raw_type(ty)}]", *params]
+            passed += [f"a{i}", *(p.partition(":")[0] for p in params)]
+            read.append(f"let x{i}: Vec<{raw_type(ty)}> = Vec.filled(room, {zero})")
             gather.append(fill)
             arguments.append(f"x{i}[i]")
         fails = ", ".join(map(raw_path, function.fails))
@@ -1278,7 +1295,7 @@ class Bridge:
         needs = f" needs {{ {', '.join(services)} }}" if services else ""
         loop = [
             f"priv fn loop_{index}(tf: u64, {', '.join(gives)}, shape: [u64], from: u64, "
-            f"mut out: [{element}]){needs}{failing} {{",
+            f"mut out: [{raw_type(element)}]){needs}{failing} {{",
             "    let room = std.num.min(out.len, BLOCK)",
             *indent(read),
             "    let index = index_of(from, shape)",
@@ -1296,6 +1313,8 @@ class Bridge:
             "}",
         ]
         given = f"{', '.join(passed)}, shape"
+        out_params, _, within = self._slice("out", element, mut=True)
+        withins += [within] if within else []
         if function.fails:  # the exception must come from the first element that fails
             whole = replace(binding, function=replace(function, returns=UNIT))
             body = self._call(whole, f"loop_{index}({given}, 0, mut out)")
@@ -1316,13 +1335,13 @@ class Bridge:
         body.append("1")
         for within in reversed(withins):
             body = [within, *indent(body), "})"]
-        body = [*defaults, *body]
-        layers = [NEEDS, "Crew", *map(raw_path, function.needs)]
+        body = [*opened, *defaults, *body]
+        layers = [RAW, "Crew", *map(raw_path, function.needs)]
         if not function.fails:
             layers.insert(0, "std.tasks.PoolTasks")
         each = [
             f'@export("tf_each_{index}")',
-            f"priv fn each_{index}(tf: u64, {', '.join(takes)}, shape: [u64], mut out: [{element}])"
+            f"priv fn each_{index}(tf: u64, {', '.join([*takes, 'shape: [u64]', *out_params])})"
             " -> u64 {",
             f"    provide {{ {', '.join(layers)} }} {{",
             "        Py.start(tf)",
@@ -1350,9 +1369,9 @@ class Bridge:
             steps = f"spread[0].steps + {slot} * 8 * spread[0].width"
             passed += [*_range(slot), f"arrays[{slot}].offset", steps, "spread[0].ndim"]
             passed += [f"given[{i}] != 0"] if param.default else []
-            wanted.append(_wanted(i, _code(param.type), -1))
+            wanted.append(_wanted(i, self._code(param.type), -1))
         passed += ["spread[0].shape", "spread[0].ndim", "spread[0].into", "spread[0].count"]
-        code = _code(function.returns)
+        code = self._code(function.returns)
         return "\n".join([
             _constant(f"SPREAD_{index}", "Wanted", wanted),
             f"priv fn spread_{index}(tf: u64, given: [u64]) -> u64 needs {{ {_ENTERS} }} {{",
@@ -1375,7 +1394,7 @@ class Bridge:
     def _enter(self, binding: Binding) -> list[str]:
         """Generate `enter_N`, which matches Python arguments and dispatches the binding. For a
         generic function, `narrow` and `pick_N` select one version, whose `run_N` makes the call."""
-        index, versions, out = binding.index, binding.ranked, []
+        index, versions, out = binding.index, self.ranked(binding), []
         size = max(len(binding.python_params) + binding.bound, 1)
         loans = max(self._kinds(b).count("object") for b in versions or [binding])
         if versions:
@@ -1449,7 +1468,7 @@ class Bridge:
         their leases prevents another thread from replacing them with a different version via
         `__init__`. Broadcasting releases those leases and raises `TypeError` if an object's
         version changed before it is reacquired."""
-        versions, tests = binding.ranked, []
+        versions, tests = self.ranked(binding), []
         decided: list[tuple[int, ...]] = [()] * len(versions)
         for k in self._deciding(binding):
             param, i = binding.function.params[k], binding.place(k)
@@ -1488,9 +1507,9 @@ class Bridge:
 
     def _picker(self, binding: Binding) -> str:
         """Generate `pick_N`, which selects one version from the candidate bit mask `left`."""
-        versions, index = binding.ranked, binding.index
+        versions, index = self.ranked(binding), binding.index
         generics = self.catalog.bounds(binding.function.generics, binding.namespace)
-        order = binding.numbers
+        order = self.numbers(binding)
         linked = deciders(generics, order)
         weighs = []
         done = self._deciding(binding)
@@ -1506,8 +1525,8 @@ class Bridge:
             weighs += [f"if {o} != 0 {{", *indent(some), "}"] if some and param.default else some
         places = [[name for name, _ in generics].index(name) for name in order]
         usual = [
-            str(sum(1 << i for i, v in enumerate(versions) if v.types[place].name in USUAL))
-            for place in places
+            str(sum(is_usual(self.catalog, v.types[k]) << i for i, v in enumerate(versions)))
+            for k in places
         ]
         body = [
             "let c = Choice { left, typed: 0 }",
@@ -1530,23 +1549,23 @@ class Bridge:
         """Blood call to convert parameter `k`, or the items of a list or tuple of arrays, if they
         come from another array library or define `__array__`. Returns an empty string if the
         parameter can't take arrays."""
-        types = [plain(version.function.params[k].type) for version in binding.ranked]
+        types = [plain(version.function.params[k].type) for version in self.ranked(binding)]
         spreads, at = any(map(self.spreads, binding.versions)), binding.place(k)
         changes = binding.function.params[k].mode == "mut"
         if changes and types[0].name not in ("[]", *ARRAYS):
             return ""
         if self.crossing.kind(types[0]) == "option":
             types, spreads = [plain(ty.args[0]) for ty in types], False
-        kind, inner = self.crossing.kind(types[0]), innermost(types[0]).name
-        nested = kind in ("list", "tuple") and inner not in ELEMENTS
+        kind = self.crossing.kind(types[0])
+        nested = kind in ("list", "tuple") and not self.crossing.element(innermost(types[0]))
         if nested:
             if any(len({*ty.args}) != 1 for ty in types):
                 return ""
             types, spreads = [plain(ty.args[0]) for ty in types], False
         items = [innermost(ty) for ty in types]
-        if any(item.name not in ELEMENTS for item in items):
+        if not all(map(self.crossing.element, items)):
             return ""
-        code = _code(next((item for item in items if item.name == "f64"), items[-1]))
+        code = self._code(next((item for item in items if item.name == "f64"), items[-1]))
         if any(item == ty for item, ty in zip(items, types, strict=True)):
             return f"open_operand(tf, {at}, {code})" if spreads else ""
         axes = _slice_axes(binding.function.params, k)
@@ -1663,7 +1682,7 @@ class Bridge:
         for i, (ty, text) in enumerate(self.values):
             body += [f"    {i} => {{", f"        let r: {raw_type(_owned(ty))} = {text}"]
             body += [f"        {self.crossing.put(ty, 'r')}.give()", "    }"]
-        body = [f"provide {{ {NEEDS} }} {{", *indent([*body, "    _ => 0", "}"]), "}"]
+        body = [f"provide {{ {RAW} }} {{", *indent([*body, "    _ => 0", "}"]), "}"]
         head = "pub fn values(tf: u64, i: u64) -> u64 {"
         drops = ["\n".join(['@export("tf_values")', head, *indent(body), "}"])]
         served = self.services.source(self.error_cases)
@@ -2084,11 +2103,6 @@ def _function(parts: Mapping[str, object]) -> str:
     }  # fmt: skip
     fields |= {k: f"c{blood_string(str(fields[k]))}" for k in ("name", "contract", "rule")}
     return f"Function {{ {', '.join(f'{k}: {v}' for k, v in fields.items())} }}"
-
-
-def _code(element: Type) -> str:
-    """Runtime element-type index for `element`."""
-    return str([*ELEMENTS].index(plain(element).name))
 
 
 def _wanted(arg: int, code: str, ndim: int, writable: bool = False, dense: bool = False) -> str:

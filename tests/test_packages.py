@@ -212,6 +212,76 @@ def test_a_generic_class_wrapping_a_dependency_class(folder):
         sys.path.remove(str(folder / "lib"))
 
 
+TUNER = """\
+/// The number type `N` in `dsp` for each dtype.
+pub trait Dtype<N> {}
+impl Dtype<f64> for f64 {}
+impl Dtype<f32> for f32 {}
+impl Dtype<dsp.Complex<f64>> for nd.Complex128 {}
+impl Dtype<dsp.Complex<f32>> for nd.Complex64 {}
+
+pub fn mix<T: nd.Scalar + Dtype<N>, N: dsp.Number + std.Copy>(
+    a: nd.View2<N>, b: nd.View2<N>,
+) -> nd.Array2<N> {
+    let out: Vec<N> = []
+    for i in 0..a.rows() { for j in 0..a.cols() { out.push(a.at(i, j).plus(b.at(i, j))) } }
+    nd.Array2.from_vec(a.rows(), a.cols(), out)
+}
+pub fn shift(mut a: [dsp.Complex<f64>], at: nd.Layout1, by: dsp.Complex<f64>) {
+    for i in 0..at.len { a[at.at(i)] = a[at.at(i)].plus(by) }
+}
+pub fn conjugate(z: dsp.Complex<f32>) -> dsp.Complex<f32> { dsp.Complex { re: z.re, im: -z.im } }
+pub fn paired(xs: Vec<dsp.Complex<f64>>) -> [dsp.Complex<f64>; 2] { [xs[0], xs[1]] }
+
+pub struct Tape<N> { priv xs: Vec<N> }
+pub fn Tape.new<T: nd.Scalar + Dtype<N>, N: std.Copy>(xs: nd.View1<N>) -> Tape<N> {
+    Tape { xs: xs.to_vec() }
+}
+pub fn Tape.xs<N>(t: Tape<N>) -> nd.View1<N> { nd.View1.from_slice(t.xs) }
+pub fn noise(n: u64) -> Tape<dsp.Complex<f64>> {
+    Tape { xs: Vec.filled(n, dsp.Complex { re: 0.0, im: 1.0 }) }
+}
+
+/// @python class Point
+@repr(C)
+pub struct Point { pub re: f64, pub im: f64 }
+pub fn point(z: dsp.Complex<f64>) -> Point { Point { re: z.re, im: z.im } }
+@repr(C)
+pub struct Tagged { pub re: f64, pub im: f64, priv tag: f64 }
+pub fn tagged(z: dsp.Complex<f64>) -> Tagged { Tagged { re: z.re, im: z.im, tag: 0.0 } }
+"""
+
+
+def test_a_complex_type_from_a_dependency_is_complex_in_python(folder):
+    _package(folder / "lib/dsp", "dsp", f"@repr(C)\n{DSP}")
+    deps = ', deps: [Dep { name: "nd" }, Dep { name: "dsp" }]'
+    _package(folder / "lib/tuner", "tuner", TUNER, deps)
+    (folder / "workspace.blood").write_text('Workspace { members: ["lib/*"] }\n')
+    sys.path.insert(0, str(folder / "lib"))
+    try:
+        import tuner
+
+        for dtype in "f4", "f8", "c8", "c16":
+            a = (np.arange(6) * (1 if dtype[0] == "f" else 1 + 2j)).reshape(2, 3).astype(dtype)
+            np.testing.assert_array_equal(tuner.mix(a, a[:, ::-1]), a + a[:, ::-1], strict=True)
+            xs = tuner.Tape(a[1]).xs()
+            assert not xs.flags.writeable
+            np.testing.assert_array_equal(xs, a[1], strict=True)
+        z = np.array([1 + 2j, 3j, 4])
+        tuner.shift(z[::2], 1j)
+        assert z.tolist() == [1 + 3j, 3j, 4 + 1j]
+        assert tuner.conjugate(1 + 2j) == 1 - 2j
+        many = np.arange(100_000) * (1 + 1j)
+        np.testing.assert_array_equal(tuner.conjugate(many.astype("c8")), many.conj())
+        assert tuner.paired([1, 2j]) == tuner.paired(np.array([1, 2j])) == [1, 2j]
+        assert tuner.point(1 + 2j) == tuner.Point(1.0, 2.0)
+        assert type(tuner.tagged(1 + 2j)) is tuner.Tagged  # has a third field
+        stub = build(Source.read(folder / "lib/tuner")).stubs["tuner.pyi"]
+        assert "def noise(n: int) -> Tape[np.complex128]: ..." in stub
+    finally:
+        sys.path.remove(str(folder / "lib"))
+
+
 def test_a_source_distribution_has_the_neighbours_too(folder, monkeypatch):
     nested = ', deps: [Dep { name: "steps", source: .Path { path: "steps" } }]'
     size = "pub fn Place.steps(p: Place) -> f64 { steps.count(p.x) }"

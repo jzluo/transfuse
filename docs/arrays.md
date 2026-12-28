@@ -167,6 +167,50 @@ In the type stubs, a returned array usually has an exact dtype when all array ar
 supported dtype and no scalar widens it. For lists, mixed dtypes, or other inputs, the stub falls
 back to `Any`.
 
+### Complex numbers from other libraries
+
+A struct is a `complex` in Python if it is `@repr(C)` and its only fields are `re` and `im` (in
+that order), both public and both `f32` or both `f64`. Views, slices and arrays of it work like
+those of `nd.Complex64` and `nd.Complex128`. With an `@python class` line, the struct becomes a
+class instead.
+
+```blood
+/// A complex number from another library.
+@repr(C)
+@derive(Copy)
+pub struct Phasor<R> { pub re: R, pub im: R }
+
+/// Turns each number by 90 degrees, in place.
+pub fn turn(mut zs: [Phasor<f64>], layout: nd.Layout1) {
+    for i in 0..layout.len {
+        let z = zs[layout.at(i)]
+        zs[layout.at(i)] = Phasor { re: -z.im, im: z.re }
+    }
+}
+```
+
+```python
+z = np.array([1 + 2j, 3j])
+waves.turn(z)
+z.tolist()  # [(-2+1j), (-3+0j)]
+```
+
+To compile a function for several dtypes, use a trait to map each dtype to the library's type:
+
+```blood
+/// Maps a dtype to the number type `N`.
+pub trait Dtype<N> {}
+impl Dtype<f64> for f64 {}
+impl Dtype<Phasor<f64>> for nd.Complex128 {}
+
+pub fn last<T: nd.Scalar + Dtype<N>, N: std.Copy>(xs: nd.View1<N>) -> N { xs.at(xs.len() - 1) }
+```
+
+```python
+waves.last(z)  # (-3+0j)
+waves.last([1.5, 2.5])  # 2.5
+```
+
 ## Arrays in use
 
 Blood assumes that an array isn't modified while it is being read. So a call claims its arrays, and

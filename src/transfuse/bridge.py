@@ -441,8 +441,10 @@ class Bridge:
                     self.skipped[name] = str(reason)
 
     def _read_function(self, path: str, item: dict) -> None:
-        function = parse_function(item["sig"])
-        namespace = path.removesuffix(f".{function.name}")
+        namespace = item["namespace"]
+        # The signature has the full name, or only the last part if that needs an `r#`.
+        name = path.removeprefix(f"{namespace}.")
+        function = parse_function(item["sig"].replace(f"fn {path}", f"fn {name}", 1))
         owner_name, _, short = function.name.rpartition(".")
         generics = [name for name, _ in function.generics]
 

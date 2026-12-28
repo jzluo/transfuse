@@ -88,7 +88,7 @@ pub fn sorted_map(m: std.BTreeMap<i64, str>) -> std.BTreeMap<i64, str> { m.clone
 pub fn sorted_set(s: std.BTreeSet<str>) -> std.BTreeSet<str> { s.clone() }
 pub fn turned(d: std.VecDeque<i64>) -> std.VecDeque<Option<i64>> {
     let out: std.VecDeque<Option<i64>> = std.VecDeque.new()
-    for i in 0..d.len() { if d.get(i) is .Some(x) { out.push_front(if x.to_owned() < 0 { .None } else { .Some(x.to_owned()) }) } }
+    for i in 0..d.len() { if d.get(i) is .Some(x) { out.push_front(if x < 0 { .None } else { .Some(x) }) } }
     out
 }
 pub fn boxed(b: std.Box<Vec<i64>>) -> std.Box<Vec<i64>> { b.clone() }

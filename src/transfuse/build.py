@@ -29,7 +29,6 @@ from .look import LookError
 from .manifest import (
     clean,
     dependencies,
-    dependency_names,
     field_text,
     list_field,
     native,
@@ -39,7 +38,7 @@ from .manifest import (
 )
 from .signature import doc_comment
 
-BLOOD_VERSION = "0.0.25"
+BLOOD_VERSION = "0.0.26"
 """The version of Blood that transfuse is tested with, and that builds use by default."""
 BRIDGE = "transfuse_bridge"
 BUNDLED = Path(__file__).parent / "packages"
@@ -232,18 +231,17 @@ def _find_local(
     root: Path, folder: Path, manifest: str, members: dict[str, Path], found: dict
 ) -> None:
     """Adds the packages in other folders that the one in `folder` depends on to `found`."""
-    for dependency in dependencies(manifest):
-        name = re.search(r'\bname:\s*"([^"]+)"', dependency)
+    for name, dependency in dependencies(manifest).items():
         path = re.search(r'\.Path\s*\{\s*path:\s*"([^"]+)"', dependency)
-        if name is None or name[1] in found or (not path and "source:" in dependency):
+        if name in found or (not path and "source:" in dependency):
             continue
         # A source distribution has them in `LOCAL`.
-        places = [folder / path[1]] if path else [members[name[1]]] if name[1] in members else []
-        places.append(root / LOCAL / name[1])
+        places = [folder / path[1]] if path else [members[name]] if name in members else []
+        places.append(root / LOCAL / name)
         place = next((p.resolve() for p in places if (p / "package.blood").is_file()), None)
         if place:
             files = {k: v for k, v in _package_files(place).items() if k != "package.lock"}
-            found[name[1]] = place, files
+            found[name] = place, files
             _find_local(root, place, _manifest_of(files), members, found)
 
 
@@ -495,7 +493,7 @@ class _Build:
                     excluded,
                     simple,
                     self.source.numpy,
-                    {k: dependency_names(text) for k, text in self.source.manifests.items()},
+                    {k: dependencies(text) for k, text in self.source.manifests.items()},
                 )
                 python = prelude(bridge), epilogue(bridge) + audit.attribute(bridge, self.source)
             except LookError as error:
@@ -625,7 +623,7 @@ class _Build:
             return items
 
         here = (name, *self.source.local)
-        needed = {dep for text in self.source.manifests.values() for dep in dependency_names(text)}
+        needed = {dep for text in self.source.manifests.values() for dep in dependencies(text)}
         others = sorted(needed - {*here, "std", *_bundled()})
 
         def show(names: list[str]) -> dict[str, str]:
@@ -634,7 +632,18 @@ class _Build:
             items = shown.get("items", [shown] if "text" in shown else [])
             return {item["name"]: item["text"] for item in items}
 
-        return Catalog(read(here), show, lambda: read(others))
+        items, namespaces = read(here), self._namespaces()
+        for item in items:
+            home = (n for n in namespaces if item["name"].startswith(f"{n}."))
+            item["namespace"] = next(home, "")
+        return Catalog(items, show, lambda: read(others))
+
+    def _namespaces(self) -> list[str]:
+        """The namespaces of the source's package, longest first."""
+        files = self.source.files.items()
+        texts = [data.decode() for path, data in files if path.endswith(".blood")]
+        names = {name.replace("r#", "") for text in texts for name in _NAMESPACE.findall(text)}
+        return sorted(names, key=len, reverse=True)
 
     def _nothing(self, bridge: Bridge) -> BuildError:
         reasons = "".join(f"\n  {name}: {why}" for name, why in bridge.skipped.items())
@@ -656,9 +665,11 @@ class _Build:
             f'Dep {{ name: "{source.name}", caps: [{_CAPS}] }}',
             *map(_dependency, source.bundled),
         ]
-        # The types of other packages can appear in signatures too.
-        own = map(_by_name, dependencies(source.manifests[source.name]))
-        deps += [d for d in own if not _names_one(d, source.bundled)]
+        # Generated code can also mention packages that `source` or its `local` ones depend on.
+        others: dict[str, str] = {}
+        for manifest in reversed(source.manifests.values()):
+            others |= dependencies(manifest)
+        deps += [_by_name(text) for other, text in others.items() if other not in source.bundled]
         symbols = '"tf_*", "Py*", "blood_*", "realloc", "strerror", "strnlen", "@indirect"'
         return (
             f'Package {{\n    name: "{name}"\n    deps: [{", ".join(deps)}]\n'
@@ -842,10 +853,6 @@ def _with_added(
         path: data + added.get(path.relative_to(workspace).as_posix(), "").encode()
         for path, data in files.items()
     }
-
-
-def _names_one(dependency: str, names: list[str]) -> bool:
-    return any(f'"{name}"' in dependency for name in names)
 
 
 def _write_if_changed(path: Path, data: bytes) -> None:

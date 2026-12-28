@@ -5,6 +5,7 @@
 | `i8` to `i64`, `u8` to `u64` | `int`, checked to be in range | `int` |
 | `f16`, `f32`, `f64`, `bool` | `float`, `bool` | `float`, `bool` |
 | `nd.Complex64`, `nd.Complex128` | `complex` | `complex` |
+| a [C struct with `re` and `im`](arrays.md#complex-numbers-from-other-libraries) | `complex` | `complex` |
 | `std.bigint.BigInt` | `int` of any size | `int` |
 | `exact.Fraction`, `exact.Decimal` | `fractions.Fraction`, `decimal.Decimal` | the same |
 | `str` | `str`, copied | `str` |

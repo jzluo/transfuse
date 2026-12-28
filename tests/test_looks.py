@@ -6,6 +6,7 @@ import dataclasses
 import enum
 import inspect
 import pickle
+import statistics
 
 import looks
 import pytest
@@ -62,6 +63,27 @@ def test_exceptions_have_the_bases_they_ask_for():
     with pytest.raises(ValueError, match="no") as raised:
         looks.fail_plainly()
     assert type(raised.value) is LooksError
+
+
+def test_an_error_can_raise_an_existing_exception():
+    assert looks.most_common([3, 3]) == 3
+    with pytest.raises(statistics.StatisticsError, match=r"^Empty$") as raised:
+        looks.most_common([])
+    assert type(raised.value) is statistics.StatisticsError and raised.value.variant == "Empty"
+    with pytest.raises(statistics.StatisticsError, match=r"^Tied\(other=5\)$") as raised:
+        looks.most_common([3, 5])
+    assert raised.value.variant == "Tied" and raised.value.other == 5
+    with pytest.raises(TimeoutError, match=r"^Late$"):
+        looks.wait()
+    assert not hasattr(looks, "Late") and not hasattr(looks, "Unclear")
+
+    class Bell:
+        def ring(self, times):
+            if times > 3:
+                raise TimeoutError("still ringing")
+            return times
+
+    assert looks.ring(2, bell=Bell()) == 2 and looks.ring(9, bell=Bell()) == -1
 
 
 def test_properties():
@@ -210,9 +232,11 @@ def test_choices_of_types():
         ("@property def f(x)", "a property takes its object first"),
         (
             "rename f",
-            "must be a Python `def`, `class` or `type` line, `skip`, or `text module.Class`",
+            "must be a Python `def`, `class` or `type` line, `skip`, `text module.Class` or "
+            "`raise module.Class`",
         ),
         ("class F", "a function needs a `def`"),
+        ("raise Mistake", "Python has no built-in exception `Mistake`"),
         ("@staticmethod def f(x)", "is for a `T.name` that doesn't take a `T` first"),
     ],
 )

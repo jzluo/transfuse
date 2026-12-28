@@ -14,7 +14,6 @@ from dataclasses import replace
 from .catalog import Catalog
 from .crossing import (
     HOST_ERRORS,
-    NEEDS,
     Crossing,
     Unsupported,
     blood_string,
@@ -94,10 +93,17 @@ class Services:
         """Raises `Unsupported` unless a Python object can provide a service."""
         if path in self.used:
             return
+        shareable = self.catalog.services[path].shareable
         for function in self.functions(path):
             try:
                 if function.generics:
                     raise Unsupported("it is generic")
+                if shareable and any(map(self.crossing.by_address, self._types(function))):
+                    # Blood doesn't let a `shareable` service's layer use `std.Unsafe`.
+                    raise Unsupported(
+                        "a `shareable` service can't use arrays of a custom complex type; "
+                        "use `nd.Complex64` or `nd.Complex128`"
+                    )
                 for param in function.params:
                     if param.mode == "mut":
                         raise Unsupported("Python can't change an argument")
@@ -125,6 +131,12 @@ class Services:
             )
             for function, _ in self.catalog.services[path].functions
         ]
+
+    def _types(self, function: Function) -> list[Type]:
+        """The types of everything that passes between a layer and Python."""
+        errors = map(self.catalog.definition, function.fails)
+        fields = [f.type for error in errors if error for case in error.cases for f in case.fields]
+        return [*(p.type for p in function.params), function.returns, *fields]
 
     @property
     def fails(self) -> set[str]:
@@ -157,7 +169,8 @@ class Services:
                 body = f"if given {{ {body} }} else {{ {own} }}"
             lines.append(f"    fn {raw(function.name)}({params}){_ending(function)} {{ {body} }}")
         given = ", given: bool" if default else ""
-        needs = f"{NEEDS}, {raw_path(path)}" if default else NEEDS
+        needs = self.crossing.needs(*(ty for f in self.functions(path) for ty in self._types(f)))
+        needs += f", {raw_path(path)}" if default else ""
         head = (
             f"priv layer {self.layer(path)}(tf: u64, i: u64{given}): {raw_path(path)} "
             f"needs {{ {needs} }} {{"
@@ -175,7 +188,7 @@ class Services:
         known = [
             (i, path, case)
             for i, (path, case) in enumerate(error_cases)
-            if path in function.fails and (path in HOST_ERRORS or self._can_make(case))
+            if path in function.fails and (path in HOST_ERRORS or self._can_make(path, case))
         ]
         if known:
             numbers = ", ".join(str(i) for i, _, _ in known)
@@ -209,7 +222,8 @@ class Services:
         params = "".join(
             f", {_mode(p)}x{k}: {raw_type(p.type)}" for k, p in enumerate(function.params)
         )
-        head = f"priv fn {name}(caller: u64, i: u64{params}){_ending(function, NEEDS)} {{"
+        needs = crossing.needs(*self._types(function))
+        head = f"priv fn {name}(caller: u64, i: u64{params}){_ending(function, needs)} {{"
         return "\n".join([head, *indent(body), "}"])
 
     def answer(self, params: Sequence[Param]) -> list[str]:
@@ -224,8 +238,10 @@ class Services:
             "let o = call(Py.callee(tf), (move args).done())",
         ]
 
-    def _can_make(self, case: Case) -> bool:
+    def _can_make(self, path: str, case: Case) -> bool:
         """Whether an exception can become this error."""
+        if case.fields and self.crossing.raises(path):
+            return False  # an existing class doesn't have these attributes
         try:
             for f in case.fields:
                 if f.private:
@@ -240,7 +256,8 @@ class Services:
         name = f"error_{i}"
         if name not in self._texts:
             body = list(self._make(i, path, case))
-            rights = f"needs {{ {NEEDS} }} fails {{ Stop }}"
+            needs = self.crossing.needs(*(f.type for f in case.fields))
+            rights = f"needs {{ {needs} }} fails {{ Stop }}"
             head = f"priv fn {name}(tf: u64, raised: u64) -> {raw_path(path)} {rights} {{"
             self._texts[name] = "\n".join([head, *indent(body), "}"])
         return name

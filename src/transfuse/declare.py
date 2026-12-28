@@ -27,7 +27,6 @@ from .crossing import (
     PARTS,
     VIEWS,
     Class,
-    element_of,
     error_field,
     field_name,
     innermost,
@@ -486,7 +485,8 @@ class Names:
     def _dtype(self, element: Type, loose: bool) -> str:
         if element.name == OPEN:
             return "Any" if loose else element.source
-        return f"np.{_DTYPES[element.name]}" if element.name in _DTYPES else "Any"
+        name = self.bridge.crossing.element(element)
+        return f"np.{_DTYPES[name]}" if name else "Any"
 
     def accepts(self, param: Param, exact: bool = False) -> str:
         """Type hint for a parameter (often wider than `hint`). When `exact` is true, array and
@@ -495,15 +495,17 @@ class Names:
         closed = _closed(ty)
         if ty.name == SERVICE:
             return self.hint(ty) + (" | None" if param.default else "")
-        kind = self.bridge.crossing.kind(closed)
+        crossing = self.bridge.crossing
+        kind = crossing.kind(closed)
         parts = closed.args if ty.name == OPEN else ty.args
-        if exact and innermost(closed).name in ELEMENTS and innermost(ty).name == OPEN != ty.name:
+        is_open = innermost(ty).name == OPEN != ty.name
+        if exact and is_open and crossing.element(innermost(closed)):
             return f"NDArray[{innermost(ty).source}]"
         if ty.name == "[]" and param.mode == "mut":
             return "Buffer"
         if kind == "bytes":
             return "Buffer"
-        if element_of(closed) and param.mode != "mut":
+        if crossing.element_of(closed) and param.mode != "mut":
             return f"Buffer | Sequence[{self.hint(parts[0], loose=True)}]"
         if kind in ("view", "array", "fixed") and param.mode != "mut":
             return "ArrayLike"
@@ -574,7 +576,7 @@ class Names:
 
     def _possible_arguments(self, ty: Type) -> Iterator[str]:
         crossing = self.bridge.crossing
-        number = self._partners.get(ty, ty)
+        number = self.bridge.catalog.number(self._partners.get(ty, ty))
         if self.bridge.numpy and number.name in _DTYPES:
             yield f"np.{_DTYPES[number.name]}"
         kind = crossing.kind(ty)
@@ -595,7 +597,7 @@ class Names:
             for i, arg in enumerate(kind.args):
                 places.setdefault(arg, []).append((kind.name, i))
         taken = set()
-        for ty in sorted(places, key=lambda ty: ty.name not in _DTYPES):
+        for ty in sorted(places, key=lambda ty: not self.bridge.crossing.element(ty)):
             self._arguments[ty] = next(
                 text
                 for text in self._possible_arguments(ty)

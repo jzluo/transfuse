@@ -76,7 +76,7 @@ fn fits(len: u64, offset: u64, shape: [u64], strides: [i64]) -> bool {
 /// borrowing argument `lender`'s memory; if `lender < 0`, copies the elements instead.
 @export("tf_put_grid")
 pub fn put_grid(tf: u64, lender: i64, code: u32, data: u64, len: u64, offset: u64, shape: [u64], strides: [i64]) -> u64 {
-    provide { Py, std.Unsafe } {
+    provide { Py } {
         if !fits(len, offset, shape, strides) {
             raise(INDEX_ERROR, "the function returned a view extending past its buffer")
             return 0
@@ -92,9 +92,9 @@ pub fn put_grid(tf: u64, lender: i64, code: u32, data: u64, len: u64, offset: u6
         let (made, into) = new_array(shape, code, columns)
         if made.ok() && count > 0 {
             if rows || columns {
-                copy_elements(size, data, offset, [count], [1], into)
+                Py.pack(size, data, len * size, offset, [count], [1], into, count * size)
             } else {
-                copy_elements(size, data, offset, shape, strides, into)
+                Py.pack(size, data, len * size, offset, shape, strides, into, count * size)
             }
         }
         (move made).give()

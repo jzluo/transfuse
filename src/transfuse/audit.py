@@ -86,6 +86,9 @@ def describe(bridge: Bridge, source: Source) -> dict:
     ]
     for path, cls in bridge.crossing.errors.items():
         types[path] = {"kind": "error", **_place(bridge, cls.namespace, cls.name)}
+    for path in dict.fromkeys(path for path, _ in bridge.error_cases):
+        if raises := bridge.crossing.raises(path):
+            types[path] = {"kind": "error", "raises": raises}
     return {"ffi": sorted(ffi_rights(source)), "functions": functions, "types": types}
 
 
@@ -108,7 +111,7 @@ def _place(bridge: Bridge, namespace: str, name: str) -> dict:
 def _function(bridge: Bridge, binding: Binding, types: dict[str, dict]) -> dict:
     function, crossing = binding.function, bridge.crossing
     owner = crossing.classes.get(binding.owner)
-    params = _params(binding)
+    params = _params(bridge, binding)
     for p, ty in params:
         if "service" not in p:
             _collect(bridge, ty, types)
@@ -131,15 +134,20 @@ def _function(bridge: Bridge, binding: Binding, types: dict[str, dict]) -> dict:
         "params": [p for p, _ in params],
         # Concrete type arguments for a generic function version, and the constructed type for
         # `__init__`.
-        "types": [str(ty) for ty in binding.types],
-        "makes": str(function.returns) if binding.kind == "init" else "",
+        "types": [_named(bridge, ty) for ty in binding.types],
+        "makes": _named(bridge, function.returns) if binding.kind == "init" else "",
         "fails": function.fails,
         "requires": function.requires,
     }
     return {key: value for key, value in out.items() if value}
 
 
-def _params(binding: Binding) -> list[tuple[dict, Type]]:
+def _named(bridge: Bridge, ty: Type) -> str:
+    """A type as text, using `nd.Complex64` and `nd.Complex128` for compatible complex structs."""
+    return str(ty.map(bridge.catalog.number))
+
+
+def _params(bridge: Bridge, binding: Binding) -> list[tuple[dict, Type]]:
     """The parameters in Python, starting with `self`, and the Blood type of each."""
     params = binding.function.params
     shown = [(k, p) for k, p in enumerate(params) if not is_layout(params, k)]
@@ -159,7 +167,7 @@ def _params(binding: Binding) -> list[tuple[dict, Type]]:
         if ty.name == SERVICE:
             described |= {"service": service_of(ty), "default": bool(p.default)}
         else:
-            described["type"] = str(ty)
+            described["type"] = _named(bridge, ty)
         if k + 1 < len(params) and is_layout(params, k + 1):
             described["dims"] = int(plain(params[k + 1].type).name[-1])
         out.append(({key: value for key, value in described.items() if value}, ty))
@@ -180,7 +188,7 @@ def _ways(arranged: list[str]) -> dict[str, str]:
 def _collect(bridge: Bridge, ty: Type, types: dict[str, dict]) -> None:
     """Adds descriptions of the package's types that appear in `ty`."""
     crossing = bridge.crossing
-    key, kind = str(ty), crossing.kind(ty)
+    key, kind = _named(bridge, ty), crossing.kind(ty)
     if key in types:
         return
     inside = [plain(arg) for arg in ty.args] if kind != "object" else []
@@ -192,7 +200,9 @@ def _collect(bridge: Bridge, ty: Type, types: dict[str, dict]) -> None:
             (member_name(case.name), {field_name(f.name): plain(f.type) for f in case.fields})
             for case in crossing.cases(ty)
         ]
-        shown = [[name, {f: str(of) for f, of in fields.items()}] for name, fields in cases]
+        shown = [
+            [name, {f: _named(bridge, of) for f, of in fields.items()}] for name, fields in cases
+        ]
         types[key] = {"kind": kind, **types.get(key, {}), "cases": shown}
         inside += [of for _, fields in cases for of in fields.values()]
     if kind == "refined":

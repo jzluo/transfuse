@@ -75,7 +75,22 @@ one isn't copied: NumPy uses Blood's memory directly, and frees it when the arra
 one is copied, since that is quicker.
 
 Use `ArrayN` if the number of dimensions varies or is more than two. Its elements are in row-major
-order, or in column-major order if it was made with `ArrayN.from_columns`.
+order, or in column-major order if it was made with `ArrayN.from_columns`. `ArrayN.swap_axes` gives
+other orders without moving the elements. For example, this returns images that are each stored
+column by column:
+
+```blood
+pub fn images(count: u64, height: u64, width: u64) -> nd.ArrayN<f32> {
+    let pixels: Vec<f32> = Vec.filled(count * height * width, 0.5)
+    nd.ArrayN.from_vec([count, width, height], pixels).swap_axes(1, 2)
+}
+```
+
+```python
+waves.images(10, 480, 640).shape  # (10, 480, 640)
+```
+
+A small array that isn't row-major or column-major is copied into row-major order.
 
 A method that returns a view into its object gives a read-only array backed directly by the object's
 memory. This only happens if no function takes that type as `mut` or `move`. Otherwise the array is
@@ -166,6 +181,50 @@ Other type parameters, such as `R`, are inferred from the trait bounds. If a dty
 In the type stubs, a returned array usually has an exact dtype when all array arguments share one
 supported dtype and no scalar widens it. For lists, mixed dtypes, or other inputs, the stub falls
 back to `Any`.
+
+### Complex numbers from other libraries
+
+A struct is a `complex` in Python if it is `@repr(C)` and its only fields are `re` and `im` (in
+that order), both public and both `f32` or both `f64`. Views, slices and arrays of it work like
+those of `nd.Complex64` and `nd.Complex128`. With an `@python class` line, the struct becomes a
+class instead.
+
+```blood
+/// A complex number from another library.
+@repr(C)
+@derive(Copy)
+pub struct Phasor<R> { pub re: R, pub im: R }
+
+/// Turns each number by 90 degrees, in place.
+pub fn turn(mut zs: [Phasor<f64>], layout: nd.Layout1) {
+    for i in 0..layout.len {
+        let z = zs[layout.at(i)]
+        zs[layout.at(i)] = Phasor { re: -z.im, im: z.re }
+    }
+}
+```
+
+```python
+z = np.array([1 + 2j, 3j])
+waves.turn(z)
+z.tolist()  # [(-2+1j), (-3+0j)]
+```
+
+To compile a function for several dtypes, use a trait to map each dtype to the library's type:
+
+```blood
+/// Maps a dtype to the number type `N`.
+pub trait Dtype<N> {}
+impl Dtype<f64> for f64 {}
+impl Dtype<Phasor<f64>> for nd.Complex128 {}
+
+pub fn last<T: nd.Scalar + Dtype<N>, N: std.Copy>(xs: nd.View1<N>) -> N { xs.at(xs.len() - 1) }
+```
+
+```python
+waves.last(z)  # (-3+0j)
+waves.last([1.5, 2.5])  # 2.5
+```
 
 ## Arrays in use
 

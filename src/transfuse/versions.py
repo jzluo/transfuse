@@ -163,24 +163,29 @@ def bounded(generics: Generics) -> list[str]:
     return [name for name, some in generics if any(trait.name in GENERIC_OVER for trait in some)]
 
 
-def numbers(generics: Generics, choices: Sequence[Choice]) -> list[str]:
+def numbers(catalog: Catalog, generics: Generics, choices: Sequence[Choice]) -> list[str]:
     """Type parameters that resolve to an array element type in every choice, `bounded` first."""
     first = bounded(generics)
     rest = [name for name, _ in generics if name not in first]
-    return [*first, *(name for name in rest if all(c[name].name in RANKED for c in choices))]
+    is_number = {n: all(catalog.number(c[n]).name in RANKED for c in choices) for n in rest}
+    return [*first, *(name for name in rest if is_number[name])]
 
 
-def size(choice: Choice, names: Iterable[str]) -> list[int]:
+def size(catalog: Catalog, choice: Choice, names: Iterable[str]) -> list[int]:
     """A sort key that puts choices with smaller types for `names` first."""
-    return [RANKED.index(choice[name].name) for name in names]
+    return [RANKED.index(catalog.number(choice[name]).name) for name in names]
 
 
-def default(choices: Sequence[Choice], names: Sequence[str]) -> Choice:
+def is_usual(catalog: Catalog, ty: Type) -> bool:
+    return catalog.number(ty).name in USUAL
+
+
+def default(catalog: Catalog, choices: Sequence[Choice], names: Sequence[str]) -> Choice:
     """Returns the default version in `choices`. It has `USUAL` types for as many of `names` as
     possible, and then the smallest types."""
     for name in names:
-        choices = [choice for choice in choices if choice[name].name in USUAL] or choices
-    return min(choices, key=lambda choice: size(choice, names))
+        choices = [c for c in choices if is_usual(catalog, c[name])] or choices
+    return min(choices, key=lambda choice: size(catalog, choice, names))
 
 
 def deciders(generics: Generics, order: Sequence[str]) -> dict[str, int]:

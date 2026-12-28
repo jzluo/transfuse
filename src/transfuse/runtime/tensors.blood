@@ -358,11 +358,13 @@ fn number_at(data: u64, code: u32, i: i64) -> f64 needs { std.Unsafe } {
 
 /// Copies elements of type `code` to an array of type `to` at `into`. `to` matches `code`, or is
 /// a float type when nulls are present (mapped to NaN).
-fn ArrowArray.copy_to(array: ArrowArray, code: u32, to: u32, into: u64) needs { std.Unsafe } {
+fn ArrowArray.copy_to(array: ArrowArray, code: u32, to: u32, into: u64) needs { Py, std.Unsafe } {
     let data = array.buffer(1)
     let present = if array.missing().is_some() { array.buffer(0) } else { 0 }
     if present == 0 && code == to && code != BOOL {
-        copy_elements(SIZES[to.to_u64()], data, array.offset.to_u64(), [array.length.to_u64()], [1], into)
+        let size = SIZES[to.to_u64()]
+        let len = array.length.to_u64()
+        Py.pack(size, data + array.offset.to_u64() * size, len * size, 0, [len], [1], into, len * size)
         return
     }
     for i in 0..array.length.to_u64() {

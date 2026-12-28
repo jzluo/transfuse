@@ -85,7 +85,7 @@ PARTS = {
 TEXTS = {"exact.Fraction": "fractions.Fraction", "exact.Decimal": "decimal.Decimal"}
 """Types that cross as text, and the Python class for each."""
 
-LARGE = 1 << 15
+LARGE = 1 << 14
 """The size in bytes from which a returned array keeps its memory. Smaller ones are copied, which is
 faster than tracking the memory."""
 
@@ -127,6 +127,9 @@ _FORMS = {
 
 NEEDS = "Py, Grid"
 """Services required by generated bridge functions: runtime APIs and typed array helpers."""
+
+RAW = f"{NEEDS}, std.Unsafe"
+"""`NEEDS` plus `std.Unsafe`, for generated functions that pass arrays by address."""
 
 LOOKS = "Py, std.Unsafe, Library"
 """Services required by generated helpers that inspect arguments to choose a generic version."""
@@ -204,25 +207,8 @@ def is_bytes(ty: Type) -> bool:
     )
 
 
-def element_of(ty: Type) -> str | None:
-    """The element type of a list, if arrays can have it."""
-    return ELEMENTS.get(plain(ty.args[0]).name) if ty.name in ("Vec", "[]") else None
-
-
 def _is_date(ty: Type) -> str:
     return "true" if ty.name == "nd.DateTime64" else "false"
-
-
-def _zero(ty: Type) -> str:
-    if ty.name == "[;]":
-        return f"[{_zero(ty.args[0])}; {ty.source}]"
-    if ty.name in FLOATS:
-        return "0.0"
-    if ty.name == "bool":
-        return "false"
-    if ty.name.startswith("nd."):
-        return f"{ty.name} {{ {'re: 0.0' if 'Complex' in ty.name else 'ns: 0'} }}"
-    return "0"
 
 
 @dataclass(frozen=True)
@@ -268,7 +254,7 @@ class Crossing:
         """Whether the function being checked holds the GIL, so that it can use Python objects."""
         self.errors: dict[str, Class] = {}
         self.texts: list[str] = []
-        """The Python classes of values that cross as text."""
+        """Existing Python classes used for text conversions or `@python raise` errors."""
         self.rooms: list[Type] = []
         """The types of values that Blood stores for Python."""
         self.made: dict[Type, None] = {}
@@ -281,9 +267,19 @@ class Crossing:
 
     # Classifying types.
 
+    def element(self, ty: Type) -> str:
+        """The key in `ELEMENTS` for `ty` (including compatible complex structs), or an empty
+        string."""
+        name = self.catalog.number(plain(ty)).name
+        return name if name in ELEMENTS else ""
+
+    def element_of(self, ty: Type) -> str:
+        """The element type of a list, if arrays can have it, or an empty string."""
+        return self.element(ty.args[0]) if ty.name in ("Vec", "[]") else ""
+
     def kind(self, ty: Type) -> str:
         """How values of a type cross, or an empty string if they can't."""
-        name = ty.name
+        name = self.catalog.number(ty).name
         if name in SCALARS:
             return "scalar"
         if is_bytes(ty):
@@ -339,6 +335,8 @@ class Crossing:
             return "either"
         if look and look.kind == "text":
             return "text"
+        if look and look.kind == "raise":
+            return ""
         if definition.kind == "type":
             return "refined" if definition.base and definition.base.name in SCALARS else ""
         if definition.kind == "enum":
@@ -402,10 +400,19 @@ class Crossing:
 
     def _text(self, ty: Type) -> int:
         """Index of `ty`'s Python class in `self.texts`, registering it if needed."""
-        name = self.text_class(ty)
+        return self.existing(self.text_class(ty))
+
+    def existing(self, name: str) -> int:
+        """Index of an existing Python class in `self.texts`, which is added if needed."""
         if name not in self.texts:
             self.texts.append(name)
         return self.texts.index(name)
+
+    def raises(self, path: str) -> str:
+        """The full name of the existing exception class that an error type raises, or an empty
+        string."""
+        look = self.catalog.look(path)
+        return look.name if look and look.kind == "raise" else ""
 
     def class_kind(self, path: str) -> str:
         """Python class kind for a struct or enum (generic types share one class across all type
@@ -420,6 +427,8 @@ class Crossing:
         kind = self.classes[path].kind if path in self.classes else self.class_kind(path)
         if kind == "text":
             raise Unsupported(f"in Python a `{path}` is a `{self.text_class(ty)}`")
+        if kind == "complex":
+            raise Unsupported(f"in Python a `{path}` is a `complex`")
         if kind not in ("record", "enum", "union", "object"):
             raise Unsupported(f"`{path}` isn't a type that can cross to Python")
         if ty.args and self.kind(ty) != kind:
@@ -463,6 +472,23 @@ class Crossing:
         for part in parts:
             yield from self.objects_in(part, (*seen, ty), always)
 
+    def by_address(self, ty: Type, seen: tuple[Type, ...] = ()) -> bool:
+        """Whether `ty` contains arrays of a custom complex struct (outside `ELEMENTS`). Those
+        slices cross by address using `std.Unsafe`."""
+        ty = plain(ty)
+        if ty in seen or self.kind(ty) == "object":
+            return False
+        if ty.name in ("Vec", "[]", "[;]", *VIEWS, *ARRAYS) and self.element(ty.args[0]):
+            return plain(ty.args[0]).name not in ELEMENTS
+        parts: Iterable[Type] = ty.args
+        if self.catalog.definition(ty.name):
+            parts = [field.type for case in self.cases(ty) for field in case.fields]
+        return any(self.by_address(part, (*seen, ty)) for part in parts)
+
+    def needs(self, *types: Type) -> str:
+        """The services that a generated function needs to convert values of these types."""
+        return RAW if any(map(self.by_address, types)) else NEEDS
+
     def title(self, ty: Type) -> str:
         """The name of a type in error messages, such as `Signal<f64>`."""
 
@@ -503,17 +529,22 @@ class Crossing:
         return Class(path, kind, definition, self._slots, namespace, self.catalog.doc(path), look)
 
     def register_error(self, path: str) -> Class | None:
-        """The exception class for an error type, or None if it raises a built-in exception."""
+        """The exception class for an error type, or None if it raises an existing one."""
         if path in HOST_ERRORS:
             return None
         if path not in self.errors:
             definition = self.catalog.definition(path)
             if definition is None or definition.generics or definition.kind == "type":
                 raise Unsupported(f"it fails with `{path}`, which can't become an exception")
+            if name := self.raises(path):
+                self.existing(name)
+                return None
             look = self.catalog.look(path)
             for base in look.bases if look else ():  # base classes come first
                 other = self.catalog.find(base, definition.namespace)
                 if other != path and self.catalog.definition(other):
+                    if name := self.raises(other).removeprefix("builtins."):
+                        raise LookError(f"{path}: `{base}` raises `{name}`, so use that as a base")
                     self.register_error(other)
             self.errors[path] = self._class(path, "error", definition)
             self._slots += 1
@@ -793,7 +824,7 @@ class Crossing:
     def _check_element(self, ty: Type) -> None:
         if ty.name == "[;]" and ty.args[0].name == "[;]":
             self._check_element(ty.args[0])
-        elif not ty.args or plain(ty.args[0]).name not in ELEMENTS:
+        elif not ty.args or not self.element(ty.args[0]):
             raise Unsupported(f"`{ty}` has an unsupported element type")
 
     def _check_key(self, ty: Type) -> None:
@@ -829,7 +860,7 @@ class Crossing:
             case "bytes":
                 return f"put_bytes({value})"
             case "complex":
-                wide = ".to_f64()" if ty.name.endswith("64") else ""
+                wide = ".to_f64()" if self.element(ty) == "nd.Complex64" else ""
                 return f"put_complex({value}.re{wide}, {value}.im{wide})"
             case "parts":
                 parts = PARTS[ty.name]
@@ -876,7 +907,8 @@ class Crossing:
             mode = "move " if moving else ""
             if self.kind(ty) in ("view", "array") and not moving:
                 mode = "lender: i64, "
-            head = f"priv fn {name}(tf: u64, {mode}x: {raw_type(ty)}) -> Ref needs {{ {NEEDS} }} {{"
+            needs = self.needs(ty)
+            head = f"priv fn {name}(tf: u64, {mode}x: {raw_type(ty)}) -> Ref needs {{ {needs} }} {{"
             self._texts[name] = "\n".join([head, *body, "}"])
         return name
 
@@ -997,8 +1029,8 @@ class Crossing:
 
     def _put_grid(self, ty: Type, moving: bool) -> Iterator[str]:
         """Writes an array to Python, moving its memory if it is large and `moving`."""
-        item = ty.args[0]
-        element = ELEMENTS[plain(item).name]
+        item = plain(ty.args[0])
+        element = ELEMENTS[self.element(item)]
         ndim = {**VIEWS, **ARRAYS}[ty.name]
         offset, shape, strides = _GRIDS[ndim]
         view = "v"
@@ -1014,16 +1046,20 @@ class Crossing:
             room = self.room(Type("Vec", (item,)))
             copy = "" if ndim else ".to_vec()"
             yield f"let n = {view}.len()"
-            yield f"if n * std.mem.size_of<{item}>() >= {LARGE} {{"
+            yield f"if n * std.mem.size_of<{raw_type(item)}>() >= {LARGE} {{"
             yield f"    let shape: Vec<u64> = {shape}{copy}"
             yield f"    let strides: Vec<i64> = {strides}{copy}"
-            yield f"    let data = Grid.address_{element}({view}.data())"
+            yield f"    let data = {self._grid('address', item)}({view}.data())"
             yield f"    let place = store({room}, (move x).into_vec())"
             yield f"    return put_owned(tf, {code}, {room}, place, data, n, shape, strides)"
             yield "}"
         lender = "-1" if moving else "lender"
         place = f"{view}.data(), {offset}, {shape}, {strides}"
-        yield f"Ref {{ at: Grid.put_{element}(tf, {lender}, {code}, {place}) }}"
+        yield f"Ref {{ at: {self._grid('put', item)}(tf, {lender}, {code}, {place}) }}"
+
+    def _grid(self, verb: str, item: Type) -> str:
+        """The function that does `verb` for an array of `item`."""
+        return f"Grid.{verb}_{ELEMENTS[item.name]}" if item.name in ELEMENTS else f"{verb}_slice"
 
     # Reading values from Python.
 
@@ -1044,7 +1080,7 @@ class Crossing:
             body = list(indent(self._get_body(ty)))
             head = (
                 f"priv fn {name}(tf: u64, o: u64) -> {raw_type(ty)} "
-                f"needs {{ {NEEDS} }} fails {{ Stop }} {{"
+                f"needs {{ {self.needs(ty)} }} fails {{ Stop }} {{"
             )
             self._texts[name] = "\n".join([head, *body, "}"])
         return name
@@ -1056,7 +1092,7 @@ class Crossing:
             body = list(indent(self._get_array(ty, exact=True)))
             head = (
                 f"priv fn {name}(tf: u64, o: u64) -> {raw_type(ty)} "
-                f"needs {{ {NEEDS} }} fails {{ Stop }} {{"
+                f"needs {{ {self.needs(ty)} }} fails {{ Stop }} {{"
             )
             self._texts[name] = "\n".join([head, *body, "}"])
         return f"{name}(tf, {o})?"
@@ -1067,12 +1103,12 @@ class Crossing:
                 yield f"std.bytes.Bytes.from_vec({self.get(Type('Vec', (Type('u8'),)), 'o')})"
             case "bytes" | "array":
                 yield from self._get_array(ty)
-            case "list" if element_of(ty):
+            case "list" if self.element_of(ty):
                 yield from self._get_array(ty)
             case "complex":
                 yield "let (re, im) = get_complex(tf, o)?"
-                part = "{}.to_f32()" if ty.name.endswith("64") else "{}"
-                yield f"{ty} {{ re: {part.format('re')}, im: {part.format('im')} }}"
+                part = "{}.to_f32()" if self.element(ty) == "nd.Complex64" else "{}"
+                yield f"{raw_path(ty.name)} {{ re: {part.format('re')}, im: {part.format('im')} }}"
             case "fixed":
                 inner = ty.args[0]
                 if inner.name == "[;]":
@@ -1083,7 +1119,7 @@ class Crossing:
                     yield f"let given = {self.get(Type('Vec', (inner,)), 'o')}"
                     item = "given[i]"
                 yield f"check_length(tf, given.len(), {ty.source})?"
-                yield f"let out: {ty} = {_zero(ty)}"
+                yield f"let out: {raw_type(ty)} = {self._zero(ty)}"
                 yield f"for i in 0..{ty.source} {{ out[i] = {item} }}"
                 yield "out"
             case "parts":
@@ -1221,7 +1257,7 @@ class Crossing:
     def _get_array(self, ty: Type, exact: bool = False) -> Iterator[str]:
         """Copies the elements of an array, or of anything that NumPy can convert to one."""
         element = ty.args[0]
-        code = list(ELEMENTS).index(element.name)
+        code = list(ELEMENTS).index(self.element(element))
         ndim = ARRAYS.get(ty.name, 1)
         exactly = "true" if exact else "false"
         room = "room" if ndim == 0 else "shape"
@@ -1229,8 +1265,9 @@ class Crossing:
         yield f"let from = some(Py.lend(tf, o, {code}, {exactly}, mut {room}))?"
         if ndim == 0:
             yield "let shape = shape_at(from)"
-        yield f"let out: Vec<{element}> = Vec.filled(count_of(shape), {_zero(element)})"
-        yield f"if !Grid.copy_{ELEMENTS[element.name]}(from, 1, mut out) {{ fail Stop {{}} }}"
+        filled = f"Vec.filled(count_of(shape), {self._zero(element)})"
+        yield f"let out: Vec<{raw_type(element)}> = {filled}"
+        yield f"if !{self._grid('copy', element)}(from, 1, mut out) {{ fail Stop {{}} }}"
         match ty.name:
             case "nd.Array1":
                 yield "nd.Array1.from_vec(move out)"
@@ -1240,6 +1277,20 @@ class Crossing:
                 yield "nd.ArrayN.from_vec(move shape, move out)"
             case _:
                 yield "out"
+
+    def _zero(self, ty: Type) -> str:
+        if ty.name == "[;]":
+            return f"[{self._zero(ty.args[0])}; {ty.source}]"
+        if ty.name in FLOATS:
+            return "0.0"
+        if ty.name == "bool":
+            return "false"
+        match self.kind(ty):
+            case "complex":
+                return f"{raw_path(ty.name)} {{ re: 0.0, im: 0.0 }}"
+            case "moment":
+                return f"{ty.name} {{ ns: 0 }}"
+        return "0"
 
     # Choosing a version of a generic function.
 
@@ -1256,7 +1307,7 @@ class Crossing:
         first, kind = types[0], self.kind(types[0])
         if all(ty == first for ty in types):
             return [()] * len(types)
-        if all(innermost(ty).name in ELEMENTS for ty in types):
+        if all(self.element(innermost(ty)) for ty in types):
             return [(innermost(ty),) for ty in types]
         if all(self.kind(ty) == "object" for ty in types):
             return [(ty,) for ty in types]
@@ -1288,9 +1339,9 @@ class Crossing:
         first = types[0]
         if len({*self.telling(types)}) == 1:
             return []
-        numbers = [innermost(ty) for ty in types]
-        if all(ty.name in ELEMENTS for ty in numbers):
-            codes = ", ".join(str([*ELEMENTS].index(ty.name)) for ty in numbers)
+        numbers = [self.element(innermost(ty)) for ty in types]
+        if all(numbers):
+            codes = ", ".join(str([*ELEMENTS].index(name)) for name in numbers)
             i, name = next((i, name) for i, name in enumerate(linked) if name in by.names)
             see = "pin" if changes else "see"
             return [f"c.{see}(mut known[{i}], {o}, [{codes}], {i}, {linked[name]})"]

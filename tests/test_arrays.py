@@ -113,11 +113,17 @@ def test_arrays_are_changed_in_place(grid):
     assert halved.dtype == np.float32 and halved.tolist() == [[1.0, 2.0]]
 
 
-def test_arrays_can_lie_between_each_others_elements(grid):
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64, np.complex128])
+def test_arrays_can_lie_between_each_others_elements(grid, dtype):
+    grid = grid.astype(dtype)
     swapped = grid.copy()
     swapped[:, [0, 2]] = swapped[:, [2, 0]]
     arrays.swap(grid[:, 0], grid[:, 2])
     np.testing.assert_array_equal(grid, swapped)
+
+
+def test_an_array_can_be_added_to_its_neighbour(grid):
+    swapped = grid.copy()
     arrays.accumulate(grid[:, 1], grid[::-1, 0])
     swapped[:, 1] += swapped[::-1, 0]
     np.testing.assert_array_equal(grid, swapped)
@@ -352,6 +358,16 @@ def test_a_returned_array_in_column_major_order(shape):
     changed = np.zeros(shape)
     arrays.recount(changed)
     np.testing.assert_array_equal(changed, expected)
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 4), (20, 30, 40), (3, 0, 2)])
+def test_a_returned_array_with_swapped_axes(shape):
+    count, rows, cols = shape
+    a = arrays.tables(count, rows, cols)
+    whole = np.arange(count * rows * cols, dtype=float).reshape(count, cols, rows)
+    np.testing.assert_array_equal(a, whole.swapaxes(1, 2), strict=True)
+    if a.size > 10_000:  # a large one isn't copied
+        assert a.strides == (rows * cols * 8, 8, rows * 8) and not a.flags.owndata
 
 
 def test_a_returned_array_is_freed():

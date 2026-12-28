@@ -213,19 +213,35 @@ def test_a_generic_class_wrapping_a_dependency_class(folder):
 
 
 def test_a_source_distribution_has_the_neighbours_too(folder, monkeypatch):
-    _package(folder / "lib/place", "place", PLACE)
+    nested = ', deps: [Dep { name: "steps", source: .Path { path: "steps" } }]'
+    size = "pub fn Place.steps(p: Place) -> f64 { steps.count(p.x) }"
+    _package(folder / "lib/place", "place", f"{PLACE}{size}", nested)
+    _package(folder / "lib/place/steps", "steps", "pub fn count(x: f64) -> f64 { x * 2.0 }")
     path = ', deps: [Dep { name: "place", source: .Path { path: "../lib/place" } }]'
-    _package(folder / "walk", "walk", "pub fn back(p: place.Place) -> f64 { -p.x }", path)
+    _package(folder / "walk", "walk", "pub fn back(p: place.Place) -> f64 { -p.steps() }", path)
     (folder / "walk/pyproject.toml").write_text('[project]\nname = "walk"\nversion = "1"\n')
+    # These aren't part of `place` or `walk`.
+    _package(folder / "lib/place/notes", "notes", "pub fn draft() -> f64 { 1.0 }")
+    _package(folder / "walk/examples/hike", "hike", "pub fn far() -> f64 { 1.0 }")
+    (folder / "lib/place/workspace.blood").write_text('Workspace { members: [".", "notes"] }\n')
     monkeypatch.chdir(folder / "walk")
     with tarfile.open(folder / backend.build_sdist(str(folder))) as archive:
+        names = [name.removeprefix("walk-1/") for name in archive.getnames()]
+        assert sorted(name for name in names if name.endswith(".blood")) == [
+            ".local/place/package.blood",
+            ".local/place/place.blood",
+            ".local/steps/package.blood",
+            ".local/steps/steps.blood",
+            "package.blood",
+            "walk.blood",
+        ]
         archive.extractall(folder / "out", filter="data")
     monkeypatch.syspath_prepend(str(folder / "out"))
     (folder / "out/walk-1").rename(folder / "out/walk")
     import walk
 
     assert walk.__file__.startswith(str(folder / "out"))
-    assert walk.back(walk.Spot(2)) == -2
+    assert walk.back(walk.Spot(2)) == -4
 
 
 def test_packages_from_git_can_use_what_they_are_given(folder, monkeypatch):

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from transfuse import BuildError, backend
+from transfuse.build import Source
 
 FILES = {
     "package.blood": """Package {
@@ -130,3 +131,15 @@ def test_mistakes_in_c_are_explained(gauge):
     (gauge / "c/gauge.c").write_text('#include "gauge.h"\nint broken(void) { return nothing; }\n')
     with pytest.raises(BuildError, match=r"gauge/c/gauge\.c:2:\d+: error: .*nothing"):
         import gauge  # noqa: F401
+
+
+def test_files_that_do_not_belong_to_a_package_are_left_out(folder):
+    others = [".env", ".keys/token", "notes/package.blood", "notes/draft.h", "dist/old.h"]
+    for name in ["mix.blood", "mix.c", "mix.h", "tables/sizes.def", *others]:
+        (folder / "mix" / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / "mix" / name).touch()
+    link = 'Link { c_sources: ["mix.c"], include_dirs: ["."] }'
+    manifest = f'Package {{ name: "mix", ffi: Ffi {{ symbols: ["mix"], common: {link} }} }}'
+    (folder / "mix/package.blood").write_text(manifest)
+    files = Source.read(folder / "mix").files
+    assert [*files] == ["mix.blood", "mix.c", "mix.h", "package.blood", "tables/sizes.def"]

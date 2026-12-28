@@ -29,6 +29,14 @@ test "an array of three dimensions" {
     assert b.view().sub(1).sub(2).to_array().as_slice() == [5, 11, 17, -1]
 }
 
+test "a view of five dimensions" {
+    let v = ArrayN.from_vec<i64>([2, 1, 2, 1, 3], [i.to_i64() for i in 0..12]).view()
+    assert v.at([1, 0, 1, 0, 2]) == 11
+    let half = v.sub(1)
+    assert half.shape() == [1, 2, 1, 3] && half.strides() == [6, 3, 3, 1]
+    assert half.sub(0).sub(1).to_vec() == [9, 10, 11]
+}
+
 test "complex arithmetic" {
     let a = Complex128 { re: 1.0, im: 2.0 }
     let b = Complex128 { re: 3.0, im: -4.0 }

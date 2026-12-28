@@ -172,17 +172,46 @@ priv fn gather<T: std.Copy>(data: [T], l: Layout2) -> Vec<T> {
 pub struct ViewN<T> {
     priv data: [T]
     priv offset: u64
-    priv shape: Vec<u64>
-    priv strides: Vec<i64>
+    priv axes: Axes
+}
+
+/// The shape and strides of a view. They only need an allocation if there are more than `FEW` axes.
+priv struct Axes {
+    ndim: u64
+    few_lens: [u64; 4]
+    few_steps: [i64; 4]
+    lens: Vec<u64>
+    steps: Vec<i64>
+}
+
+priv const FEW: u64 = 4
+
+priv fn Axes.of(shape: [u64], strides: [i64]) -> Axes requires shape.len() == strides.len() {
+    let ndim = shape.len()
+    let few_lens: [u64; 4] = [0; 4]
+    let few_steps: [i64; 4] = [0; 4]
+    if ndim > FEW { return Axes { ndim, few_lens, few_steps, lens: shape.to_vec(), steps: strides.to_vec() } }
+    for k in 0..ndim {
+        few_lens[k] = shape[k]
+        few_steps[k] = strides[k]
+    }
+    Axes { ndim, few_lens, few_steps, lens: [], steps: [] }
 }
 
 pub fn ViewN.strided<T>(data: [T], offset: u64, move shape: Vec<u64>, move strides: Vec<i64>) -> ViewN<T> requires shape.len() == strides.len() {
-    ViewN { data, offset, shape: move shape, strides: move strides }
+    ViewN { data, offset, axes: Axes.of(shape, strides) }
 }
 
-pub fn ViewN.ndim<T>(v: ViewN<T>) -> u64 { v.shape.len() }
+/// Like `strided`, but takes the shape and strides as slices.
+pub fn ViewN.from_slices<T>(data: [T], offset: u64, shape: [u64], strides: [i64]) -> ViewN<T> from { data } requires shape.len() == strides.len() {
+    ViewN { data, offset, axes: Axes.of(shape, strides) }
+}
 
-pub fn ViewN.shape<T>(v: ViewN<T>) -> [u64] { v.shape }
+pub fn ViewN.ndim<T>(v: ViewN<T>) -> u64 { v.axes.ndim }
+
+pub fn ViewN.shape<T>(v: ViewN<T>) -> [u64] {
+    if v.axes.ndim > FEW { v.axes.lens } else { v.axes.few_lens[..v.axes.ndim] }
+}
 
 /// The slice that contains the elements. The first one is at `offset`, and the next one along axis
 /// `k` is `strides[k]` further.
@@ -190,46 +219,46 @@ pub fn ViewN.data<T>(v: ViewN<T>) -> [T] { v.data }
 
 pub fn ViewN.offset<T>(v: ViewN<T>) -> u64 { v.offset }
 
-pub fn ViewN.strides<T>(v: ViewN<T>) -> [i64] { v.strides }
+pub fn ViewN.strides<T>(v: ViewN<T>) -> [i64] {
+    if v.axes.ndim > FEW { v.axes.steps } else { v.axes.few_steps[..v.axes.ndim] }
+}
 
 /// How many elements there are.
-pub fn ViewN.len<T>(v: ViewN<T>) -> u64 { product(v.shape) }
+pub fn ViewN.len<T>(v: ViewN<T>) -> u64 { product(v.shape()) }
 
 @overflow(wrap)
 pub fn ViewN.at<T: std.Copy>(v: ViewN<T>, index: [u64]) -> T {
     let at = v.offset
-    check_index(v.shape, index)
-    for k in 0..index.len() { at += index[k] * v.strides[k].to_u64() }
+    let strides = v.strides()
+    check_index(v.shape(), index)
+    for k in 0..index.len() { at += index[k] * strides[k].to_u64() }
     v.data[at]
 }
 
 /// Entry `i` along the first axis, as `a[i]` is in NumPy.
 @overflow(wrap)
 pub fn ViewN.sub<T>(v: ViewN<T>, i: u64) -> ViewN<T> {
-    check_index(v.shape[..1], [i])
-    ViewN {
-        data: v.data
-        offset: v.offset + i * v.strides[0].to_u64()
-        shape: v.shape[1..].to_vec()
-        strides: v.strides[1..].to_vec()
-    }
+    let (shape, strides) = (v.shape(), v.strides())
+    check_index(shape[..1], [i])
+    ViewN { data: v.data, offset: v.offset + i * strides[0].to_u64(), axes: Axes.of(shape[1..], strides[1..]) }
 }
 
 /// This array as a `View1`, if it is one-dimensional.
 pub fn ViewN.as_view1<T>(v: ViewN<T>) -> Option<View1<T>> {
     if v.ndim() != 1 { return .None }
-    .Some(View1 { data: v.data, layout: Layout1 { offset: v.offset, len: v.shape[0], stride: v.strides[0] } })
+    .Some(View1 { data: v.data, layout: Layout1 { offset: v.offset, len: v.shape()[0], stride: v.strides()[0] } })
 }
 
 /// This array as a `View2`, if it is two-dimensional.
 pub fn ViewN.as_view2<T>(v: ViewN<T>) -> Option<View2<T>> {
     if v.ndim() != 2 { return .None }
+    let (shape, strides) = (v.shape(), v.strides())
     let layout = Layout2 {
         offset: v.offset
-        rows: v.shape[0]
-        cols: v.shape[1]
-        row_stride: v.strides[0]
-        col_stride: v.strides[1]
+        rows: shape[0]
+        cols: shape[1]
+        row_stride: strides[0]
+        col_stride: strides[1]
     }
     .Some(View2 { data: v.data, layout })
 }
@@ -239,6 +268,7 @@ pub fn ViewN.as_view2<T>(v: ViewN<T>) -> Option<View2<T>> {
 pub fn ViewN.to_vec<T: std.Copy>(v: ViewN<T>) -> Vec<T> {
     let n = v.len()
     if n == 0 { return [] }
+    let (shape, strides) = (v.shape(), v.strides())
     let out: Vec<T> = Vec.with_capacity(n)
     let index: Vec<u64> = Vec.filled(v.ndim(), 0)
     let at = v.offset
@@ -248,9 +278,9 @@ pub fn ViewN.to_vec<T: std.Copy>(v: ViewN<T>) -> Vec<T> {
         while k > 0 {
             k -= 1
             index[k] += 1
-            at += v.strides[k].to_u64()
-            if index[k] < v.shape[k] { break }
-            at -= v.shape[k] * v.strides[k].to_u64()
+            at += strides[k].to_u64()
+            if index[k] < shape[k] { break }
+            at -= shape[k] * strides[k].to_u64()
             index[k] = 0
         }
     }
@@ -258,7 +288,7 @@ pub fn ViewN.to_vec<T: std.Copy>(v: ViewN<T>) -> Vec<T> {
 }
 
 /// A row-major copy.
-pub fn ViewN.to_array<T: std.Copy>(v: ViewN<T>) -> ArrayN<T> { ArrayN.from_vec(v.shape.clone(), v.to_vec()) }
+pub fn ViewN.to_array<T: std.Copy>(v: ViewN<T>) -> ArrayN<T> { ArrayN.from_vec(v.shape().to_vec(), v.to_vec()) }
 
 /// An owned one-dimensional array.
 pub struct Array1<T> {
@@ -392,7 +422,7 @@ pub fn ArrayN.view<T>(a: ArrayN<T>) -> ViewN<T> {
         let (k, faster) = if a.by_columns { (i, i - 1) } else { (n - 1 - i, n - i) }
         strides[k] = strides[faster] * a.shape[faster].to_i64()
     }
-    ViewN { data: a.data, offset: 0, shape: a.shape.clone(), strides: move strides }
+    ViewN { data: a.data, offset: 0, axes: Axes.of(a.shape, strides) }
 }
 
 /// Every element, in memory order: column-major for `from_columns`, and row-major otherwise.

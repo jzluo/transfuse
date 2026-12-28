@@ -969,10 +969,7 @@ class Bridge:
             layout = _layout_fields(f"nd.Layout{ndim}", name)
             view = f"nd.View{ndim}.strided({name}, {layout})"
         else:
-            view = (
-                f"nd.ViewN.strided({name}, {name}_offset, {name}_shape.to_vec(), "
-                f"{name}_strides.to_vec())"
-            )
+            view = f"nd.ViewN.from_slices({name}, {name}_offset, {name}_shape, {name}_strides)"
         choose(view if ty.name in VIEWS else f"{view}.to_array()")
 
     def _code(self, element: Type) -> str:

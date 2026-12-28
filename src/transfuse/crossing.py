@@ -254,7 +254,7 @@ class Crossing:
         """Whether the function being checked holds the GIL, so that it can use Python objects."""
         self.errors: dict[str, Class] = {}
         self.texts: list[str] = []
-        """The Python classes of values that cross as text."""
+        """Existing Python classes used for text conversions or `@python raise` errors."""
         self.rooms: list[Type] = []
         """The types of values that Blood stores for Python."""
         self.made: dict[Type, None] = {}
@@ -335,6 +335,8 @@ class Crossing:
             return "either"
         if look and look.kind == "text":
             return "text"
+        if look and look.kind == "raise":
+            return ""
         if definition.kind == "type":
             return "refined" if definition.base and definition.base.name in SCALARS else ""
         if definition.kind == "enum":
@@ -398,10 +400,19 @@ class Crossing:
 
     def _text(self, ty: Type) -> int:
         """Index of `ty`'s Python class in `self.texts`, registering it if needed."""
-        name = self.text_class(ty)
+        return self.existing(self.text_class(ty))
+
+    def existing(self, name: str) -> int:
+        """Index of an existing Python class in `self.texts`, which is added if needed."""
         if name not in self.texts:
             self.texts.append(name)
         return self.texts.index(name)
+
+    def raises(self, path: str) -> str:
+        """The full name of the existing exception class that an error type raises, or an empty
+        string."""
+        look = self.catalog.look(path)
+        return look.name if look and look.kind == "raise" else ""
 
     def class_kind(self, path: str) -> str:
         """Python class kind for a struct or enum (generic types share one class across all type
@@ -518,17 +529,22 @@ class Crossing:
         return Class(path, kind, definition, self._slots, namespace, self.catalog.doc(path), look)
 
     def register_error(self, path: str) -> Class | None:
-        """The exception class for an error type, or None if it raises a built-in exception."""
+        """The exception class for an error type, or None if it raises an existing one."""
         if path in HOST_ERRORS:
             return None
         if path not in self.errors:
             definition = self.catalog.definition(path)
             if definition is None or definition.generics or definition.kind == "type":
                 raise Unsupported(f"it fails with `{path}`, which can't become an exception")
+            if name := self.raises(path):
+                self.existing(name)
+                return None
             look = self.catalog.look(path)
             for base in look.bases if look else ():  # base classes come first
                 other = self.catalog.find(base, definition.namespace)
                 if other != path and self.catalog.definition(other):
+                    if name := self.raises(other).removeprefix("builtins."):
+                        raise LookError(f"{path}: `{base}` raises `{name}`, so use that as a base")
                     self.register_error(other)
             self.errors[path] = self._class(path, "error", definition)
             self._slots += 1

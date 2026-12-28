@@ -1792,9 +1792,19 @@ class Bridge:
         for path, case in self.error_cases:
             shown = self.visible_fields(case) if path not in HOST_ERRORS else ()
             names = ", ".join(blood_string(error_field(f.name, case)) for f in shown)
-            error = self.crossing.errors.get(path)
-            kind = f".Class({error.index})" if error else HOST_ERRORS[path]
-            yield f"Case {{ kind: {kind}, variant: {blood_string(case.name)}, fields: [{names}] }}"
+            message = case.name
+            if error := self.crossing.errors.get(path):
+                kind = f".Class({error.index})"
+            elif raises := self.crossing.raises(path):
+                kind = f".Existing({self.crossing.existing(raises)})"
+                message = case.name or path.rpartition(".")[2]
+            else:
+                kind = HOST_ERRORS[path]
+            variant, message = blood_string(case.name), blood_string(message)
+            yield (
+                f"Case {{ kind: {kind}, variant: {variant}, message: {message}, "
+                f"fields: [{names}] }}"
+            )
 
     def _functions(self) -> Iterator[str]:
         """Generate the `FUNCTIONS` table (indexed by binding) and the flat `PARAMS` table."""

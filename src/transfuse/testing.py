@@ -23,6 +23,7 @@ import json
 import math
 import operator
 import os
+import pkgutil
 import re
 import resource
 import signal
@@ -144,6 +145,8 @@ class _Blood:
 
     def place(self, described: dict) -> Any:
         """The module or class that contains a function, or the class for a type."""
+        if raises := described.get("raises"):
+            return pkgutil.resolve_name(raises)
         names = [*described.get("module", "").split("."), described.get("class", "")]
         found = self.module
         for name in filter(None, names):

@@ -1,7 +1,7 @@
 """Read `@python` lines, which say in a doc comment how something looks from Python.
 
-Each is a Python declaration without its body, the word `skip`, or the word `text` and a class that
-can be made from a value's text:
+Each is a Python declaration without its body, the word `skip`, the word `text` and a class that can
+be made from a value's text, or the word `raise` and an exception class:
 
     /// How far apart two places are.
     /// @python def distance(a, b, /, *, unit)
@@ -11,6 +11,7 @@ can be made from a value's text:
 from __future__ import annotations
 
 import ast
+import builtins
 import re
 from dataclasses import dataclass, field
 
@@ -27,7 +28,7 @@ class Look:
 
     source: str
     kind: str
-    """`def`, `class`, `type`, `text` or `skip`."""
+    """`def`, `class`, `type`, `text`, `raise` or `skip`."""
     name: str = ""
     params: tuple[str, ...] = ()
     positional: int = 0
@@ -77,6 +78,8 @@ def parse_look(source: str) -> Look:
         return Look(source, "skip")
     if match := re.fullmatch(r"text\s+(\w+(?:\.\w+)+)", source):
         return Look(source, "text", match[1])
+    if match := re.fullmatch(r"raise\s+(\w+(?:\.\w+)*)", source):
+        return Look(source, "raise", _exception(source, match[1]))
     if match := re.fullmatch(r"type\s+(\w+)\s*=\s*(.+)", source):
         return Look(source, "type", match[1], alias=_parts(source, match[2]))
     # In Python, a decorator needs a separate line.
@@ -94,8 +97,18 @@ def parse_look(source: str) -> Look:
         return _function(source, found)
     raise LookError(
         f"`{_MARK} {source}` must be a Python `def`, `class` or `type` line, `skip`, "
-        "or `text module.Class`"
+        "`text module.Class` or `raise module.Class`"
     )
+
+
+def _exception(source: str, name: str) -> str:
+    """The full name of an exception class, which only needs a module if it isn't a built-in."""
+    if "." in name:
+        return name
+    found = getattr(builtins, name, None)
+    if not isinstance(found, type) or not issubclass(found, BaseException):
+        raise LookError(f"`{_MARK} {source}`: Python has no built-in exception `{name}`")
+    return f"builtins.{name}"
 
 
 def _parts(source: str, alias: str) -> tuple[str, ...]:

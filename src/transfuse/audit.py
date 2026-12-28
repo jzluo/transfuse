@@ -86,6 +86,9 @@ def describe(bridge: Bridge, source: Source) -> dict:
     ]
     for path, cls in bridge.crossing.errors.items():
         types[path] = {"kind": "error", **_place(bridge, cls.namespace, cls.name)}
+    for path in dict.fromkeys(path for path, _ in bridge.error_cases):
+        if raises := bridge.crossing.raises(path):
+            types[path] = {"kind": "error", "raises": raises}
     return {"ffi": sorted(ffi_rights(source)), "functions": functions, "types": types}
 
 

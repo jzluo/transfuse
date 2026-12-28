@@ -188,7 +188,7 @@ class Services:
         known = [
             (i, path, case)
             for i, (path, case) in enumerate(error_cases)
-            if path in function.fails and (path in HOST_ERRORS or self._can_make(case))
+            if path in function.fails and (path in HOST_ERRORS or self._can_make(path, case))
         ]
         if known:
             numbers = ", ".join(str(i) for i, _, _ in known)
@@ -238,8 +238,10 @@ class Services:
             "let o = call(Py.callee(tf), (move args).done())",
         ]
 
-    def _can_make(self, case: Case) -> bool:
+    def _can_make(self, path: str, case: Case) -> bool:
         """Whether an exception can become this error."""
+        if case.fields and self.crossing.raises(path):
+            return False  # an existing class doesn't have these attributes
         try:
             for f in case.fields:
                 if f.private:

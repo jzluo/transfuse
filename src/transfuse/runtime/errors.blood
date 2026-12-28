@@ -2,12 +2,20 @@
 namespace transfuse_bridge
 
 /// Mapping metadata for one Blood error variant.
-struct Case { kind: CaseKind, variant: str, fields: Vec<str> }
+struct Case {
+    kind: CaseKind
+    variant: str
+    /// The message if there are no fields.
+    message: str
+    fields: Vec<str>
+}
 
 @derive(Copy)
 enum CaseKind {
     /// Extension-defined exception class, by class-table index.
     Class(u32)
+    /// A class from another module, by its index in `text_class`.
+    Existing(u32)
     Os
     Malformed
     NotFound
@@ -17,6 +25,7 @@ enum CaseKind {
 fn CaseKind.type_of(kind: CaseKind) -> u64 needs { Py } {
     match kind {
         .Class(cls) => Py.class(cls),
+        .Existing(what) => text_type(what),
         .Os => Py.known(OS_ERROR),
         .Malformed => Py.known(VALUE_ERROR),
         .NotFound => Py.known(LOOKUP_ERROR),
@@ -35,7 +44,8 @@ fn raise_error(tf: u64, i: u64, move values: Ref) needs { Py } {
     let case = error_case(i)
     if values.ok() {
         match case.kind {
-            .Class(cls) => throw(case.made(cls, values.at)),
+            .Class(_) => throw(case.made(values.at)),
+            .Existing(_) => throw(case.made(values.at)),
             .Malformed => raise(VALUE_ERROR, "malformed input at byte ${shown(values.item(0))}"),
             .NotFound => raise_not_found(tf),
             .Overflow => raise(OVERFLOW_ERROR, "the result doesn't fit in its type"),
@@ -45,9 +55,9 @@ fn raise_error(tf: u64, i: u64, move values: Ref) needs { Py } {
     (move values).drop()
 }
 
-/// Instantiates exception class `cls` and attaches variant and field attributes.
-fn Case.made(case: Case, cls: u32, values: u64) -> Ref needs { Py } {
-    let made = call1(Py.class(cls), case.message(values))
+/// Instantiates the exception class and attaches variant and field attributes.
+fn Case.made(case: Case, values: u64) -> Ref needs { Py } {
+    let made = call1(case.kind.type_of(), case.text(values))
     let ok = made.ok()
     if ok && !case.variant.is_empty() { ok = set_attribute(made.at, "variant", put_str(case.variant)) }
     for i in 0..case.fields.len() {
@@ -65,16 +75,16 @@ fn set_attribute(o: u64, name: str, move value: Ref) -> bool needs { Py } {
 }
 
 /// Formats the exception message: uses a `str` field named `message`, or lists all fields.
-fn Case.message(case: Case, values: u64) -> Ref needs { Py } {
+fn Case.text(case: Case, values: u64) -> Ref needs { Py } {
     let parts: Vec<str> = []
     for i in 0..case.fields.len() {
         let value = Py.tuple_at(values, i.to_i64())
         if case.fields[i] == "message" && is_kind(value, IS_STR) { return Ref.to(value) }
         parts.push("${case.fields[i]}=${quoted(value)}")
     }
+    if parts.is_empty() { return put_str(case.message) }
     let fields = std.text.join(parts, ", ")
-    if case.variant.is_empty() { return put_str(fields) }
-    put_str(if parts.is_empty() { case.variant } else { "${case.variant}(${fields})" })
+    put_str(if case.variant.is_empty() { fields } else { "${case.variant}(${fields})" })
 }
 
 /// Raises KeyError, IndexError, AttributeError, or LookupError for `std.NotFound` according to
@@ -128,7 +138,9 @@ fn raised_as(tf: u64, cases: [u64]) -> (i64, u64) needs { Py } {
     let raised = Ref { at: Py.fetch_object() }
     for k in 0..cases.len {
         let case = error_case(cases[k])
-        if raised.ok() && is_a(raised.at, case.kind.type_of()) && case.is_variant(raised.at) {
+        let kind = case.kind.type_of()
+        if kind == 0 { Py.clear() } // the import of an existing class failed
+        if raised.ok() && kind != 0 && is_a(raised.at, kind) && case.is_variant(raised.at) {
             let at = Py.keep(tf, (move raised).give())
             return (if at == 0 { -1 } else { k.to_i64() }, at)
         }

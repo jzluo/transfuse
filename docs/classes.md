@@ -164,6 +164,7 @@ s[3]  # raises IndexError
 | `class Name(NamedTuple)` | a struct with only public fields | makes it a tuple with named fields instead of a dataclass |
 | `type Name = A \| B` | an enum with at most one value per variant | maps directly to those Python types instead of creating a class |
 | `text module.Class` | a type with a `parse` function and an `impl Show` | crosses as text to and from that Python class |
+| `raise module.Class` | an error | raises that [existing exception class](errors.md#existing-exceptions) |
 | `skip` | anything | leaves it out |
 
 A parameter's or result's type hint goes into the stubs, as in

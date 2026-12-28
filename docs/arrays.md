@@ -75,7 +75,22 @@ one isn't copied: NumPy uses Blood's memory directly, and frees it when the arra
 one is copied, since that is quicker.
 
 Use `ArrayN` if the number of dimensions varies or is more than two. Its elements are in row-major
-order, or in column-major order if it was made with `ArrayN.from_columns`.
+order, or in column-major order if it was made with `ArrayN.from_columns`. `ArrayN.swap_axes` gives
+other orders without moving the elements. For example, this returns images that are each stored
+column by column:
+
+```blood
+pub fn images(count: u64, height: u64, width: u64) -> nd.ArrayN<f32> {
+    let pixels: Vec<f32> = Vec.filled(count * height * width, 0.5)
+    nd.ArrayN.from_vec([count, width, height], pixels).swap_axes(1, 2)
+}
+```
+
+```python
+waves.images(10, 480, 640).shape  # (10, 480, 640)
+```
+
+A small array that isn't row-major or column-major is copied into row-major order.
 
 A method that returns a view into its object gives a read-only array backed directly by the object's
 memory. This only happens if no function takes that type as `mut` or `move`. Otherwise the array is

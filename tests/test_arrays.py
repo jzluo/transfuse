@@ -360,6 +360,16 @@ def test_a_returned_array_in_column_major_order(shape):
     np.testing.assert_array_equal(changed, expected)
 
 
+@pytest.mark.parametrize("shape", [(2, 3, 4), (20, 30, 40), (3, 0, 2)])
+def test_a_returned_array_with_swapped_axes(shape):
+    count, rows, cols = shape
+    a = arrays.tables(count, rows, cols)
+    whole = np.arange(count * rows * cols, dtype=float).reshape(count, cols, rows)
+    np.testing.assert_array_equal(a, whole.swapaxes(1, 2), strict=True)
+    if a.size > 10_000:  # a large one isn't copied
+        assert a.strides == (rows * cols * 8, 8, rows * 8) and not a.flags.owndata
+
+
 def test_a_returned_array_is_freed():
     a = np.ones((1000, 1000))
     unit = 1 if sys.platform == "darwin" else 1024

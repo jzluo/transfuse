@@ -175,7 +175,7 @@ pub struct ViewN<T> {
     priv axes: Axes
 }
 
-/// The shape and strides of a view. They only need an allocation if there are more than `FEW` axes.
+/// The shape and strides of an array. They only need an allocation if there are more than `FEW` axes.
 priv struct Axes {
     ndim: u64
     few_lens: [u64; 4]
@@ -198,6 +198,31 @@ priv fn Axes.of(shape: [u64], strides: [i64]) -> Axes requires shape.len() == st
     Axes { ndim, few_lens, few_steps, lens: [], steps: [] }
 }
 
+/// The axes of contiguous elements, with the first or the last axis varying fastest.
+priv fn Axes.packed(shape: [u64], by_columns: bool) -> Axes {
+    let n = shape.len()
+    let strides: Vec<i64> = Vec.filled(n, 1)
+    for i in 1..n {
+        let (k, faster) = if by_columns { (i, i - 1) } else { (n - 1 - i, n - i) }
+        strides[k] = strides[faster] * shape[faster].to_i64()
+    }
+    Axes.of(shape, strides)
+}
+
+priv fn Axes.shape(a: Axes) -> [u64] { if a.ndim > FEW { a.lens } else { a.few_lens[..a.ndim] } }
+
+priv fn Axes.strides(a: Axes) -> [i64] { if a.ndim > FEW { a.steps } else { a.few_steps[..a.ndim] } }
+
+/// How far the element at `index` is from the first one, in elements.
+@overflow(wrap)
+priv fn Axes.distance(a: Axes, index: [u64]) -> u64 {
+    let strides = a.strides()
+    let distance: u64 = 0
+    check_index(a.shape(), index)
+    for k in 0..index.len() { distance += index[k] * strides[k].to_u64() }
+    distance
+}
+
 pub fn ViewN.strided<T>(data: [T], offset: u64, move shape: Vec<u64>, move strides: Vec<i64>) -> ViewN<T> requires shape.len() == strides.len() {
     ViewN { data, offset, axes: Axes.of(shape, strides) }
 }
@@ -209,9 +234,7 @@ pub fn ViewN.from_slices<T>(data: [T], offset: u64, shape: [u64], strides: [i64]
 
 pub fn ViewN.ndim<T>(v: ViewN<T>) -> u64 { v.axes.ndim }
 
-pub fn ViewN.shape<T>(v: ViewN<T>) -> [u64] {
-    if v.axes.ndim > FEW { v.axes.lens } else { v.axes.few_lens[..v.axes.ndim] }
-}
+pub fn ViewN.shape<T>(v: ViewN<T>) -> [u64] { v.axes.shape() }
 
 /// The slice that contains the elements. The first one is at `offset`, and the next one along axis
 /// `k` is `strides[k]` further.
@@ -219,21 +242,13 @@ pub fn ViewN.data<T>(v: ViewN<T>) -> [T] { v.data }
 
 pub fn ViewN.offset<T>(v: ViewN<T>) -> u64 { v.offset }
 
-pub fn ViewN.strides<T>(v: ViewN<T>) -> [i64] {
-    if v.axes.ndim > FEW { v.axes.steps } else { v.axes.few_steps[..v.axes.ndim] }
-}
+pub fn ViewN.strides<T>(v: ViewN<T>) -> [i64] { v.axes.strides() }
 
 /// How many elements there are.
 pub fn ViewN.len<T>(v: ViewN<T>) -> u64 { product(v.shape()) }
 
 @overflow(wrap)
-pub fn ViewN.at<T: std.Copy>(v: ViewN<T>, index: [u64]) -> T {
-    let at = v.offset
-    let strides = v.strides()
-    check_index(v.shape(), index)
-    for k in 0..index.len() { at += index[k] * strides[k].to_u64() }
-    v.data[at]
-}
+pub fn ViewN.at<T: std.Copy>(v: ViewN<T>, index: [u64]) -> T { v.data[v.offset + v.axes.distance(index)] }
 
 /// Entry `i` along the first axis, as `a[i]` is in NumPy.
 @overflow(wrap)
@@ -374,65 +389,56 @@ pub fn Array2.into_vec<T>(move a: Array2<T>) -> Vec<T> {
     data
 }
 
-/// An owned array of any number of dimensions, row-major or column-major.
+/// An owned array of any number of dimensions. Its elements are contiguous, with the axes in any
+/// order.
 pub struct ArrayN<T> {
     priv data: Vec<T>
-    priv shape: Vec<u64>
-    priv by_columns: bool
+    priv axes: Axes
 }
 
 /// Takes the elements with the last axis varying fastest.
 pub fn ArrayN.from_vec<T>(move shape: Vec<u64>, move data: Vec<T>) -> ArrayN<T> requires data.len() == product(shape) {
-    ArrayN { data: move data, shape: move shape, by_columns: false }
+    ArrayN { data: move data, axes: Axes.packed(shape, false) }
 }
 
 /// Takes the elements with the first axis varying fastest.
 pub fn ArrayN.from_columns<T>(move shape: Vec<u64>, move data: Vec<T>) -> ArrayN<T> requires data.len() == product(shape) {
-    ArrayN { data: move data, shape: move shape, by_columns: true }
+    ArrayN { data: move data, axes: Axes.packed(shape, true) }
 }
 
 pub fn ArrayN.filled<T: std.Copy>(move shape: Vec<u64>, x: T) -> ArrayN<T> {
-    let n = product(shape)
-    ArrayN { data: Vec.filled(n, x.clone()), shape: move shape, by_columns: false }
+    ArrayN { data: Vec.filled(product(shape), x.clone()), axes: Axes.packed(shape, false) }
 }
 
-pub fn ArrayN.ndim<T>(a: ArrayN<T>) -> u64 { a.shape.len() }
+pub fn ArrayN.ndim<T>(a: ArrayN<T>) -> u64 { a.axes.ndim }
 
-pub fn ArrayN.shape<T>(a: ArrayN<T>) -> [u64] { a.shape }
+pub fn ArrayN.shape<T>(a: ArrayN<T>) -> [u64] { a.axes.shape() }
 
-pub fn ArrayN.at<T: std.Copy>(a: ArrayN<T>, index: [u64]) -> T { a.data[a.position(index)] }
+pub fn ArrayN.at<T: std.Copy>(a: ArrayN<T>, index: [u64]) -> T { a.data[a.axes.distance(index)] }
 
-pub fn ArrayN.set<T: std.Copy>(mut a: ArrayN<T>, index: [u64], x: T) { a.data[a.position(index)] = x.clone() }
+pub fn ArrayN.set<T: std.Copy>(mut a: ArrayN<T>, index: [u64], x: T) { a.data[a.axes.distance(index)] = x.clone() }
 
-priv fn ArrayN.position<T>(a: ArrayN<T>, index: [u64]) -> u64 {
-    let at: u64 = 0
-    check_index(a.shape, index)
-    let n = index.len()
-    for i in 0..n {
-        let k = if a.by_columns { n - 1 - i } else { i }
-        at = at * a.shape[k] + index[k]
-    }
-    at
+pub fn ArrayN.view<T>(a: ArrayN<T>) -> ViewN<T> { ViewN { data: a.data, offset: 0, axes: a.axes.clone() } }
+
+/// Swaps two axes without moving the elements. For example, this makes an array of `count` tables
+/// that are each stored column by column:
+/// `ArrayN.from_vec([count, cols, rows], data).swap_axes(1, 2)`.
+pub fn ArrayN.swap_axes<T>(move a: ArrayN<T>, i: u64, j: u64) -> ArrayN<T> {
+    let ArrayN { data, axes } = move a
+    let (shape, strides) = (axes.shape().to_vec(), axes.strides().to_vec())
+    shape.swap(i, j)
+    strides.swap(i, j)
+    ArrayN { data: move data, axes: Axes.of(shape, strides) }
 }
 
-pub fn ArrayN.view<T>(a: ArrayN<T>) -> ViewN<T> {
-    let n = a.ndim()
-    let strides: Vec<i64> = Vec.filled(n, 1)
-    for i in 1..n {
-        let (k, faster) = if a.by_columns { (i, i - 1) } else { (n - 1 - i, n - i) }
-        strides[k] = strides[faster] * a.shape[faster].to_i64()
-    }
-    ViewN { data: a.data, offset: 0, axes: Axes.of(a.shape, strides) }
-}
-
-/// Every element, in memory order: column-major for `from_columns`, and row-major otherwise.
+/// Every element, in memory order.
 pub fn ArrayN.as_slice<T>(a: ArrayN<T>) -> [T] { a.data }
 
 pub fn ArrayN.as_mut_slice<T>(mut a: ArrayN<T>) -> [T] { a.data.view_of_mut() }
 
 /// Every element, in memory order.
 pub fn ArrayN.into_vec<T>(move a: ArrayN<T>) -> Vec<T> {
-    let ArrayN { data, shape, by_columns } = move a
+    let ArrayN { data, axes } = move a
     data
 }
 

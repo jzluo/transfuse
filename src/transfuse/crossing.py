@@ -85,7 +85,7 @@ PARTS = {
 TEXTS = {"exact.Fraction": "fractions.Fraction", "exact.Decimal": "decimal.Decimal"}
 """Types that cross as text, and the Python class for each."""
 
-LARGE = 1 << 15
+LARGE = 1 << 14
 """The size in bytes from which a returned array keeps its memory. Smaller ones are copied, which is
 faster than tracking the memory."""
 
